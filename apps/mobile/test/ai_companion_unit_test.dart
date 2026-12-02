@@ -296,6 +296,7 @@ void main() {
 
         await tester.pumpWidget(
           ProviderScope(
+            key: ValueKey<Size>(size),
             child: MaterialApp(
               theme: CyberTheme.themeData,
               home: MediaQuery(
@@ -307,6 +308,7 @@ void main() {
                 ),
                 child: Scaffold(
                   body: AdaptiveOnboardingSheet(
+                    key: ValueKey<Size>(size),
                     hostCount: 1,
                     hasAiConfigured: false,
                     onCompleted: () => completed = true,
