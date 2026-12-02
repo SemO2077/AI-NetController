@@ -128,6 +128,7 @@ class ViewportStreamWidget extends StatefulWidget {
   final IconData? orientationIcon;
   final ValueChanged<String>? onQualityPresetChanged;
   final ValueChanged<int>? onTargetFpsChanged;
+  final void Function(Uint8List? frameBytes)? onAskAiAboutScreen;
 
   const ViewportStreamWidget({
     super.key,
@@ -159,6 +160,7 @@ class ViewportStreamWidget extends StatefulWidget {
     this.orientationIcon,
     this.onQualityPresetChanged,
     this.onTargetFpsChanged,
+    this.onAskAiAboutScreen,
   });
 
   @override
@@ -704,7 +706,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     });
 
     _hitlSub = client.hitlChallengeStream.listen((chal) {
-      unawaited(client.respondToHitlChallenge(chal));
+      unawaited(client.respondToHitlChallenge(chal).catchError((_) => false));
     });
 
     _clipSub = client.clipboardStream.listen((text) {
@@ -897,12 +899,15 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   ) {
     final client = _client;
     if (client == null || !client.isVaultEstablished) return;
+    final int clampedDx = dx.clamp(-5000, 5000);
+    final int clampedDy = dy.clamp(-5000, 5000);
     final Uint8List buf = Uint8List(6);
-    final ByteData bd = ByteData.sublistView(buf);
-    bd.setUint8(0, eventType);
-    bd.setInt16(1, dx.clamp(-5000, 5000), Endian.big);
-    bd.setInt16(3, dy.clamp(-5000, 5000), Endian.big);
-    bd.setUint8(5, btnCode);
+    buf[0] = eventType & 0xFF;
+    buf[1] = (clampedDx >> 8) & 0xFF;
+    buf[2] = clampedDx & 0xFF;
+    buf[3] = (clampedDy >> 8) & 0xFF;
+    buf[4] = clampedDy & 0xFF;
+    buf[5] = btnCode & 0xFF;
     client.sendEncrypted(BinaryOpcode.input, buf);
   }
 
@@ -1183,10 +1188,14 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       _releaseHeldMouseButton();
       _suppressOneFingerUntilAllUp = true;
 
-      final List<Offset> pts = _activePointers.values.toList(growable: false);
+      final Iterator<Offset> it = _activePointers.values.iterator;
+      it.moveNext();
+      final Offset p0 = it.current;
+      it.moveNext();
+      final Offset p1 = it.current;
       _twoFingerStartAt = DateTime.now();
-      _twoFingerStartDist = (pts[0] - pts[1]).distance;
-      _twoFingerStartMid = (pts[0] + pts[1]) * 0.5;
+      _twoFingerStartDist = (p0 - p1).distance;
+      _twoFingerStartMid = (p0 + p1) * 0.5;
       _twoFingerPrevMid = _twoFingerStartMid;
       _twoFingerStartScale = TouchCoordinateMapper.extractScale(_zoomTransform);
       _twoFingerMaxMidMove = 0.0;
@@ -1222,9 +1231,13 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     }
 
     if (_activePointers.length == 2) {
-      final List<Offset> pts = _activePointers.values.toList(growable: false);
-      final double dist = (pts[0] - pts[1]).distance;
-      final Offset mid = (pts[0] + pts[1]) * 0.5;
+      final Iterator<Offset> it = _activePointers.values.iterator;
+      it.moveNext();
+      final Offset p0 = it.current;
+      it.moveNext();
+      final Offset p1 = it.current;
+      final double dist = (p0 - p1).distance;
+      final Offset mid = (p0 + p1) * 0.5;
       final Offset midDelta = mid - _twoFingerPrevMid;
       final double midMoveFromStart = (mid - _twoFingerStartMid).distance;
       if (midMoveFromStart > _twoFingerMaxMidMove) {
@@ -2336,6 +2349,56 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
                       fontSize: context.fluidFont(8),
                       fontWeight: FontWeight.bold,
                       color: palette.accent,
+                    ),
+                  ),
+                ),
+              ],
+              if (widget.onAskAiAboutScreen != null) ...[
+                const SizedBox(width: 6),
+                Tooltip(
+                  message: 'Ask AI about this screen (Vision)',
+                  child: InkWell(
+                    key: const ValueKey('viewport-ask-ai-btn'),
+                    onTap: () {
+                      _hapticLight();
+                      widget.onAskAiAboutScreen!(_client?.lastFrame);
+                    },
+                    borderRadius: BorderRadius.circular(9),
+                    child: Container(
+                      constraints: const BoxConstraints(minHeight: 30),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: palette.secondary.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(
+                          color: palette.secondary.withValues(alpha: 0.42),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.auto_awesome_rounded,
+                            size: 14,
+                            color: palette.secondary,
+                          ),
+                          if (maxW >= 320) ...[
+                            const SizedBox(width: 4),
+                            Text(
+                              'AI',
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w800,
+                                color: palette.secondary,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
                     ),
                   ),
                 ),

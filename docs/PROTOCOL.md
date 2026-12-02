@@ -41,9 +41,11 @@ Frames whose magic bytes do not equal `0xC5 0x71`, whose `length > 10 * 1024 * 1
 | `0x08` | `OP_INPUT` | Client -> Agent | 6-byte binary input packet (`!BhhB`) or structured pointer/key event |
 | `0x09` | `OP_AUDIO` | Client -> Agent | Media session playback and volume controls |
 | `0x0A` | `OP_VIEWPORT_RESIZE` | Client -> Agent | Target display stream dimensions (`width`, `height`) |
-| `0x0B` | `OP_LLM_STREAM` | Bidirectional | Local Ollama / AI diagnostic token stream |
+| `0x0B` | `OP_LLM_STREAM` | Bidirectional | Local Ollama / LM Studio / llama.cpp host relay (`list_models`, multi-turn `chat` with optional Vision images, or legacy `prompt` stream) |
 | `0x0C` | `OP_FILE_TRANSFER` | Bidirectional | 64 KiB chunked file upload with rolling SHA-256 parity and ACKs |
 | `0x0D` | `OP_DISPLAY_ENUM` | Bidirectional | Multi-monitor enumeration and active display selection |
+| `0x0E` | `OP_FRAME_ACK` | Client -> Agent | Frame decode credit ACK (`frame_seq`, `decode_time_us`) for zero-bufferbloat streaming |
+| `0x0F` | `OP_AI_CONTROL` | Bidirectional | Authenticated AI Companion RPC (`discover_apps`, zero-shell `launch_app` with per-PC defaults & disambiguation, `memory_get` / `memory_update`, `capture_snapshot` for Vision, `clipboard_read` / `clipboard_write`, `health_snapshot`) |
 | `0xED` | `OP_FRAME_SYNC` | Client -> Agent | Explicit keyframe / stream resynchronization request |
 | `0xEE` | `OP_ERR` | Agent -> Client | Structured error notification |
 
@@ -53,12 +55,12 @@ Pointer deltas and key actions can be coalesced at 16 ms intervals into a compac
 
 ## 3. Authentication & Encrypted Transport
 
-1. **Pre-Authentication Firewall**: Before `OP_AUTH` succeeds, the host drops or closes (`1008`) any privileged opcode (`OP_SHELL`, `OP_INPUT`, `OP_CLIP`, `OP_FILE_TRANSFER`, `OP_AUDIO`, `OP_DISPLAY_ENUM`). Only `OP_AUTH` and `OP_PING` are processed unauthenticated.
+1. **Pre-Authentication Firewall**: Before `OP_AUTH` succeeds, the host drops or closes (`1008`) any privileged opcode (`OP_SHELL`, `OP_INPUT`, `OP_CLIP`, `OP_FILE_TRANSFER`, `OP_AUDIO`, `OP_DISPLAY_ENUM`, `OP_LLM_STREAM`, `OP_AI_CONTROL`). Only `OP_AUTH` and `OP_PING` are processed unauthenticated.
 2. **Nonce Challenge-Response**: Upon WebSocket open, the host issues `OP_AUTH` (`seq=0`, `flags=0x00`) with a 16-byte CSPRNG nonce valid for `10s`. Clients compute `HMAC-SHA256(utf8(secret), nonce)` and receive `OK_AUTHENTICATED` (`16` ASCII bytes; clients distinguish handshake ACK from nonce frames before vault establishment).
 3. **Encrypted PIN Pairing (`PAIR_INIT` / `PAIR_FINISH`)**: When pairing with a 6-digit PIN (`PIN_TTL_SECONDS = 900`), mobile clients negotiate an ephemeral X25519 shared secret and transmit PIN verification inside a ChaCha20-Poly1305 encrypted envelope to obtain the host pairing token and optional TLS certificate SHA-256 fingerprint.
 4. **Mutual Authenticated Vault (`CST_ECDH_V2`)**:
    - Client initiates via `OP_AUTH` carrying `INIT_ECDH_VAULT_M:` + 16-byte client challenge (`34` bytes).
-   - Host replies with a **91-byte** signed challenge (`[protocol_magic | 32B host_pub | 16B salt | 8B timestamp | HMAC proof]`), enforcing clock skew and RFC 7748 low-order all-zero shared secret rejection.
+   - Host replies with a **91-byte** signed challenge (`[11B "CST_ECDH_V2" | 32B host_pub | 16B host_nonce_n2 | 32B HMAC-SHA256]`), authenticating the host ephemeral key and nonce against the client challenge and enforcing RFC 7748 low-order all-zero shared secret rejection.
    - Both sides derive twin directional 256-bit keys via HKDF-SHA256 using distinct `info` contexts (`cst-client-tx` and `cst-host-tx`) so reflected packets cannot validate on the sender side.
    - Encrypted frames set `flags = 0x02` (`ENCRYPTED`), bind the **12-byte wire header as AEAD AAD**, use a monotonic counter (`seq >= 1`), and update the RFC 6479 **128-bit sliding-window replay guard** only after Poly1305 tag verification passes.
 5. **Optional `wss://` TLS Pinning**: When enabled, [`agent/tls_manager.py`](../agent/tls_manager.py) generates a SAN-bound ECDSA P-256 certificate and exposes its SHA-256 digest for client pinning.

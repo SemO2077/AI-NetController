@@ -171,33 +171,47 @@ class CryptoChannel {
     // Compute shared secret via Curve25519 and reject all-zero small-subgroup outputs
     final Uint8List sharedSecret =
         Curve25519.scalarMult(_clientPrivateKey, hostPubKey);
-    int nonZero = 0;
-    for (int i = 0; i < sharedSecret.length; i++) {
-      nonZero |= sharedSecret[i];
-    }
-    if (nonZero == 0) {
-      ce.zeroize(sharedSecret);
-      throw const FormatException("Invalid low-order ECDH peer public key");
-    }
+    try {
+      int nonZero = 0;
+      for (int i = 0; i < sharedSecret.length; i++) {
+        nonZero |= sharedSecret[i];
+      }
+      if (nonZero == 0) {
+        throw const FormatException("Invalid low-order ECDH peer public key");
+      }
 
-    // Derive twin directional session keys matching HostCryptoSession (crypto_handshake.py)
-    _txKey =
-        HkdfSha256.deriveKey(sharedSecret, salt, "$kInfoString-client-tx");
-    _rxKey = HkdfSha256.deriveKey(sharedSecret, salt, "$kInfoString-host-tx");
-    ce.zeroize(sharedSecret);
-    ce.zeroize(_clientPrivateKey);
-    _isEstablished = true;
+      // Derive twin directional session keys matching HostCryptoSession (crypto_handshake.py)
+      _txKey =
+          HkdfSha256.deriveKey(sharedSecret, salt, "$kInfoString-client-tx");
+      _rxKey = HkdfSha256.deriveKey(sharedSecret, salt, "$kInfoString-host-tx");
+      ce.zeroize(_clientPrivateKey);
+      _isEstablished = true;
+    } finally {
+      ce.zeroize(sharedSecret);
+    }
 
     // Create client proof HMAC over [Magic + HostPub + ClientPub + Salt + Timestamp]
-    final hmac = crypto_pkg.Hmac(crypto_pkg.sha256, utf8.encode(preSharedKey));
-    final List<int> hmacInput = [
-      ...kHandshakeMagic,
-      ...hostPubKey,
-      ..._clientPublicKey,
-      ...salt,
-      ...tsBytes,
-    ];
-    final List<int> clientAuthTag = hmac.convert(hmacInput).bytes;
+    final Uint8List pskBytes = utf8.encode(preSharedKey);
+    final List<int> clientAuthTag;
+    try {
+      final hmac = crypto_pkg.Hmac(crypto_pkg.sha256, pskBytes);
+      final Uint8List hmacInput = Uint8List(
+        kHandshakeMagic.length + 32 + 32 + 16 + 8,
+      );
+      int pos = 0;
+      hmacInput.setRange(pos, pos + kHandshakeMagic.length, kHandshakeMagic);
+      pos += kHandshakeMagic.length;
+      hmacInput.setRange(pos, pos + 32, hostPubKey);
+      pos += 32;
+      hmacInput.setRange(pos, pos + 32, _clientPublicKey);
+      pos += 32;
+      hmacInput.setRange(pos, pos + 16, salt);
+      pos += 16;
+      hmacInput.setRange(pos, pos + 8, tsBytes);
+      clientAuthTag = hmac.convert(hmacInput).bytes;
+    } finally {
+      ce.zeroize(pskBytes);
+    }
 
     // Build Response: [32 bytes Client PubKey] + [32 bytes HMAC Auth Tag]
     final Uint8List response = Uint8List(32 + clientAuthTag.length);
@@ -213,6 +227,9 @@ class CryptoChannel {
     if (_isClosed || !_isEstablished || _txKey == null) {
       throw StateError("CryptoChannel is not established. Handshake required.");
     }
+    if (_txNonceCounter >= 0x7FFFFFFFFFFFFFFE) {
+      throw StateError("CryptoChannel nonce counter exhausted; rekey required.");
+    }
 
     _txNonceCounter++;
     final int payloadLength = kNonceSize + plaintext.length + kTagSize;
@@ -226,13 +243,19 @@ class CryptoChannel {
       seq: seq,
     );
 
-    final ByteData nonceBd = ByteData.sublistView(
-      framedPacket,
-      kHeaderSize,
-      kHeaderSize + kNonceSize,
-    );
-    nonceBd.setUint64(0, _txNonceCounter, Endian.big);
-    nonceBd.setUint32(8, _mobileSenderTag, Endian.big); // 'MOBL'
+    final int ctr = _txNonceCounter;
+    framedPacket[kHeaderSize + 0] = (ctr >>> 56) & 0xFF;
+    framedPacket[kHeaderSize + 1] = (ctr >>> 48) & 0xFF;
+    framedPacket[kHeaderSize + 2] = (ctr >>> 40) & 0xFF;
+    framedPacket[kHeaderSize + 3] = (ctr >>> 32) & 0xFF;
+    framedPacket[kHeaderSize + 4] = (ctr >>> 24) & 0xFF;
+    framedPacket[kHeaderSize + 5] = (ctr >>> 16) & 0xFF;
+    framedPacket[kHeaderSize + 6] = (ctr >>> 8) & 0xFF;
+    framedPacket[kHeaderSize + 7] = ctr & 0xFF;
+    framedPacket[kHeaderSize + 8] = (_mobileSenderTag >>> 24) & 0xFF;
+    framedPacket[kHeaderSize + 9] = (_mobileSenderTag >>> 16) & 0xFF;
+    framedPacket[kHeaderSize + 10] = (_mobileSenderTag >>> 8) & 0xFF;
+    framedPacket[kHeaderSize + 11] = _mobileSenderTag & 0xFF;
 
     final Uint8List headerAad =
         Uint8List.sublistView(framedPacket, 0, kHeaderSize);
@@ -264,7 +287,7 @@ class CryptoChannel {
 
     final Uint8List headerBytes = Uint8List.sublistView(rawBytes, 0, kHeaderSize);
     final ProtocolHeader? header = parseHeader(headerBytes);
-    if (header == null) {
+    if (header == null || (header.flags & kFlagEncrypted) == 0) {
       throw const FormatException("Invalid magic bytes or malformed encrypted frame");
     }
 
@@ -282,9 +305,16 @@ class CryptoChannel {
     );
 
     // Check sender tag and monotonic counter WITHOUT mutating state before AEAD verification
-    final ByteData nonceBd = ByteData.sublistView(nonce);
-    final int rxCounter = nonceBd.getUint64(0, Endian.big);
-    final int senderTag = nonceBd.getUint32(8, Endian.big);
+    final int rxCounter = (nonce[0] << 56) |
+        (nonce[1] << 48) |
+        (nonce[2] << 40) |
+        (nonce[3] << 32) |
+        (nonce[4] << 24) |
+        (nonce[5] << 16) |
+        (nonce[6] << 8) |
+        nonce[7];
+    final int senderTag =
+        (nonce[8] << 24) | (nonce[9] << 16) | (nonce[10] << 8) | nonce[11];
     if (senderTag != _hostSenderTag) {
       throw const FormatException(
         "Invalid sender identifier in nonce (possible packet reflection attack)",

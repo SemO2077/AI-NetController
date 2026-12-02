@@ -253,8 +253,11 @@ export function useWorkerEngine({
               setIsVaultEncrypted(data.encrypted);
             }
             setHeartbeatStatus('healthy');
-            // Auto-enumerate connected host displays for multi-monitor switching
-            worker.postMessage({ type: 'SEND_OPCODE', payload: { opcode: 0x0d, data: '' } });
+            // Auto-enumerate connected host displays for legacy non-AEAD sessions
+            // (AEAD sessions already trigger OP_DISPLAY_ENUM inside networkWorker on OK_ECDH_VAULT)
+            if (!data.encrypted) {
+              worker.postMessage({ type: 'SEND_OPCODE', payload: { opcode: 0x0d, data: '' } });
+            }
           } else if (data.event === 'APPROVAL_REQUIRED' || data.event === 'HITL_REQUIRED') {
             triggerHapticFeedback('warning');
             setActiveHitlEvent({

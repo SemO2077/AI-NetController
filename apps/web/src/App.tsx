@@ -25,9 +25,9 @@ const CommandTerminal = React.lazy(() =>
     default: module.CommandTerminal,
   }))
 );
-const GeminiChatbot = React.lazy(() =>
-  import('./components/ai/GeminiChatbot').then((module) => ({
-    default: module.GeminiChatbot,
+const AiCompanionTab = React.lazy(() =>
+  import('./components/ai/AiCompanionTab').then((module) => ({
+    default: module.AiCompanionTab,
   }))
 );
 const SettingsScreen = React.lazy(() =>
@@ -63,9 +63,11 @@ export default function App() {
   const glassIntensity = useUIStore((s) => s.glassIntensity);
   const ambientMode = useUIStore((s) => s.ambientMode);
   const [lanAuthRequired, setLanAuthRequired] = React.useState(false);
+  const [sessionChecked, setSessionChecked] = React.useState(false);
   const [lanAuthInput, setLanAuthInput] = React.useState('');
   const [lanAuthError, setLanAuthError] = React.useState<string | null>(null);
   const [isSubmittingLanAuth, setIsSubmittingLanAuth] = React.useState(false);
+  const hasAutoOpenedOnboardingRef = React.useRef(false);
 
   useEffect(() => {
     document.documentElement.lang = language;
@@ -254,6 +256,7 @@ export default function App() {
 
   // Zero-Typing URL Auto-Pairing (QR Scan on Phone, reading secrets from URL # fragment first)
   useEffect(() => {
+    let cancelled = false;
     try {
       const searchParams = new URLSearchParams(window.location.search);
       const rawHash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
@@ -298,7 +301,7 @@ export default function App() {
             body: JSON.stringify({ token: pairToken }),
           })
             .then((r) => {
-              if (r.ok) setLanAuthRequired(false);
+              if (!cancelled && r.ok) setLanAuthRequired(false);
             })
             .catch(() => {});
           triggerHapticFeedback('heavy');
@@ -315,12 +318,13 @@ export default function App() {
             body: JSON.stringify({ pin: pairPin }),
           })
             .then((r) => {
-              if (r.ok) setLanAuthRequired(false);
+              if (!cancelled && r.ok) setLanAuthRequired(false);
             })
             .catch(() => {});
           void pairHostWithPin(wsUri, pairPin).then((tok) => {
+            if (cancelled) return;
             if (tok) {
-              agent.connect(wsUri);
+              agentRef.current.connect(wsUri);
               triggerHapticFeedback('heavy');
               triggerToast(
                 language === 'bg'
@@ -355,6 +359,9 @@ export default function App() {
     } catch {
       // Ignore URL parsing errors
     }
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -372,16 +379,15 @@ export default function App() {
               ? data.settings.isAutoDiscovery
               : useUIStore.getState().isAutoDiscovery;
           if (autoDiscovery) {
-            void fleet.scanMdns();
+            void fleetRef.current.scanMdns();
           }
         })
         .catch(() => {
           if (!signal?.aborted && useUIStore.getState().isAutoDiscovery) {
-            void fleet.scanMdns();
+            void fleetRef.current.scanMdns();
           }
         });
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   );
 
@@ -403,9 +409,27 @@ export default function App() {
         if (!controller.signal.aborted) {
           hydrateAfterAuth(controller.signal);
         }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setSessionChecked(true);
+        }
       });
     return () => controller.abort();
   }, [hydrateAfterAuth]);
+
+  // Auto-open the Guided Onboarding Wizard on genuine first launch once session check settles
+  useEffect(() => {
+    if (!sessionChecked || lanAuthRequired || hasAutoOpenedOnboardingRef.current) return;
+    hasAutoOpenedOnboardingRef.current = true;
+    const state = useUIStore.getState();
+    const search = window.location.search + window.location.hash;
+    const hasDeepLink =
+      search.includes('pair_ip=') || search.includes('setup=') || search.includes('tour=');
+    if (!state.hasCompletedOnboarding && state.activeModal === 'none' && !hasDeepLink) {
+      openModal('onboarding');
+    }
+  }, [sessionChecked, lanAuthRequired, openModal]);
 
   const handleSubmitLanAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -477,7 +501,7 @@ export default function App() {
       } else if (e.key.toLowerCase() === 'r' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         triggerHapticFeedback('medium');
-        fleet.scanMdns();
+        void fleetRef.current.scanMdns();
         triggerToast(language === 'bg' ? 'Сканиране на локалната мрежа...' : 'Scanning local network...');
       } else if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
         e.preventDefault();
@@ -492,7 +516,7 @@ export default function App() {
 
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [setActiveTab, fleet, isOmnibarOpen, setOmnibarOpen, language, triggerToast]);
+  }, [setActiveTab, isOmnibarOpen, setOmnibarOpen, language, triggerToast]);
 
   return (
     <MotionConfig reducedMotion="user">
@@ -732,20 +756,12 @@ export default function App() {
                   className="flex-1 flex flex-col"
                 >
                   <React.Suspense fallback={<TabLoadingFallback />}>
-                    <GeminiChatbot
+                    <AiCompanionTab
                       hosts={fleet.hosts}
                       selectedTarget={fleet.selectedTarget}
                       onSendWol={handleInspectWol}
-                      onSelectHost={handleSelectHostTerminal}
-                      onTriggerRescan={fleet.scanMdns}
-                      onToggleLabMode={handleOpenWs}
-                      onSendCommand={handleQuickSystemCommand}
-                      onViewScreen={handleViewScreen}
-                      onSendInputOpcode={agent.sendInputOpcode}
-                      onOpenUpdateCenter={handleOpenUpdate}
-                      onOpenDaemonGui={handleOpenDaemonGui}
-                      isRealWsConnected={agent.isConnected}
-                      latency={agent.latency}
+                      onSelectHost={handleSelectHost}
+                      onToast={triggerToast}
                       wolSchedules={fleet.wolSchedules}
                     />
                   </React.Suspense>
@@ -926,6 +942,7 @@ export default function App() {
           onSelectTarget={handleSelectHostTerminal}
           onViewScreen={handleViewScreen}
           onSendInputOpcode={agent.sendInputOpcode}
+          onRescanMdns={fleet.scanMdns}
           onToast={triggerToast}
         />
       </div>

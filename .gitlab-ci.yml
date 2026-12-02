@@ -2,7 +2,7 @@ workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-    - if: $CI_COMMIT_TAG =~ /^v/
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/
     - if: $CI_PIPELINE_SOURCE == "web"
 
 stages:
@@ -80,41 +80,12 @@ android:build:
   needs:
     - mobile:test
   rules:
-    - if: $CI_COMMIT_TAG =~ /^v/
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/
     - if: $CI_PIPELINE_SOURCE == "web"
       when: manual
   script:
-    - |
-      set -euo pipefail
-      mkdir -p "$HOME/.gradle/init.d"
-      cat <<'EOF' > "$HOME/.gradle/init.d/flutter-plugin-repos.init.gradle"
-      beforeSettings { s ->
-          s.pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-      }
-      EOF
-      FLUTTER_ROOT_DIR="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
-      SETTINGS_KTS="$FLUTTER_ROOT_DIR/packages/flutter_tools/gradle/settings.gradle.kts"
-      if [ -f "$SETTINGS_KTS" ] && ! grep -q "pluginManagement" "$SETTINGS_KTS"; then
-        TMP_SETTINGS="$(mktemp)"
-        cat <<'EOF' > "$TMP_SETTINGS"
-      pluginManagement {
-          repositories {
-              google()
-              mavenCentral()
-              gradlePluginPortal()
-          }
-      }
-
-      EOF
-        cat "$SETTINGS_KTS" >> "$TMP_SETTINGS"
-        mv "$TMP_SETTINGS" "$SETTINGS_KTS"
-      fi
+    - set -euo pipefail
+    - python3 scripts/build_android_app.py --setup-gradle-only
     - cd apps/mobile
     - flutter pub get
     - flutter build apk --release --split-per-abi
@@ -134,7 +105,7 @@ package:upload:
     - agent:test
     - android:build
   rules:
-    - if: $CI_COMMIT_TAG =~ /^v/
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/
   script:
     - |
       set -euo pipefail
@@ -154,7 +125,7 @@ release:publish:
   needs:
     - package:upload
   rules:
-    - if: $CI_COMMIT_TAG =~ /^v/
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/
   script:
     - echo "Publishing GitLab release for $CI_COMMIT_TAG"
   release:
@@ -163,12 +134,6 @@ release:publish:
     description: "./PATCH_NOTES.md"
     assets:
       links:
-        - name: "Windows Host Agent (Standalone .EXE)"
-          url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_HostAgent_${CI_COMMIT_TAG}_win64.exe"
-          link_type: package
-        - name: "Windows Host Agent (Portable .ZIP)"
-          url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_HostAgent_${CI_COMMIT_TAG}_win64_portable.zip"
-          link_type: package
         - name: "Android Universal Companion (.APK)"
           url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_${CI_COMMIT_TAG}.apk"
           link_type: package

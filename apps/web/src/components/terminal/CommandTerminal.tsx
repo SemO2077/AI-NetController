@@ -22,12 +22,13 @@ import {
   Cpu,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { HostDevice, AgentExecutionResponse } from '../../types';
+import { HostDevice, AgentExecutionResponse, ClientCommandMessage } from '../../types';
 import { GlassContainer } from '../ui/GlassContainer';
 import { triggerHapticFeedback } from '../../services/hapticService';
 import { copyToClipboard } from '../../utils/clipboard';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useScreenStore } from '../../store/screenStore';
+import { useUIStore } from '../../store/uiStore';
 import { ThemeQuickControls } from '../ui/ThemeQuickControls';
 import { SPRING_POP } from '../../utils/springPhysics';
 
@@ -35,7 +36,7 @@ interface CommandTerminalProps {
   hosts: HostDevice[];
   selectedTarget: string;
   onSelectTarget: (targetId: string) => void;
-  onSendCommand: (command: any) => void;
+  onSendCommand: (command: ClientCommandMessage) => void;
   isExecuting: boolean;
   lastExecutionResult?: AgentExecutionResponse | null;
   onViewScreen: (device: HostDevice) => void;
@@ -138,8 +139,8 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
     }
 
     const resolvedExitCode =
-      typeof (lastExecutionResult as any).exit_code === 'number'
-        ? (lastExecutionResult as any).exit_code
+      typeof lastExecutionResult.exit_code === 'number'
+        ? lastExecutionResult.exit_code
         : lastExecutionResult.status === 'error'
         ? 1
         : 0;
@@ -853,6 +854,33 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHapticFeedback('light');
+                        const targetId = entry.target_id || selectedHost?.id || '';
+                        const cmdTxt = entry.commandPrompt ? `Command: \`${entry.commandPrompt}\`\n` : '';
+                        const outSnippet = (entry.output || '').slice(0, 1200);
+                        const aiPrompt = isBg
+                          ? `${isError ? 'Обясни и поправи тази грешка' : 'Анализирай този терминален изход'} на ${targetId}:\n${cmdTxt}Exit: ${entry.exitCode ?? 0}\n\`\`\`\n${outSnippet}\n\`\`\``
+                          : `${isError ? 'Explain and fix this terminal error' : 'Analyze this terminal output'} on ${targetId}:\n${cmdTxt}Exit: ${entry.exitCode ?? 0}\n\`\`\`\n${outSnippet}\n\`\`\``;
+                        useUIStore.getState().openAiCompanionWith({
+                          scope: 'single',
+                          targetHostIds: targetId ? [targetId] : undefined,
+                          prompt: aiPrompt,
+                          autoSend: true,
+                        });
+                      }}
+                      className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold flex items-center gap-1 transition cursor-pointer ${
+                        isError
+                          ? 'bg-violet-500/20 border border-violet-400/45 text-violet-300 hover:bg-violet-500/30'
+                          : 'ink-muted hover:text-violet-300'
+                      }`}
+                      title={isBg ? 'Попитай AI Companion' : 'Ask AI Companion'}
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span className="hidden sm:inline">{isError ? (isBg ? 'Поправи с AI' : 'Fix with AI') : 'AI'}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => handleCopyText(`out-${entry.id}`, entry.output ?? '')}

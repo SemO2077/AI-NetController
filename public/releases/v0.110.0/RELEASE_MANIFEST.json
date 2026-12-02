@@ -1,0 +1,26 @@
+{
+  "version": "v0.110.0",
+  "tag": "v0.110.0",
+  "releaseName": "AI NetController v0.110.0 (Beta 0.110.00)",
+  "publishedAt": "2026-12-02T14:20:02.240403+00:00",
+  "artifacts": [
+    {
+      "filename": "AI_NetController_HostAgent_v0.110.0_win64.exe",
+      "kind": "exe",
+      "platform": "Windows 10/11 x64 (Standalone Host Agent .EXE)",
+      "sizeBytes": 37953304,
+      "sizeFormatted": "36.20 MB",
+      "sha256": "7629d1f7d90fe376cb85be3ec680155c02347b5f964654300e704b1676dfab87",
+      "downloadUrl": "/releases/v0.110.0/AI_NetController_HostAgent_v0.110.0_win64.exe"
+    },
+    {
+      "filename": "AI_NetController_HostAgent_v0.110.0_win64_portable.zip",
+      "kind": "zip",
+      "platform": "Windows Signed --onedir Bundle + Source & MSIX Manifest (.ZIP)",
+      "sizeBytes": 38384504,
+      "sizeFormatted": "36.61 MB",
+      "sha256": "0bcaeb913f121ab86730578226bf948218d11bdbaf8f35075881cce2aad39802",
+      "downloadUrl": "/releases/v0.110.0/AI_NetController_HostAgent_v0.110.0_win64_portable.zip"
+    }
+  ]
+}

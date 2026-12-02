@@ -80,7 +80,10 @@ jobs:
           pip install -r agent/requirements.txt
 
       - name: Syntax-check repository Python scripts
-        run: python -c "import glob, py_compile; [py_compile.compile(p, doraise=True) for p in sorted(glob.glob('scripts/*.py'))]"
+        run: |
+          python -c "import glob, py_compile; [py_compile.compile(p, doraise=True) for p in sorted(glob.glob('scripts/*.py'))]"
+          python scripts/ainet.py --help
+          python scripts/publish_release.py --platform all --dry-run
 
       - name: Run unit and security tests
         run: python -m unittest discover -s agent/tests -v

@@ -54,6 +54,7 @@ export interface HostCardProps {
   onQuickCommand?: (command: string, targetOverride?: string) => void;
   onSendInputOpcode?: (opcode: number, payload: Record<string, any> | string) => boolean;
   onDiagnoseHost?: (device: HostDevice) => void;
+  onAskAiHost?: (device: HostDevice) => void;
   onOpenDetailsModal: (device: HostDevice) => void;
   onWakeClick: (e: React.MouseEvent, device: HostDevice) => void;
   onNotify?: (message: string) => void;
@@ -190,6 +191,7 @@ const HostCardComponent: React.FC<HostCardProps> = ({
   onQuickCommand,
   onSendInputOpcode,
   onDiagnoseHost,
+  onAskAiHost,
   onOpenDetailsModal,
   onWakeClick,
   onNotify,
@@ -517,6 +519,25 @@ const HostCardComponent: React.FC<HostCardProps> = ({
                 )
               ) : (
                 <>
+                  {onAskAiHost && (
+                    <motion.button
+                      type="button"
+                      whileHover={{ scale: 1.08, y: -1 }}
+                      whileTap={{ scale: 0.88 }}
+                      transition={SPRING_POP}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        triggerHapticFeedback('light');
+                        onAskAiHost(host);
+                      }}
+                      className="w-9 h-9 rounded-full liquid-control-pill text-violet-400 flex items-center justify-center cursor-pointer"
+                      title={currentLang === 'bg' ? `Попитай AI за ${host.name}` : `Ask AI Companion about ${host.name}`}
+                      aria-label={currentLang === 'bg' ? `Попитай AI за ${host.name}` : `Ask AI Companion about ${host.name}`}
+                    >
+                      <Sparkles className="w-4 h-4" />
+                    </motion.button>
+                  )}
+
                   <motion.button
                     type="button"
                     whileHover={{ scale: 1.08, y: -1 }}

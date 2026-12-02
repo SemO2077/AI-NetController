@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to build and publish (e.g. v0.100.0)"
-        required: true
-        default: "v0.100.0"
+        description: "Release tag to build and publish (defaults to package.json version, e.g. v0.110.0)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -43,37 +43,42 @@ jobs:
         run: python -m unittest discover -s agent/tests -v
 
       - name: Build Windows Host Agent bundle
-        working-directory: agent
         shell: pwsh
         env:
           RELEASE_TAG_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           AI_CODESIGN_THUMBPRINT: ${{ secrets.AI_CODESIGN_THUMBPRINT }}
         run: |
           $tag = $env:RELEASE_TAG_INPUT
-          if (-not $tag -or $tag -eq "main") { $tag = "v0.100.0" }
-          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+          if (-not $tag -or $tag -eq "main") {
+            $tag = python -c "import sys; sys.path.insert(0, '.'); from scripts._release_common import get_release_tag; print(get_release_tag())"
+          }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
             Write-Error "Invalid release tag format: $tag"
             exit 1
           }
-          python -m PyInstaller --noconfirm build_agent.spec
+          $env:PYTHONSAFEPATH = "1"
+          python -m PyInstaller --noconfirm --distpath agent/dist --workpath agent/build agent/build_agent.spec
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (Test-Path "dist/AI_NetController_HostAgent") {
-            if ($env:AI_CODESIGN_THUMBPRINT) {
-              powershell -ExecutionPolicy Bypass -File sign_binary.ps1 -TargetPath "dist/AI_NetController_HostAgent"
-            } else {
-              powershell -ExecutionPolicy Bypass -File sign_binary.ps1 -TargetPath "dist/AI_NetController_HostAgent" -AllowSelfSigned -SkipTimestamp
-            }
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Compress-Archive -Path "dist/AI_NetController_HostAgent" -DestinationPath "../AI_NetController_HostAgent_${tag}_win64_portable.zip" -Force
+          if (-not $env:AI_CODESIGN_THUMBPRINT) {
+            Write-Output "::warning::AI_CODESIGN_THUMBPRINT not configured; signing Windows artifacts with local self-signed dev certificate."
           }
-          if (Test-Path "dist/AI_NetController_HostAgent_standalone.exe") {
+          if (Test-Path "agent/dist/AI_NetController_HostAgent") {
             if ($env:AI_CODESIGN_THUMBPRINT) {
-              powershell -ExecutionPolicy Bypass -File sign_binary.ps1 -TargetPath "dist/AI_NetController_HostAgent_standalone.exe"
+              python agent/packaging.py sign "agent/dist/AI_NetController_HostAgent"
             } else {
-              powershell -ExecutionPolicy Bypass -File sign_binary.ps1 -TargetPath "dist/AI_NetController_HostAgent_standalone.exe" -AllowSelfSigned -SkipTimestamp
+              python agent/packaging.py sign "agent/dist/AI_NetController_HostAgent" --allow-self-signed --skip-timestamp
             }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Copy-Item "dist/AI_NetController_HostAgent_standalone.exe" "../AI_NetController_HostAgent_${tag}_win64.exe" -Force
+            Compress-Archive -Path "agent/dist/AI_NetController_HostAgent" -DestinationPath "AI_NetController_HostAgent_${tag}_win64_portable.zip" -Force
+          }
+          if (Test-Path "agent/dist/AI_NetController_HostAgent_standalone.exe") {
+            if ($env:AI_CODESIGN_THUMBPRINT) {
+              python agent/packaging.py sign "agent/dist/AI_NetController_HostAgent_standalone.exe"
+            } else {
+              python agent/packaging.py sign "agent/dist/AI_NetController_HostAgent_standalone.exe" --allow-self-signed --skip-timestamp
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item "agent/dist/AI_NetController_HostAgent_standalone.exe" "AI_NetController_HostAgent_${tag}_win64.exe" -Force
           }
 
       - name: Upload Windows Agent artifacts
@@ -129,33 +134,22 @@ jobs:
           flutter test test/
 
       - name: Build release Android APKs (arm64-v8a + Universal)
-        working-directory: apps/mobile
         env:
           RELEASE_TAG_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
         run: |
           set -euo pipefail
           TAG="$RELEASE_TAG_INPUT"
-          if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then TAG="v0.100.0"; fi
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then
+            TAG="$(python3 -c 'from scripts._release_common import get_release_tag; print(get_release_tag())')"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "Invalid release tag format: $TAG" >&2
             exit 1
           fi
+          python3 scripts/build_android_app.py --setup-gradle-only
+          cd apps/mobile
           flutter config --jdk-dir="$JAVA_HOME"
-          python3 -c '
-          import os, pathlib
-          block = "pluginManagement {\n    repositories {\n        google()\n        mavenCentral()\n        gradlePluginPortal()\n    }\n}\n"
-          init_d = pathlib.Path.home() / ".gradle" / "init.d"
-          init_d.mkdir(parents=True, exist_ok=True)
-          (init_d / "flutter-plugin-repos.init.gradle").write_text("beforeSettings { s ->\n    s.pluginManagement {\n        repositories {\n            google()\n            mavenCentral()\n            gradlePluginPortal()\n        }\n    }\n}\n")
-          fl_root = os.environ.get("FLUTTER_ROOT", "")
-          if fl_root:
-              s_file = pathlib.Path(fl_root) / "packages" / "flutter_tools" / "gradle" / "settings.gradle.kts"
-              if s_file.is_file():
-                  txt = s_file.read_text()
-                  if "pluginManagement" not in txt:
-                      s_file.write_text(block + "\n" + txt)
-          '
-          # Build clean arm64-v8a split APK (strips non-arm64 CMake/JNI .so libs, keeps versionCode 1000)
+          # Build clean arm64-v8a split APK (strips non-arm64 CMake/JNI .so libs)
           flutter build apk --release --split-per-abi
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "../../AI_NetController_${TAG}_arm64-v8a.apk"
           # Build true Universal APK containing arm64-v8a, armeabi-v7a, and x86_64
@@ -194,8 +188,10 @@ jobs:
         run: |
           set -euo pipefail
           TAG="$RELEASE_TAG_INPUT"
-          if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then TAG="v0.100.0"; fi
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then
+            TAG="$(python3 -c 'from scripts._release_common import get_release_tag; print(get_release_tag())')"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "Invalid release tag format: $TAG" >&2
             exit 1
           fi

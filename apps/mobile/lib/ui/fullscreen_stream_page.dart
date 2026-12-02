@@ -59,6 +59,7 @@ class FullscreenStreamPage extends StatefulWidget {
   final void Function(Map<String, dynamic> telemetry)? onTelemetry;
   final ValueChanged<String>? onQualityPresetChanged;
   final ValueChanged<int>? onTargetFpsChanged;
+  final void Function(Uint8List? frameBytes)? onAskAiAboutScreen;
 
   const FullscreenStreamPage({
     super.key,
@@ -84,6 +85,7 @@ class FullscreenStreamPage extends StatefulWidget {
     this.onTelemetry,
     this.onQualityPresetChanged,
     this.onTargetFpsChanged,
+    this.onAskAiAboutScreen,
   });
 
   @override
@@ -195,6 +197,7 @@ class _FullscreenStreamPageState extends State<FullscreenStreamPage>
         onTelemetry: widget.onTelemetry,
         onQualityPresetChanged: widget.onQualityPresetChanged,
         onTargetFpsChanged: widget.onTargetFpsChanged,
+        onAskAiAboutScreen: widget.onAskAiAboutScreen,
       ),
     );
   }

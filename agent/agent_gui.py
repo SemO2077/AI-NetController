@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AI NetController - Cyber Glassmorphic Desktop Control Center (v0.100.0 Beta)
+AI NetController - Cyber Glassmorphic Desktop Control Center (v0.110.0 Beta)
 ================================================================================
 Ground-up rebuild mirroring the Mobile Companion design language:
   - Deep Abyssal Void (#040812) backdrop with top-right Cyan (#00F0FF) &
@@ -154,7 +154,7 @@ except (ImportError, ModuleNotFoundError):
             show_uninstall_dialog,
         )
     except (ImportError, ModuleNotFoundError):
-        APP_VERSION = "0.100.0"
+        APP_VERSION = "0.110.0"
         create_desktop_shortcut = None
         create_native_shortcut = None
         is_autostart_enabled = None
@@ -212,7 +212,7 @@ class HostDaemonState:
         self.start_time = time.time()
 
         self.is_running = True
-        self.is_paused = False
+        self.is_paused = bool(self.config.get("paused", False))
         self.mdns_enabled = bool(self.config.get("mdns_enabled", True))
         self.view_only_mode = bool(self.config.get("view_only_mode", False))
         self.require_hitl_approval = bool(self.config.get("require_hitl_approval", True))
@@ -1021,18 +1021,27 @@ class HostDaemonDesktopGUI:
         btn._base_border = border  # type: ignore[attr-defined]
 
         def _on_enter(_e: Any) -> None:
-            bfg = getattr(btn, "_base_fg", fg)
-            bbg = getattr(btn, "_base_bg", bg)
-            bbr = getattr(btn, "_base_border", border)
-            btn.configure(bg=mix_hex(bbg, bfg, 0.24), highlightbackground=mix_hex(bbr, bfg, 0.50))
+            try:
+                bfg = getattr(btn, "_base_fg", fg)
+                bbg = getattr(btn, "_base_bg", bg)
+                bbr = getattr(btn, "_base_border", border)
+                btn.configure(bg=mix_hex(bbg, bfg, 0.24), highlightbackground=mix_hex(bbr, bfg, 0.50))
+            except Exception:
+                pass
 
         def _on_leave(_e: Any) -> None:
-            btn.configure(bg=getattr(btn, "_base_bg", bg), highlightbackground=getattr(btn, "_base_border", border))
+            try:
+                btn.configure(bg=getattr(btn, "_base_bg", bg), highlightbackground=getattr(btn, "_base_border", border))
+            except Exception:
+                pass
 
         def _on_press(_e: Any) -> None:
-            bfg = getattr(btn, "_base_fg", fg)
-            bbg = getattr(btn, "_base_bg", bg)
-            btn.configure(bg=mix_hex(bbg, bfg, 0.42))
+            try:
+                bfg = getattr(btn, "_base_fg", fg)
+                bbg = getattr(btn, "_base_bg", bg)
+                btn.configure(bg=mix_hex(bbg, bfg, 0.42))
+            except Exception:
+                pass
 
         btn.bind("<Enter>", _on_enter)
         btn.bind("<Leave>", _on_leave)
@@ -2487,6 +2496,7 @@ class HostDaemonDesktopGUI:
                 (self.var_hmac_auth, "requireHmacAuth"),
                 (self.var_aead, "requireAead"),
                 (self.var_tls, "requireTls"),
+                (self.var_mdns, "mdnsEnabled"),
             ):
                 desired = bool(snap[snap_key])
                 if bool(tk_var.get()) != desired:
@@ -2779,8 +2789,16 @@ class HostDaemonDesktopGUI:
         btn_row = tk.Frame(body, bg=p.SURFACE)
         btn_row.pack(side="bottom", fill="x", pady=(8, 0))
 
+        tick_ref: Dict[str, Optional[str]] = {"id": None}
+
         def _decide(ok: bool) -> None:
             decision["approved"] = ok
+            if tick_ref["id"] is not None:
+                try:
+                    modal.after_cancel(tick_ref["id"])
+                except Exception:
+                    pass
+                tick_ref["id"] = None
             try:
                 modal.destroy()
             except Exception:
@@ -2840,6 +2858,7 @@ class HostDaemonDesktopGUI:
         remaining = {"secs": 25}
 
         def _tick() -> None:
+            tick_ref["id"] = None
             if not modal.winfo_exists():
                 return
             remaining["secs"] -= 1
@@ -2847,9 +2866,9 @@ class HostDaemonDesktopGUI:
                 _decide(False)
                 return
             countdown_lbl.configure(text=f"Auto-deny timeout in {remaining['secs']}s")
-            modal.after(1000, _tick)
+            tick_ref["id"] = modal.after(1000, _tick)
 
-        modal.after(1000, _tick)
+        tick_ref["id"] = modal.after(1000, _tick)
         self.root.wait_window(modal)
         return decision["approved"]
 
@@ -2930,14 +2949,14 @@ class HostDaemonDesktopGUI:
                     self._make_cyber_button(row, "Disconnect", lambda i=cid: self.state.disconnect_client(i), fg=p.WARNING, bg=p.WARNING_SOFT, border=p.WARNING, pad_x=10, pad_y=3, font_size=8).pack(side="right", padx=(8, 0))
                     tk.Label(row, text=f"{dev} [{ip}]", font=(self.mono_font, 9), fg=p.TEXT_PRIMARY, bg=p.TERMINAL_BG, anchor="w").pack(side="left", fill="x", expand=True)
 
-    def _open_setup_wizard(self) -> None:
+    def _open_setup_wizard(self, _initial_step: int = 0) -> None:
         if self._setup_win is not None and self._setup_win.winfo_exists():
             self._setup_win.lift()
             return
         p = self._palette
         win = tk.Toplevel(self.root)
-        win.title("AI NetController — Guided Setup & Feature Customizer")
-        w, _ = self._clamp_modal_geometry(win, 680, 500, min_w=460, min_h=380)
+        win.title("AI NetController — Guided First-Run Setup")
+        w, _ = self._clamp_modal_geometry(win, 720, 540, min_w=480, min_h=410)
         win.configure(bg=p.BACKGROUND)
         if callable(apply_window_icon):
             apply_window_icon(win)
@@ -2955,7 +2974,7 @@ class HostDaemonDesktopGUI:
         card.pack(fill="both", expand=True, padx=14, pady=14)
         b = card._body  # type: ignore[attr-defined]
 
-        wiz_step = {"index": 0}
+        wiz_step = {"index": max(0, min(3, int(_initial_step)))}
         dont_show_var = tk.BooleanVar(value=True)
 
         # Bottom-pinned navigation bar guarantees buttons remain accessible at any screen height
@@ -2964,7 +2983,7 @@ class HostDaemonDesktopGUI:
 
         tk.Checkbutton(
             btn_r,
-            text="Don't show automatically on startup",
+            text="Don't show automatically next time",
             variable=dont_show_var,
             font=(self.ui_font, 8),
             fg=p.TEXT_SECONDARY,
@@ -2978,14 +2997,42 @@ class HostDaemonDesktopGUI:
         nav_right.pack(side="right")
 
         def _save_all_and_close() -> None:
-            self._sync_toggles()
-            self._toggle_autostart()
             with self.state.lock:
+                self.state.view_only_mode = bool(self.var_view_only.get())
+                self.state.require_hitl_approval = bool(self.var_hitl.get())
+                self.state.clipboard_sync_allowed = bool(self.var_clipboard.get())
+                self.state.auto_lock_on_disconnect = bool(self.var_autolock.get())
+                self.state.auto_ban_intrusion = bool(self.var_autoban.get())
+                self.state.subnet_geofence_only = bool(self.var_geofence.get())
+                self.state.mdns_enabled = bool(self.var_mdns.get())
+                self.state.start_minimized = bool(self.var_start_minimized.get())
+                self.state.close_to_tray = bool(self.var_close_to_tray.get())
+                self.state.file_transfer_enabled = bool(self.var_file_transfer.get())
+                self.state.audio_control_enabled = bool(self.var_audio_control.get())
+                self.state.ollama_bridge_enabled = bool(self.var_ollama_bridge.get())
+                self.state.require_hmac_auth = bool(self.var_hmac_auth.get())
+                self.state.require_aead = bool(self.var_aead.get())
+                self.state.require_tls = bool(self.var_tls.get())
                 self.state.setup_completed = bool(dont_show_var.get())
-            self.state.save_policy_config()
+                autostart_changed = bool(self.var_autostart.get()) != bool(self.state.autostart_on_boot)
+            if autostart_changed:
+                self._toggle_autostart()
+            else:
+                self.state.save_policy_config()
             self.state.add_log("SYSTEM", "Guided Host Setup & Feature Customization saved.")
             self._refresh_ui()
             win.destroy()
+
+        def _switch_wiz_theme(mode: str) -> None:
+            cur = wiz_step["index"]
+            self.set_theme_mode(mode)
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+            self._setup_win = None
+            self._open_setup_wizard(_initial_step=cur)
 
         btn_back = self._make_cyber_button(
             nav_right, "◀ Back", lambda: _go_step(wiz_step["index"] - 1),
@@ -3000,30 +3047,31 @@ class HostDaemonDesktopGUI:
         btn_next.pack(side="left", padx=(0, 6))
 
         btn_finish = self._make_cyber_button(
-            nav_right, "Save & Finish", _save_all_and_close,
+            nav_right, "Finish & Start", _save_all_and_close,
             fg=p.ON_PRIMARY, bg=p.SUCCESS, border=p.SUCCESS, pad_x=14, pad_y=6,
         )
         btn_finish.pack(side="left")
 
         # Top title + interactive step indicator pills
         tk.Label(
-            b, text="AI NetController Host Agent Setup",
+            b, text="Welcome to AI NetController — PC Host Setup",
             font=(self.ui_font, 13, "bold"), fg=p.PRIMARY, bg=p.SURFACE,
         ).pack(anchor="w")
 
         step_bar = tk.Frame(b, bg=p.SURFACE)
         step_bar.pack(fill="x", pady=(8, 10))
         step_pills: List[tk.Label] = []
-        for idx, st_title in enumerate(("1. Startup & Tray", "2. Modules", "3. Security & Pairing")):
+        step_titles = ("1. Welcome & Look", "2. Pair Devices", "3. Features", "4. Safety & Ready")
+        for idx, st_title in enumerate(step_titles):
             pill = tk.Label(
                 step_bar,
                 text=f"  {st_title}  ",
-                font=(self.ui_font, 9, "bold"),
-                padx=8,
+                font=(self.ui_font, 8, "bold"),
+                padx=7,
                 pady=4,
                 cursor="hand2",
             )
-            pill.pack(side="left", padx=(0, 8))
+            pill.pack(side="left", padx=(0, 6))
             pill.bind("<Button-1>", lambda _e, i=idx: _go_step(i))
             step_pills.append(pill)
 
@@ -3034,7 +3082,7 @@ class HostDaemonDesktopGUI:
         content_box.pack(fill="both", expand=True)
 
         def _go_step(target_idx: int) -> None:
-            idx = max(0, min(2, int(target_idx)))
+            idx = max(0, min(3, int(target_idx)))
             wiz_step["index"] = idx
             for i, pill_lbl in enumerate(step_pills):
                 active = (i == idx)
@@ -3043,7 +3091,7 @@ class HostDaemonDesktopGUI:
                     bg=p.PRIMARY if active else p.SURFACE_ELEVATED,
                 )
             btn_back.configure(state="normal" if idx > 0 else "disabled")
-            btn_next.configure(state="normal" if idx < 2 else "disabled")
+            btn_next.configure(state="normal" if idx < 3 else "disabled")
 
             for child in content_box.winfo_children():
                 child.destroy()
@@ -3051,59 +3099,134 @@ class HostDaemonDesktopGUI:
             if idx == 0:
                 tk.Label(
                     content_box,
-                    text="Step 1 — Startup, Tray & Installation Options",
+                    text="Step 1 — What This PC Agent Does & Choose Your Theme",
                     font=(self.ui_font, 10, "bold"), fg=p.PRIMARY, bg=p.TERMINAL_BG,
-                ).pack(anchor="w", pady=(0, 4))
+                ).pack(anchor="w", pady=(0, 6))
                 tk.Label(
                     content_box,
-                    text="Choose whether AI NetController launches on Windows sign-in or stays accessible in the background tray:",
-                    font=(self.ui_font, 9), fg=p.TEXT_SECONDARY, bg=p.TERMINAL_BG,
-                    wraplength=max(320, w - 72), justify="left",
-                ).pack(anchor="w", pady=(0, 8))
+                    text=(
+                        "This lightweight tray agent lets your phone, web console, and AI Companion "
+                        "safely control this PC over your local Wi-Fi/LAN:\n\n"
+                        "• View & control your screen smoothly\n"
+                        "• Share files, clipboard & wake your PC over LAN\n"
+                        "• Let your AI Companion launch your preferred browser or run checks (with PIN + approval)"
+                    ),
+                    font=(self.ui_font, 9), fg=p.TEXT_PRIMARY, bg=p.TERMINAL_BG,
+                    wraplength=max(340, w - 76), justify="left",
+                ).pack(anchor="w", pady=(0, 14))
 
-                for txt, var in (
-                    ("Run automatically when Windows signs in (Run on Startup)", self.var_autostart),
-                    ("Start minimized in System Tray on launch", self.var_start_minimized),
-                    ("Minimize to System Tray when closing window (Uncheck to exit on close)", self.var_close_to_tray),
-                ):
-                    tk.Checkbutton(
-                        content_box, text=txt, variable=var,
-                        font=(self.ui_font, 9), fg=p.TEXT_PRIMARY, bg=p.TERMINAL_BG,
-                        selectcolor=p.SURFACE_ELEVATED, activebackground=p.TERMINAL_BG,
-                        activeforeground=p.TEXT_PRIMARY,
-                    ).pack(anchor="w", pady=3)
-
-                act_f = tk.Frame(content_box, bg=p.TERMINAL_BG)
-                act_f.pack(fill="x", pady=(12, 0))
+                theme_row = tk.Frame(content_box, bg=p.SURFACE, padx=12, pady=10, highlightthickness=1, highlightbackground=p.GLASS_BORDER_IDLE)
+                theme_row.pack(fill="x", pady=(4, 0))
+                tk.Label(
+                    theme_row, text="Appearance Theme:",
+                    font=(self.ui_font, 9, "bold"), fg=p.TEXT_PRIMARY, bg=p.SURFACE,
+                ).pack(side="left", padx=(0, 10))
                 self._make_cyber_button(
-                    act_f, "Open PC Installer / Repair...", self._trigger_install_dialog,
-                    fg=p.PRIMARY, bg=p.PRIMARY_SOFT, border=p.PRIMARY, pad_x=12, pad_y=5,
-                ).pack(side="left", padx=(0, 8))
+                    theme_row,
+                    "Obsidian Dark",
+                    lambda: _switch_wiz_theme("dark"),
+                    fg=p.ON_PRIMARY if p.theme_mode == "dark" else p.TEXT_PRIMARY,
+                    bg=p.PRIMARY if p.theme_mode == "dark" else p.SURFACE_ELEVATED,
+                    border=p.PRIMARY, pad_x=10, pad_y=4, font_size=8,
+                ).pack(side="left", padx=(0, 6))
                 self._make_cyber_button(
-                    act_f, "Create Desktop Shortcut", self._create_shortcut_now,
-                    fg=p.SUCCESS, bg=p.SUCCESS_SOFT, border=p.SUCCESS, pad_x=12, pad_y=5,
+                    theme_row,
+                    "Daylight Light",
+                    lambda: _switch_wiz_theme("light"),
+                    fg=p.ON_PRIMARY if p.theme_mode == "light" else p.TEXT_PRIMARY,
+                    bg=p.PRIMARY if p.theme_mode == "light" else p.SURFACE_ELEVATED,
+                    border=p.PRIMARY, pad_x=10, pad_y=4, font_size=8,
                 ).pack(side="left")
 
             elif idx == 1:
                 tk.Label(
                     content_box,
-                    text="Step 2 — Enable or Disable Optional Daemon Modules",
+                    text="Step 2 — Pair Your Phone or Browser Now",
+                    font=(self.ui_font, 10, "bold"), fg=p.PRIMARY, bg=p.TERMINAL_BG,
+                ).pack(anchor="w", pady=(0, 4))
+                tk.Label(
+                    content_box,
+                    text="Scan this QR code in AI NetController (or enter the IP & 6-digit PIN in your phone or Web Console):",
+                    font=(self.ui_font, 9), fg=p.TEXT_SECONDARY, bg=p.TERMINAL_BG,
+                    wraplength=max(340, w - 76), justify="left",
+                ).pack(anchor="w", pady=(0, 8))
+
+                split = tk.Frame(content_box, bg=p.TERMINAL_BG)
+                split.pack(fill="both", expand=True)
+
+                uri = self.state.get_pairing_uri()
+                qr_frame = tk.Frame(split, bg=p.SURFACE, padx=8, pady=8, highlightthickness=1, highlightbackground=p.PRIMARY)
+                qr_frame.pack(side="left", padx=(0, 14), anchor="n")
+                qr_lbl = tk.Label(qr_frame, bg="#FFFFFF")
+                qr_lbl.pack()
+                if HAS_IMAGETK:
+                    qr_img = render_qr_card_image(
+                        uri, pixel_size=148, dark_hex="#141530", light_hex="#FFFFFF", accent_hex=p.PRIMARY
+                    )
+                    if qr_img is not None:
+                        self._wizard_qr_photo = ImageTk.PhotoImage(qr_img)
+                        qr_lbl.configure(image=self._wizard_qr_photo)
+                    else:
+                        qr_lbl.configure(text="QR unavailable\nUse PIN ->", fg="#141530", font=(self.mono_font, 9))
+                else:
+                    qr_lbl.configure(text="Scan or copy PIN ->", fg="#141530", font=(self.mono_font, 9))
+
+                right = tk.Frame(split, bg=p.TERMINAL_BG)
+                right.pack(side="left", fill="both", expand=True)
+                snap = self.state.get_snapshot()
+                tk.Label(
+                    right, text=f"6-Digit Pairing PIN:  {self.state.pairing_pin}",
+                    font=(self.mono_font, 14, "bold"), fg=p.SUCCESS, bg=p.TERMINAL_BG,
+                ).pack(anchor="w", pady=(2, 4))
+                tk.Label(
+                    right, text=f"PC Address:  {snap['localIp']}:{snap['port']}",
+                    font=(self.mono_font, 10, "bold"), fg=p.PRIMARY, bg=p.TERMINAL_BG,
+                ).pack(anchor="w", pady=(0, 4))
+                tk.Label(
+                    right, text=f"PIN rotates every {self.state.pin_ttl_seconds}s for security.",
+                    font=(self.ui_font, 8), fg=p.TEXT_SECONDARY, bg=p.TERMINAL_BG,
+                ).pack(anchor="w", pady=(0, 10))
+
+                act_row = tk.Frame(right, bg=p.TERMINAL_BG)
+                act_row.pack(fill="x", pady=(4, 0))
+                self._make_cyber_button(
+                    act_row, "Copy PIN", self._copy_pin,
+                    fg=p.ON_PRIMARY, bg=p.SUCCESS, border=p.SUCCESS, pad_x=10, pad_y=4, font_size=8,
+                ).pack(side="left", padx=(0, 6))
+                self._make_cyber_button(
+                    act_row, "Copy Pair Link", self._copy_pairing_uri,
+                    fg=p.PRIMARY, bg=p.PRIMARY_SOFT, border=p.PRIMARY, pad_x=10, pad_y=4, font_size=8,
+                ).pack(side="left", padx=(0, 6))
+
+                def _wiz_new_pin() -> None:
+                    self._refresh_pin_only()
+                    _go_step(1)
+
+                self._make_cyber_button(
+                    act_row, "New PIN", _wiz_new_pin,
+                    fg=p.TEXT_PRIMARY, bg=p.SURFACE_ELEVATED, border=p.GLASS_BORDER_IDLE, pad_x=10, pad_y=4, font_size=8,
+                ).pack(side="left")
+
+            elif idx == 2:
+                tk.Label(
+                    content_box,
+                    text="Step 3 — Everyday Features & Startup",
                     font=(self.ui_font, 10, "bold"), fg=p.SECONDARY, bg=p.TERMINAL_BG,
                 ).pack(anchor="w", pady=(0, 4))
                 tk.Label(
                     content_box,
-                    text="Disable any subsystem you do not need. Disabled modules reject remote requests immediately:",
+                    text="Choose how AI NetController behaves on this PC (you can change these anytime in Settings):",
                     font=(self.ui_font, 9), fg=p.TEXT_SECONDARY, bg=p.TERMINAL_BG,
-                    wraplength=max(320, w - 72), justify="left",
+                    wraplength=max(340, w - 76), justify="left",
                 ).pack(anchor="w", pady=(0, 6))
 
                 for txt, var in (
-                    ("ZeroConf / mDNS LAN Auto-Discovery Broadcast", self.var_mdns),
-                    ("Bidirectional Clipboard Synchronization", self.var_clipboard),
-                    ("Remote File Transfer Receiver", self.var_file_transfer),
-                    ("Remote Audio & Media Key Control", self.var_audio_control),
-                    ("Local Ollama AI Bridge", self.var_ollama_bridge),
-                    ("View-Only Presentation Mode (Block remote mouse & keyboard)", self.var_view_only),
+                    ("Start automatically when I sign in to Windows", self.var_autostart),
+                    ("Keep running quietly in System Tray when closed", self.var_close_to_tray),
+                    ("Allow automatic Wi-Fi discovery (mDNS)", self.var_mdns),
+                    ("Share clipboard & files between phone and PC", self.var_clipboard),
+                    ("Allow remote file transfers & volume/media control", self.var_audio_control),
+                    ("Allow Local Ollama AI Bridge on this PC", self.var_ollama_bridge),
                 ):
                     tk.Checkbutton(
                         content_box, text=txt, variable=var,
@@ -3112,34 +3235,47 @@ class HostDaemonDesktopGUI:
                         activeforeground=p.TEXT_PRIMARY,
                     ).pack(anchor="w", pady=2)
 
+                act_f = tk.Frame(content_box, bg=p.TERMINAL_BG)
+                act_f.pack(fill="x", pady=(10, 0))
+                self._make_cyber_button(
+                    act_f, "Install App on PC...", self._trigger_install_dialog,
+                    fg=p.PRIMARY, bg=p.PRIMARY_SOFT, border=p.PRIMARY, pad_x=12, pad_y=4, font_size=8,
+                ).pack(side="left", padx=(0, 8))
+                self._make_cyber_button(
+                    act_f, "Create Desktop Shortcut", self._create_shortcut_now,
+                    fg=p.SUCCESS, bg=p.SUCCESS_SOFT, border=p.SUCCESS, pad_x=12, pad_y=4, font_size=8,
+                ).pack(side="left")
+
             else:
                 tk.Label(
                     content_box,
-                    text="Step 3 — Security Posture & Companion Pairing",
+                    text="Step 4 — Safety Preset & Ready to Use",
                     font=(self.ui_font, 10, "bold"), fg=p.SUCCESS, bg=p.TERMINAL_BG,
                 ).pack(anchor="w", pady=(0, 6))
 
                 prof_row = tk.Frame(content_box, bg=p.TERMINAL_BG)
                 prof_row.pack(fill="x", pady=(0, 10))
                 self._make_cyber_button(
-                    prof_row, "Balanced (Default)", lambda: self._apply_profile("balanced"),
+                    prof_row, "Balanced (Recommended)", lambda: (self._apply_profile("balanced"), _go_step(3)),
                     fg=p.PRIMARY, bg=p.PRIMARY_SOFT, border=p.PRIMARY, pad_x=10, pad_y=4, font_size=8,
                 ).pack(side="left", padx=(0, 6))
                 self._make_cyber_button(
-                    prof_row, "Strict Zero-Trust", lambda: self._apply_profile("zero_trust"),
+                    prof_row, "Strict Security", lambda: (self._apply_profile("zero_trust"), _go_step(3)),
                     fg=p.ACCENT, bg=p.ACCENT_SOFT, border=p.ACCENT, pad_x=10, pad_y=4, font_size=8,
                 ).pack(side="left", padx=(0, 6))
                 self._make_cyber_button(
-                    prof_row, "View-Only", lambda: self._apply_profile("view_only"),
+                    prof_row, "View-Only Screen", lambda: (self._apply_profile("view_only"), _go_step(3)),
                     fg=p.WARNING, bg=p.WARNING_SOFT, border=p.WARNING, pad_x=10, pad_y=4, font_size=8,
                 ).pack(side="left")
 
+                snap = self.state.get_snapshot()
                 summary_txt = (
-                    f"1. Endpoint URI      : {self.state.get_snapshot()['wsUri']}\n"
-                    f"2. Ephemeral PIN     : {self.state.pairing_pin} (rotates every {self.state.pin_ttl_seconds}s)\n"
-                    f"3. Secret Protection : DPAPI + Current-User NTFS DACL\n"
-                    f"4. AV/SAC Hygiene    : Pure Win32 COM shortcuts, UPX=OFF, Zero .vbs/.bat\n"
-                    f"5. Execution Firewall: AST Normalizer + Local HITL Prompt ({'ON' if self.state.require_hitl_approval else 'OFF'})"
+                    f"1. Status          : Agent Ready • {snap['localIp']}:{snap['port']}\n"
+                    f"2. Current PIN     : {self.state.pairing_pin} (auto-refreshes every {self.state.pin_ttl_seconds}s)\n"
+                    f"3. Safety Profile  : {self.state.security_profile.upper()} "
+                    f"(Approval Prompt: {'ON' if self.state.require_hitl_approval else 'OFF'})\n"
+                    f"4. View-Only Mode  : {'ON (Screen only)' if self.state.view_only_mode else 'OFF (Full mouse/keyboard/AI)'}\n"
+                    f"5. Tip             : Close this window anytime — the tray icon keeps running!"
                 )
                 tk.Label(
                     content_box, text=summary_txt, font=(self.mono_font, 9), fg=p.TEXT_PRIMARY,
@@ -3147,7 +3283,7 @@ class HostDaemonDesktopGUI:
                     highlightthickness=1, highlightbackground=p.GLASS_BORDER_IDLE,
                 ).pack(fill="both", expand=True)
 
-        _go_step(0)
+        _go_step(wiz_step["index"])
 
     # ------------------------------------------------------------------
     # LIVE APPLE LIQUID GLASS THEME & ACCENT HOT-SWAP

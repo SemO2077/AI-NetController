@@ -25,6 +25,7 @@ import secrets
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote as _url_quote
 
 logger = logging.getLogger("AI-NetController-Config")
 
@@ -52,34 +53,43 @@ class _DATA_BLOB(ctypes.Structure):
     ]
 
 
-def _get_dpapi_bindings():
-    """Configures 64-bit safe argtypes/restype for Windows DPAPI and LocalFree."""
+_DPAPI_CONFIGURED: bool = False
+_KERNEL32_LOCAL_FREE: Optional[Any] = None
+
+
+def _get_dpapi_bindings() -> Tuple[Any, Any]:
+    """Configures 64-bit safe argtypes/restype for Windows DPAPI and a private LocalFree binding."""
+    global _DPAPI_CONFIGURED, _KERNEL32_LOCAL_FREE
     crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
-    blob_ptr = ctypes.POINTER(_DATA_BLOB)
-    crypt32.CryptProtectData.argtypes = [
-        blob_ptr,
-        wintypes.LPCWSTR,
-        blob_ptr,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        blob_ptr,
-    ]
-    crypt32.CryptProtectData.restype = wintypes.BOOL
-    crypt32.CryptUnprotectData.argtypes = [
-        blob_ptr,
-        ctypes.c_void_p,
-        blob_ptr,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        blob_ptr,
-    ]
-    crypt32.CryptUnprotectData.restype = wintypes.BOOL
-    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
-    kernel32.LocalFree.restype = wintypes.HLOCAL
-    return crypt32, kernel32
+    if not _DPAPI_CONFIGURED:
+        blob_ptr = ctypes.POINTER(_DATA_BLOB)
+        crypt32.CryptProtectData.argtypes = [
+            blob_ptr,
+            wintypes.LPCWSTR,
+            blob_ptr,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            blob_ptr,
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+        crypt32.CryptUnprotectData.argtypes = [
+            blob_ptr,
+            ctypes.c_void_p,
+            blob_ptr,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            blob_ptr,
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+        _DPAPI_CONFIGURED = True
+    if _KERNEL32_LOCAL_FREE is None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
+        _KERNEL32_LOCAL_FREE = kernel32
+    return crypt32, _KERNEL32_LOCAL_FREE
 
 
 def _dpapi_protect(plaintext: str) -> str:
@@ -132,7 +142,9 @@ def _dpapi_unprotect(stored: str) -> Optional[str]:
         logger.warning("Encrypted Windows DPAPI secret cannot be decrypted on non-Windows host")
         return None
     try:
-        raw_enc = base64.b64decode(stored[len(_DPAPI_PREFIX):].encode("ascii"))
+        raw_enc = base64.b64decode(stored[len(_DPAPI_PREFIX):].encode("ascii"), validate=True)
+        if not raw_enc:
+            return None
         crypt32, kernel32 = _get_dpapi_bindings()
         enc_buf = (ctypes.c_ubyte * len(raw_enc)).from_buffer_copy(raw_enc)
         entropy_buf = (ctypes.c_ubyte * len(_DPAPI_ENTROPY)).from_buffer_copy(_DPAPI_ENTROPY)
@@ -235,7 +247,7 @@ def _generate_default_config() -> Dict[str, Any]:
     pairing_pin = _generate_strong_pin()
 
     return {
-        "version": "0.100.0",
+        "version": "0.110.0",
         "protocol": "AI-NET/3.0-SECURE",
         "bind_host": DEFAULT_HOST,
         "port": DEFAULT_PORT,
@@ -433,7 +445,7 @@ def _validate_and_sanitize_config(
     if unprot_pin and len(unprot_pin.strip()) == 6 and unprot_pin.strip().isdigit():
         merged["pairing_pin"] = unprot_pin.strip()
 
-    merged["version"] = "0.100.0"
+    merged["version"] = "0.110.0"
     return merged
 
 
@@ -571,8 +583,7 @@ def ensure_fresh_pin(cfg: Optional[Dict[str, Any]] = None) -> Tuple[str, int, bo
         now = int(time.time())
         if not pin or len(pin) != 6 or not pin.isdigit() or (now - issued_at) >= ttl:
             new_pin = regenerate_pin()
-            refreshed = load_config()
-            return new_pin, int(refreshed.get("pin_issued_at", now)), True
+            return new_pin, int(time.time()), True
         return pin, issued_at, False
 
 
@@ -589,9 +600,11 @@ def build_pairing_uri(
     persistent long-lived master pairing_token.
     """
     scheme = "wss" if tls else "ws"
-    clean_fp = str(tls_fingerprint or "").strip().lower()
+    clean_host = _url_quote(str(host_ip or "").strip(), safe=".:[]-")
+    clean_pin = "".join(ch for ch in str(pin or "") if ch.isdigit())[:6]
+    clean_fp = "".join(ch for ch in str(tls_fingerprint or "").strip().lower() if ch in "0123456789abcdef")
     fp_part = f"&fp={clean_fp}" if (tls and clean_fp) else ""
-    return f"ainet://pair?proto={scheme}&host={host_ip}&port={int(port)}&pin={pin}{fp_part}"
+    return f"ainet://pair?proto={scheme}&host={clean_host}&port={int(port)}&pin={clean_pin}{fp_part}"
 
 
 def update_config(**kwargs: Any) -> Dict[str, Any]:
@@ -600,7 +613,7 @@ def update_config(**kwargs: Any) -> Dict[str, Any]:
         cfg = load_config()
         cfg.update(kwargs)
         save_config(cfg)
-        return load_config()
+        return _validate_and_sanitize_config(cfg, _generate_default_config(), prefer_env_secret=False)
 
 
 load_or_create_config = load_config

@@ -41,8 +41,9 @@ def main() -> None:
         c_pub = PurePythonX25519.public_key_from_private(c_priv)
         h_sec = PurePythonX25519.compute_shared_secret(h_priv, c_pub)
         c_sec = PurePythonX25519.compute_shared_secret(c_priv, h_pub)
-        assert h_sec == c_sec
-    pure_ecdh_ms = (time.perf_counter() - t0) * 1000
+        if h_sec != c_sec:
+            raise RuntimeError("PurePythonX25519 shared secret mismatch")
+    pure_ecdh_ms = max((time.perf_counter() - t0) * 1000, 1e-6)
     pure_ecdh_rate = rounds_ecdh / (pure_ecdh_ms / 1000)
 
     # Fast Hardware C-extension
@@ -54,8 +55,9 @@ def main() -> None:
         c_pub = FastX25519.public_key_from_private(c_priv)
         h_sec = FastX25519.compute_shared_secret(h_priv, c_pub)
         c_sec = FastX25519.compute_shared_secret(c_priv, h_pub)
-        assert h_sec == c_sec
-    fast_ecdh_ms = (time.perf_counter() - t0) * 1000
+        if h_sec != c_sec:
+            raise RuntimeError("FastX25519 shared secret mismatch")
+    fast_ecdh_ms = max((time.perf_counter() - t0) * 1000, 1e-6)
     fast_ecdh_rate = rounds_ecdh / (fast_ecdh_ms / 1000)
     ecdh_speedup = pure_ecdh_ms / fast_ecdh_ms
 
@@ -79,8 +81,9 @@ def main() -> None:
     for _ in range(aead_rounds):
         ct = cipher.encrypt(nonce, payload, aad=aad)
         pt = cipher.decrypt(nonce, ct, aad=aad)
-        assert pt == payload
-    aead_ms = (time.perf_counter() - t0) * 1000
+        if pt != payload:
+            raise RuntimeError("ChaCha20-Poly1305 decrypt mismatch")
+    aead_ms = max((time.perf_counter() - t0) * 1000, 1e-6)
     aead_rate = aead_rounds / (aead_ms / 1000)
     print(f"  - ChaCha20-Poly1305:    {aead_ms:7.2f} ms ({aead_rate:8.1f} frames/sec, {aead_ms/aead_rounds:.5f} ms/frame)\n")
 
@@ -107,7 +110,7 @@ def main() -> None:
     for i in range(ast_rounds):
         cmd = cmds[i % len(cmds)]
         CommandASTFirewall._inspect_and_sanitize_uncached(cmd)
-    uncached_ast_ms = (time.perf_counter() - t0) * 1000
+    uncached_ast_ms = max((time.perf_counter() - t0) * 1000, 1e-6)
     uncached_ast_rate = ast_rounds / (uncached_ast_ms / 1000)
 
     # Cached (with LRU)
@@ -115,7 +118,7 @@ def main() -> None:
     for i in range(ast_rounds):
         cmd = cmds[i % len(cmds)]
         CommandASTFirewall.inspect_and_sanitize(cmd)
-    cached_ast_ms = (time.perf_counter() - t0) * 1000
+    cached_ast_ms = max((time.perf_counter() - t0) * 1000, 1e-6)
     cached_ast_rate = ast_rounds / (cached_ast_ms / 1000)
     ast_speedup = uncached_ast_ms / cached_ast_ms
 
@@ -144,7 +147,7 @@ def main() -> None:
                 sample_offset = (r * block_h * w_shot + c * block_w) * 4
                 sample_slice = raw_mv[sample_offset:sample_offset + (block_w * 4)]
                 new_grid.append(zlib.crc32(sample_slice))
-    full_delta_ms = (time.perf_counter() - t0) * 1000
+    full_delta_ms = max((time.perf_counter() - t0) * 1000, 1e-6)
     full_delta_rate = delta_rounds / (full_delta_ms / 1000)
 
     # Optimized static frame short-circuit (Desktop idle pipeline)
@@ -163,7 +166,7 @@ def main() -> None:
                     sample_offset = (r * block_h * w_shot + c * block_w) * 4
                     sample_slice = raw_mv[sample_offset:sample_offset + (block_w * 4)]
                     new_grid.append(zlib.crc32(sample_slice))
-    opt_delta_ms = (time.perf_counter() - t0) * 1000
+    opt_delta_ms = max((time.perf_counter() - t0) * 1000, 1e-6)
     opt_delta_rate = delta_rounds / (opt_delta_ms / 1000)
     delta_speedup = full_delta_ms / opt_delta_ms
 

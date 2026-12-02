@@ -389,7 +389,10 @@ class TestCyberGlassUIAndWindowsAVHygiene(unittest.TestCase):
         self.assertIn("'aiohttp'", spec_txt)
 
         self.assertTrue((AGENT_DIR / "AppxManifest.xml").is_file())
-        self.assertTrue((AGENT_DIR / "package_msix.ps1").is_file())
+        self.assertTrue((AGENT_DIR / "packaging.py").is_file())
+        self.assertFalse((AGENT_DIR / "build_exe.bat").exists())
+        self.assertFalse((AGENT_DIR / "sign_binary.ps1").exists())
+        self.assertFalse((AGENT_DIR / "package_msix.ps1").exists())
 
     def test_desktop_gui_builds_cyber_glass_views_and_cleans_up(self):
         if not gui_mod.HAS_TKINTER:

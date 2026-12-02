@@ -1085,21 +1085,38 @@ def render_qr_card_image(
     light_hex: str = "#E2F1FF",
     accent_hex: str = CyberColors.PRIMARY,
 ) -> Optional["Image.Image"]:
-    """Renders a crisp, high-contrast scannable QR card framed in the Cyber theme."""
+    """Renders a crisp, pixel-perfect integer-scaled QR card framed in the Cyber theme."""
     if not HAS_PIL:
         return None
     matrix = generate_qr_matrix(data)
     n = len(matrix)
     quiet = 4
     total_mod = n + quiet * 2
-    scale = max(3, pixel_size // total_mod)
-    qr_px = total_mod * scale
-    pad = 10
-    card_w = qr_px + pad * 2
+    border_px = 2
+    inner_px = max(total_mod, int(pixel_size) - border_px * 2)
+    scale = inner_px // total_mod
+    if scale >= 1:
+        card = Image.new("RGBA", (pixel_size, pixel_size), hex_to_rgba(light_hex, 255))
+        d = ImageDraw.Draw(card)
+        qr_px = total_mod * scale
+        origin = (pixel_size - qr_px) // 2
+        dark_rgba = hex_to_rgba(dark_hex, 255)
+        for r in range(n):
+            y0 = origin + (r + quiet) * scale
+            y1 = y0 + scale - 1
+            for c in range(n):
+                if matrix[r][c]:
+                    x0 = origin + (c + quiet) * scale
+                    d.rectangle((x0, y0, x0 + scale - 1, y1), fill=dark_rgba)
+        d.rectangle((0, 0, pixel_size - 1, pixel_size - 1), outline=hex_to_rgba(accent_hex, 235), width=border_px)
+        return card
 
+    # Fallback for tiny target sizes smaller than 1px per module
+    scale = 2
+    pad = 4
+    card_w = total_mod * scale + pad * 2
     card = Image.new("RGBA", (card_w, card_w), hex_to_rgba(light_hex, 255))
     d = ImageDraw.Draw(card)
-    # Draw crisp dark modules inside quiet zone
     dark_rgba = hex_to_rgba(dark_hex, 255)
     for r in range(n):
         for c in range(n):
@@ -1107,7 +1124,5 @@ def render_qr_card_image(
                 x0 = pad + (c + quiet) * scale
                 y0 = pad + (r + quiet) * scale
                 d.rectangle((x0, y0, x0 + scale - 1, y0 + scale - 1), fill=dark_rgba)
-
-    # Neon cyan outer hairline frame
     d.rectangle((0, 0, card_w - 1, card_w - 1), outline=hex_to_rgba(accent_hex, 235), width=2)
     return card.resize((pixel_size, pixel_size), Image.Resampling.NEAREST)

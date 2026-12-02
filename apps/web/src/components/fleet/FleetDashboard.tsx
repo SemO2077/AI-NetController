@@ -19,6 +19,9 @@ import {
   Monitor,
   QrCode,
   RotateCcw,
+  Sparkles,
+  Bot,
+  CheckCircle2,
 } from 'lucide-react';
 import { HostDevice, WolPacketPayload } from '../../types';
 import { motion, AnimatePresence } from 'motion/react';
@@ -224,7 +227,8 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   const openModal = useUIStore((s) => s.openModal);
   const toggleOmnibar = useUIStore((s) => s.toggleOmnibar);
   const setActiveTab = useUIStore((s) => s.setActiveTab);
-  const setPendingChatPrompt = useUIStore((s) => s.setPendingChatPrompt);
+  const hasCompletedOnboarding = useUIStore((s) => s.hasCompletedOnboarding);
+  const setCompletedOnboarding = useUIStore((s) => s.setCompletedOnboarding);
   const addHostHandler = useMemo(
     () => onOpenAddHostModal || onAddNewHost || (() => openModal('addHost')),
     [onOpenAddHostModal, onAddNewHost, openModal]
@@ -429,13 +433,26 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
       triggerHapticFeedback('medium');
       const prompt =
         language === 'bg'
-          ? `Диагностицирай високото натоварване на хост ${host.name} (${host.ip}, OS: ${host.os}, CPU: ${host.cpuUsage ?? 0}%, RAM: ${host.ramUsage ?? 0}%). Предложи конкретни диагностични команди и оптимизации.`
-          : `Diagnose the high resource load on host ${host.name} (${host.ip}, OS: ${host.os}, CPU: ${host.cpuUsage ?? 0}%, RAM: ${host.ramUsage ?? 0}%). Recommend specific diagnostic commands and remediation steps.`;
-      setPendingChatPrompt(prompt);
-      setActiveTab('chat');
+          ? `Направи одит на здравето и диагностицирай натоварването на ${host.name} (${host.ip}, CPU: ${host.cpuUsage ?? 0}%, RAM: ${host.ramUsage ?? 0}%). Предложи конкретни действия.`
+          : `Run a live health audit and diagnose resource load on ${host.name} (${host.ip}, CPU: ${host.cpuUsage ?? 0}%, RAM: ${host.ramUsage ?? 0}%). Recommend fixes.`;
+      useUIStore.getState().openAiCompanionWith({
+        scope: 'single',
+        targetHostIds: [host.id],
+        prompt,
+        autoSend: true,
+      });
     },
-    [language, setPendingChatPrompt, setActiveTab]
+    [language]
   );
+
+  const handleAskAiHost = useCallback((host: HostDevice) => {
+    triggerHapticFeedback('light');
+    useUIStore.getState().openAiCompanionWith({
+      scope: 'single',
+      targetHostIds: [host.id],
+      autoSend: false,
+    });
+  }, []);
 
   const handleWakeClick = useCallback(
     (e: React.MouseEvent, host: HostDevice) => {
@@ -670,7 +687,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                 {t('fleet_title')}
               </h1>
               <div className="flex items-center gap-1.5 text-[11px] font-semibold tabular-nums mt-0.5 flex-wrap">
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/18 border border-emerald-400/40 text-emerald-300">
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/18 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300">
                   <span className="relative flex h-2 w-2 shrink-0">
                     <span className="beacon-pulse-emerald absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
                     <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
@@ -679,7 +696,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                     {onlineCount} {t('fleet_online')}
                   </span>
                 </span>
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-amber-500/16 border border-amber-400/35 text-amber-300">
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-amber-500/16 border border-amber-500/35 text-amber-700 dark:text-amber-300">
                   <span className="inline-flex h-1.5 w-1.5 rounded-full bg-amber-400 shrink-0" />
                   <span>
                     {offlineCount} {t('fleet_sleeping')}
@@ -802,6 +819,66 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
             </motion.button>
           </div>
         </header>
+
+        {/* Dismissible Getting Started Checklist Strip */}
+        {!hasCompletedOnboarding && (
+          <div className="glass-liquid-subtle border border-[var(--theme-accent)]/35 rounded-[22px] px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-[var(--theme-accent)]/15 text-[var(--theme-accent)] flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-display font-extrabold ink-primary truncate">
+                  {language === 'bg' ? 'Бърз старт за нови потребители' : 'Quick Getting Started Checklist'}
+                </div>
+                <div className="text-[11px] ink-secondary truncate">
+                  {hosts.length > 0
+                    ? language === 'bg'
+                      ? `${hosts.length} компютър(а) добавени • Изпробвайте AI спътника или 60 FPS екрана`
+                      : `${hosts.length} PC(s) added • Try the AI Companion or live Screen Viewer next`
+                    : language === 'bg'
+                    ? 'Стъпка 1: Пуснете PC агента • Стъпка 2: Сдвоете с PIN/QR • Стъпка 3: Попитайте AI'
+                    : 'Step 1: Run PC Agent • Step 2: Pair via PIN/QR • Step 3: Ask the AI Companion'}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHapticFeedback('light');
+                  openModal('onboarding');
+                }}
+                className="h-8 px-3 rounded-full liquid-hero-btn preserve-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>{language === 'bg' ? 'Водач' : 'Guided Wizard'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHapticFeedback('light');
+                  setActiveTab('chat');
+                }}
+                className="h-8 px-3 rounded-full liquid-control-pill text-[11px] font-bold ink-primary flex items-center gap-1.5 cursor-pointer"
+              >
+                <Bot className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+                <span>{language === 'bg' ? 'Отвори AI' : 'Open AI'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHapticFeedback('light');
+                  setCompletedOnboarding();
+                }}
+                className="w-8 h-8 rounded-full liquid-control-pill flex items-center justify-center ink-muted hover:ink-primary cursor-pointer"
+                aria-label={language === 'bg' ? 'Скрий' : 'Dismiss checklist'}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* 2. AIRY FLOATING CAPSULE SEARCH + SCAN + SORT BAR */}
         <div className={`flex items-center gap-2 relative ${isSortMenuOpen ? 'z-50' : 'z-20'}`}>
@@ -1094,13 +1171,35 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                 : 'No Computers Added Yet'
               : t('empty_hosts_title')}
           </h3>
-          <p className="text-xs ink-muted max-w-sm mt-1.5 mb-5 leading-relaxed">
+          <p className="text-xs ink-muted max-w-md mt-1.5 mb-4 leading-relaxed">
             {hosts.length === 0
               ? language === 'bg'
-                ? 'Добавете своя компютър по IP и MAC адрес или сканирайте локалната мрежа за автоматично откриване.'
-                : 'Add your computer by IP & MAC address, or scan your local network to discover active devices.'
+                ? 'Свържете първия си компютър за под 60 секунди чрез съветника или сканиране на мрежата:'
+                : 'Connect your first PC in under 60 seconds using the Guided Wizard or LAN scan:'
               : t('empty_hosts_desc')}
           </p>
+          {hosts.length === 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 w-full max-w-xl text-left mb-5">
+              <div className="p-3 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] text-xs">
+                <div className="font-bold ink-primary">1. {language === 'bg' ? 'Пуснете PC агента' : 'Start PC Agent'}</div>
+                <p className="ink-secondary text-[11px] mt-0.5">
+                  {language === 'bg' ? 'Отворете .EXE на компютъра и вижте 6-цифрения PIN.' : 'Run the .EXE on your PC to reveal a 6-digit PIN & QR.'}
+                </p>
+              </div>
+              <div className="p-3 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] text-xs">
+                <div className="font-bold ink-primary">2. {language === 'bg' ? 'Сдвоете с 1 клик' : 'Pair in 1 Click'}</div>
+                <p className="ink-secondary text-[11px] mt-0.5">
+                  {language === 'bg' ? 'Използвайте Съветника или бутона "Сканирай LAN".' : 'Use Guided Setup or Scan LAN to detect it automatically.'}
+                </p>
+              </div>
+              <div className="p-3 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] text-xs">
+                <div className="font-bold ink-primary">3. {language === 'bg' ? 'Управлявайте с AI' : 'Control & Ask AI'}</div>
+                <p className="ink-secondary text-[11px] mt-0.5">
+                  {language === 'bg' ? 'Стриймвайте екрана или дайте задача на AI спътника.' : 'Stream the screen or instruct the AI across 1 or all PCs.'}
+                </p>
+              </div>
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-center gap-2.5 w-full">
             {hasActiveNarrowing && (
               <button
@@ -1118,9 +1217,20 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                   type="button"
                   onClick={() => {
                     triggerHapticFeedback('light');
+                    openModal('onboarding');
+                  }}
+                  className="h-10 px-4 rounded-full liquid-hero-btn preserve-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>{language === 'bg' ? 'Водач за старт' : 'Guided Setup'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHapticFeedback('light');
                     openModal('quickSetup');
                   }}
-                  className="h-10 px-4 rounded-full squircle-emerald preserve-white font-bold text-xs flex items-center gap-1.5"
+                  className="h-10 px-4 rounded-full squircle-emerald preserve-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                 >
                   <QrCode className="w-4 h-4" />
                   <span>{language === 'bg' ? 'Бързо сдвояване (QR/PIN)' : 'Quick Pair (QR/PIN)'}</span>
@@ -1128,10 +1238,10 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                 <button
                   type="button"
                   onClick={addHostHandler}
-                  className="h-10 px-4 rounded-full liquid-hero-btn font-bold text-xs flex items-center gap-1.5"
+                  className="h-10 px-4 rounded-full liquid-control-pill ink-primary font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                 >
                   <Plus className="w-4 h-4 stroke-[2.5]" />
-                  <span>{language === 'bg' ? 'Добави компютър' : 'Add First PC'}</span>
+                  <span>{language === 'bg' ? 'Добави ръчно' : 'Add Manually'}</span>
                 </button>
               </>
             )}
@@ -1140,7 +1250,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                 type="button"
                 onClick={() => onRescan()}
                 disabled={isScanning}
-                className="h-10 px-4 rounded-full liquid-control-pill text-cyan-400 font-semibold text-xs flex items-center gap-1.5 disabled:opacity-50"
+                className="h-10 px-4 rounded-full liquid-control-pill text-cyan-700 dark:text-cyan-400 font-semibold text-xs flex items-center gap-1.5 disabled:opacity-50"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin' : ''}`} />
                 <span>
@@ -1178,6 +1288,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
               onQuickCommand={onSendCommand}
               onSendInputOpcode={onSendInputOpcode}
               onDiagnoseHost={handleDiagnoseHost}
+              onAskAiHost={handleAskAiHost}
               onOpenDetailsModal={handleOpenDetailsModal}
               onWakeClick={handleWakeClick}
               onNotify={onToast}

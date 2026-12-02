@@ -115,7 +115,7 @@ logger = logging.getLogger("AI-NetController-WindowsIntegration")
 
 APP_NAME = "AI NetController"
 APP_DESCRIPTION = "AI NetController — PC Host Agent & Desktop Control Center"
-APP_VERSION = "0.100.0"
+APP_VERSION = "0.110.0"
 APP_PUBLISHER = "AI NetController"
 MUTEX_NAME = "Global\\AI_NetController_HostAgent_Mutex"
 REG_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -207,6 +207,70 @@ def get_executable_path() -> str:
 # ==============================================================================
 # 2. NATIVE WIN32 SECURITY ACLs & MARK-OF-THE-WEB (ZERO SUBPROCESSES)
 # ==============================================================================
+_CACHED_USER_SID: Optional[str] = None
+
+
+def _get_current_user_sid() -> Optional[str]:
+    """Resolves and caches the current Windows process user SID string."""
+    global _CACHED_USER_SID
+    if _CACHED_USER_SID:
+        return _CACHED_USER_SID
+    if not IS_WINDOWS or not advapi32 or not kernel32:
+        return None
+    TOKEN_QUERY = 0x0008
+    TokenUser = 1
+    h_token = wintypes.HANDLE()
+    p_str_sid = wintypes.LPWSTR()
+    try:
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
+            return None
+
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+        req_len = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(h_token, TokenUser, None, 0, ctypes.byref(req_len))
+        if req_len.value == 0:
+            return None
+
+        buf = (ctypes.c_ubyte * req_len.value)()
+        if not advapi32.GetTokenInformation(h_token, TokenUser, buf, req_len.value, ctypes.byref(req_len)):
+            return None
+
+        # TOKEN_USER first pointer-sized member is PSID
+        psid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+        advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        if not advapi32.ConvertSidToStringSidW(psid, ctypes.byref(p_str_sid)):
+            return None
+
+        _CACHED_USER_SID = ctypes.wstring_at(p_str_sid)
+        return _CACHED_USER_SID
+    except Exception:
+        return None
+    finally:
+        try:
+            if p_str_sid and p_str_sid.value:
+                kernel32.LocalFree(ctypes.cast(p_str_sid, ctypes.c_void_p))
+        except Exception:
+            pass
+        try:
+            if h_token and h_token.value:
+                kernel32.CloseHandle(h_token)
+        except Exception:
+            pass
+
+
 def harden_windows_acl(path: str, is_dir: Optional[bool] = None) -> bool:
     """
     Restricts NTFS permissions on sensitive configuration files/folders strictly to
@@ -221,50 +285,20 @@ def harden_windows_acl(path: str, is_dir: Optional[bool] = None) -> bool:
     if is_dir is None:
         is_dir = os.path.isdir(abs_path)
 
-    TOKEN_QUERY = 0x0008
-    TokenUser = 1
     SE_FILE_OBJECT = 1
     DACL_SECURITY_INFORMATION = 0x00000004
     PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
     SDDL_REVISION_1 = 1
 
-    h_token = wintypes.HANDLE()
+    user_sid = _get_current_user_sid()
+    if not user_sid:
+        return False
+
     p_sd = ctypes.c_void_p()
-    p_str_sid = wintypes.LPWSTR()
     try:
-        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
         kernel32.LocalFree.argtypes = [ctypes.c_void_p]
         kernel32.LocalFree.restype = ctypes.c_void_p
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
-        advapi32.OpenProcessToken.restype = wintypes.BOOL
 
-        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
-            return False
-
-        advapi32.GetTokenInformation.argtypes = [
-            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
-        ]
-        advapi32.GetTokenInformation.restype = wintypes.BOOL
-
-        req_len = wintypes.DWORD(0)
-        advapi32.GetTokenInformation(h_token, TokenUser, None, 0, ctypes.byref(req_len))
-        if req_len.value == 0:
-            return False
-
-        buf = (ctypes.c_ubyte * req_len.value)()
-        if not advapi32.GetTokenInformation(h_token, TokenUser, buf, req_len.value, ctypes.byref(req_len)):
-            return False
-
-        # TOKEN_USER first pointer-sized member is PSID
-        psid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
-        advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
-        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
-        if not advapi32.ConvertSidToStringSidW(psid, ctypes.byref(p_str_sid)):
-            return False
-
-        user_sid = ctypes.wstring_at(p_str_sid)
         inherit = "OICI" if is_dir else ""
         sddl = f"D:P(A;{inherit};FA;;;{user_sid})(A;{inherit};FA;;;SY)"
 
@@ -309,18 +343,8 @@ def harden_windows_acl(path: str, is_dir: Optional[bool] = None) -> bool:
         return False
     finally:
         try:
-            if p_str_sid and p_str_sid.value:
-                kernel32.LocalFree(ctypes.cast(p_str_sid, ctypes.c_void_p))
-        except Exception:
-            pass
-        try:
             if p_sd and p_sd.value:
                 kernel32.LocalFree(p_sd)
-        except Exception:
-            pass
-        try:
-            if h_token and h_token.value:
-                kernel32.CloseHandle(h_token)
         except Exception:
             pass
 
@@ -892,7 +916,7 @@ def perform_full_uninstall(
                     app_data_dir = os.path.join(local_app, "AI NetController")
             if os.path.isdir(app_data_dir):
                 shutil.rmtree(app_data_dir, ignore_errors=True)
-                results["removed_config"] = True
+                results["removed_config"] = not os.path.exists(app_data_dir)
         except Exception as e:
             logger.debug(f"Config cleanup notice: {e}")
 
@@ -1125,6 +1149,13 @@ def perform_full_install(
             shutil.copy2(src_png, os.path.join(dest_assets, "icon.png"))
         except Exception:
             pass
+    for icon_sz in (32, 64):
+        src_sz = get_icon_png_path(icon_sz)
+        if src_sz and os.path.exists(src_sz):
+            try:
+                shutil.copy2(src_sz, os.path.join(dest_assets, f"icon_{icon_sz}.png"))
+            except Exception:
+                pass
 
     _update(72, "Creating Win32 COM Desktop & Start Menu shortcuts...")
     if create_desktop:
@@ -1773,8 +1804,12 @@ def show_uninstall_dialog(
                         from daemon_config import get_config_dir
                         cfg_dir = get_config_dir()
                     except Exception:
-                        local_app = os.environ.get("LOCALAPPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Local"))
-                        cfg_dir = os.path.join(local_app, "AI NetController")
+                        try:
+                            from agent.daemon_config import get_config_dir
+                            cfg_dir = get_config_dir()
+                        except Exception:
+                            local_app = os.environ.get("LOCALAPPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Local"))
+                            cfg_dir = os.path.join(local_app, "AI NetController")
                     if os.path.isdir(cfg_dir):
                         shutil.rmtree(cfg_dir, ignore_errors=True)
                 except Exception:

@@ -1,103 +1,116 @@
 #!/usr/bin/env python3
+"""
+AI NetController - Release Manifest & SHA-256 Checksum Generator
+Regenerates public/releases/<tag>/SHA256SUMS.txt and RELEASE_MANIFEST.json atomically.
+"""
+
+from __future__ import annotations
+
 import argparse
-import hashlib
 import json
 import os
 import shutil
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Tuple
 
-ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
-
-def get_release_tag() -> str:
-    pkg_json = os.path.join(ROOT_DIR, "package.json")
-    if os.path.exists(pkg_json):
-        with open(pkg_json, "r", encoding="utf-8") as f:
-            v = json.load(f).get("version", "0.100.0")
-            return f"v{v}" if not v.startswith("v") else v
-    return "v0.100.0"
-
-
-def _format_beta_label(tag: str) -> str:
-    ver = tag.lstrip("v")
-    parts = [p for p in ver.split(".")[:3] if p.isdigit()]
-    if len(parts) == 3 and parts[0] == "0":
-        return f"Beta 0.{int(parts[1]):02d}.{int(parts[2]):02d}"
-    return f"v{ver}"
+from scripts._release_common import (
+    atomic_write_text,
+    format_beta_label,
+    format_size,
+    get_release_tag,
+    resolve_release_dir,
+    sha256_file,
+)
 
 
-def sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+def artifact_specs_for_tag(rel_tag: str) -> List[Tuple[str, str, str]]:
+    return [
+        (
+            f"AI_NetController_HostAgent_{rel_tag}_win64.exe",
+            "Windows 10/11 x64 (Standalone Host Agent .EXE)",
+            "exe",
+        ),
+        (
+            f"AI_NetController_HostAgent_{rel_tag}_win64_portable.zip",
+            "Windows Signed --onedir Bundle + Source & MSIX Manifest (.ZIP)",
+            "zip",
+        ),
+        (
+            f"AI_NetController_{rel_tag}_arm64-v8a.apk",
+            "Android 10\u201315 arm64-v8a (Mobile Companion .APK)",
+            "apk",
+        ),
+        (
+            f"AI_NetController_{rel_tag}.apk",
+            "Android Universal (Mobile Companion .APK)",
+            "apk",
+        ),
+    ]
 
 
-def update_manifest(rel_tag: str) -> None:
-    rel_dir = os.path.join(ROOT_DIR, "public", "releases", rel_tag)
-    os.makedirs(rel_dir, exist_ok=True)
+def update_manifest(rel_tag: str) -> Dict:
+    rel_dir = resolve_release_dir(rel_tag)
+    rel_dir.mkdir(parents=True, exist_ok=True)
 
-    arm64_apk = os.path.join(rel_dir, f"AI_NetController_{rel_tag}_arm64-v8a.apk")
-    univ_apk = os.path.join(rel_dir, f"AI_NetController_{rel_tag}.apk")
-    if os.path.exists(arm64_apk) and not os.path.exists(univ_apk):
+    arm64_apk = rel_dir / f"AI_NetController_{rel_tag}_arm64-v8a.apk"
+    univ_apk = rel_dir / f"AI_NetController_{rel_tag}.apk"
+    if arm64_apk.is_file() and not univ_apk.is_file():
         print(
-            f"[WARN] Universal APK missing ({os.path.basename(univ_apk)}); "
+            f"[WARN] Universal APK missing ({univ_apk.name}); "
             "not aliasing arm64-v8a split APK to avoid mislabeling ABI coverage."
         )
 
-    patch_notes_src = os.path.join(ROOT_DIR, "PATCH_NOTES.md")
-    patch_notes_dst = os.path.join(rel_dir, "PATCH_NOTES.md")
-    if os.path.isfile(patch_notes_src) and not os.path.exists(patch_notes_dst):
+    patch_notes_src = ROOT_DIR / "PATCH_NOTES.md"
+    patch_notes_dst = rel_dir / "PATCH_NOTES.md"
+    if patch_notes_src.is_file() and (rel_tag == get_release_tag() or not patch_notes_dst.exists()):
         shutil.copy2(patch_notes_src, patch_notes_dst)
-
-    files_to_hash = [
-        (f"AI_NetController_HostAgent_{rel_tag}_win64.exe", "Windows 10/11 x64 (Standalone Host Agent .EXE)", "exe"),
-        (f"AI_NetController_HostAgent_{rel_tag}_win64_portable.zip", "Windows Portable Agent Bundle + PyInstaller Spec (.ZIP)", "zip"),
-        (f"AI_NetController_{rel_tag}_arm64-v8a.apk", "Android 10\u201315 arm64-v8a (Mobile Companion .APK)", "apk"),
-        (f"AI_NetController_{rel_tag}.apk", "Android Universal (Mobile Companion .APK)", "apk"),
-    ]
 
     artifacts = []
     sums_lines = []
 
-    for fname, plat, kind in files_to_hash:
-        fpath = os.path.join(rel_dir, fname)
-        if not os.path.exists(fpath):
+    for fname, plat, kind in artifact_specs_for_tag(rel_tag):
+        fpath = rel_dir / fname
+        if not fpath.is_file():
             continue
-        size_bytes = os.path.getsize(fpath)
+        size_bytes = fpath.stat().st_size
         digest = sha256_file(fpath)
         sums_lines.append(f"{digest}  {fname}")
-        artifacts.append({
-            "filename": fname,
-            "kind": kind,
-            "platform": plat,
-            "sizeBytes": size_bytes,
-            "sizeFormatted": f"{size_bytes / (1024*1024):.2f} MB" if size_bytes >= 1024*1024 else f"{size_bytes / 1024:.1f} KB",
-            "sha256": digest,
-            "downloadUrl": f"/releases/{rel_tag}/{fname}"
-        })
+        artifacts.append(
+            {
+                "filename": fname,
+                "kind": kind,
+                "platform": plat,
+                "sizeBytes": size_bytes,
+                "sizeFormatted": format_size(size_bytes),
+                "sha256": digest,
+                "downloadUrl": f"/releases/{rel_tag}/{fname}",
+            }
+        )
 
-    sums_path = os.path.join(rel_dir, "SHA256SUMS.txt")
-    with open(sums_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(sums_lines) + ("\n" if sums_lines else ""))
+    sums_path = rel_dir / "SHA256SUMS.txt"
+    atomic_write_text(sums_path, "\n".join(sums_lines) + ("\n" if sums_lines else ""))
 
     manifest_data = {
         "version": rel_tag,
         "tag": rel_tag,
-        "releaseName": f"AI NetController {rel_tag} ({_format_beta_label(rel_tag)})",
+        "releaseName": f"AI NetController {rel_tag} ({format_beta_label(rel_tag)})",
         "publishedAt": datetime.now(timezone.utc).isoformat(),
-        "artifacts": artifacts
+        "artifacts": artifacts,
     }
 
-    manifest_path = os.path.join(rel_dir, "RELEASE_MANIFEST.json")
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest_data, f, indent=2)
-        f.write("\n")
+    manifest_path = rel_dir / "RELEASE_MANIFEST.json"
+    atomic_write_text(manifest_path, json.dumps(manifest_data, indent=2) + "\n")
 
     print("[SUCCESS] Checksums and manifest regenerated:")
     for a in artifacts:
         print(f"  {a['filename']}: {a['sizeFormatted']} (SHA-256: {a['sha256'][:16]}...)")
+    return manifest_data
 
 
 def main() -> None:
@@ -105,7 +118,11 @@ def main() -> None:
     parser.add_argument("--tag", default=None, help="Target release tag (defaults to package.json version)")
     args = parser.parse_args()
     rel_tag = args.tag or get_release_tag()
-    update_manifest(rel_tag)
+    try:
+        update_manifest(rel_tag)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

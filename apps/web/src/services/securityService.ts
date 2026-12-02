@@ -38,7 +38,10 @@ export interface CommandSecurityVerdict {
 // Banned malicious signatures that are blocked client-side immediately
 const BLOCKED_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
   { regex: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:?/is, reason: 'Bash fork-bomb detected' },
-  { regex: /\brm\s+-[rRfF]{1,3}\s+[\/\*]/i, reason: 'Recursive root filesystem deletion prohibited' },
+  {
+    regex: /\brm\s+(?:-[rRfF]{1,3}|--recursive|--force)(?:\s+(?:-[rRfF]{1,3}|--recursive|--force|--no-preserve-root))*\s+(?:[\/\*~]|\$HOME\b)/i,
+    reason: 'Recursive root filesystem deletion prohibited',
+  },
   { regex: /\bformat\s+[c-z]:\s*(\/fs:[a-z]+)?/i, reason: 'Filesystem volume format prohibited' },
   { regex: /\bdd\s+if=.*of=\/dev\/(sd[a-z]|nvme[0-9]|hd[a-z]|null)/is, reason: 'Raw block device overwrite prohibited' },
   { regex: /\bvssadmin\s+delete\s+shadows/i, reason: 'Ransomware-like shadow copy deletion prohibited' },
@@ -75,13 +78,18 @@ const HIGH_RISK_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
  * before running AST security pattern matching.
  */
 export function deobfuscateShellCommand(raw: string): string {
-  return String(raw || '')
+  const base = String(raw || '')
     .normalize('NFKC')
     .replace(/\^(.)/g, '$1')
     .replace(/`([a-zA-Z0-9])/g, '$1')
     .replace(/["']/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+  // Strip POSIX backslash-letter escapes (e.g. \r\m -> rm) without corrupting Windows drive/UNC paths
+  return base
+    .split(' ')
+    .map((tok) => (/^[a-zA-Z]:\\|^\\\\/.test(tok) ? tok : tok.replace(/\\([a-zA-Z])/g, '$1')))
+    .join(' ');
 }
 
 // Bounded LRU cache for ultra-fast repeated command pre-flight checks (500k+ ops/sec)
@@ -208,11 +216,16 @@ class RateLimiter {
   private hostTimestamps: Map<string, number[]> = new Map();
   private readonly WINDOW_MS = 10000; // 10 seconds
   private readonly MAX_COMMANDS = 6;  // 6 commands per 10s
+  private readonly MAX_TRACKED_HOSTS = 500;
 
   public checkLimit(hostId: string): { allowed: boolean; remaining: number; resetMs: number } {
     const now = Date.now();
     let timestamps = this.hostTimestamps.get(hostId);
     if (!timestamps) {
+      if (this.hostTimestamps.size >= this.MAX_TRACKED_HOSTS) {
+        const oldestHost = this.hostTimestamps.keys().next().value;
+        if (oldestHost !== undefined) this.hostTimestamps.delete(oldestHost);
+      }
       timestamps = [now];
       this.hostTimestamps.set(hostId, timestamps);
       return { allowed: true, remaining: this.MAX_COMMANDS - 1, resetMs: 0 };
@@ -261,13 +274,21 @@ class HostCircuitBreaker {
   private failureCounts: Map<string, number> = new Map();
   private trippedHosts: Set<string> = new Set();
   private readonly FAILURE_THRESHOLD = 3;
+  private readonly MAX_TRACKED_HOSTS = 500;
 
   public recordSuccess(hostId: string) {
-    this.failureCounts.set(hostId, 0);
+    this.failureCounts.delete(hostId);
     this.trippedHosts.delete(hostId);
   }
 
   public recordFailure(hostId: string): boolean {
+    if (!this.failureCounts.has(hostId) && this.failureCounts.size >= this.MAX_TRACKED_HOSTS) {
+      const oldest = this.failureCounts.keys().next().value;
+      if (oldest !== undefined) {
+        this.failureCounts.delete(oldest);
+        this.trippedHosts.delete(oldest);
+      }
+    }
     const count = (this.failureCounts.get(hostId) || 0) + 1;
     this.failureCounts.set(hostId, count);
 
@@ -309,7 +330,11 @@ export function getQuarantinedHosts(): string[] {
     const raw =
       localStorage.getItem(STORAGE_KEY_QUARANTINED) ||
       localStorage.getItem(LEGACY_STORAGE_KEY_QUARANTINED);
-    return raw ? JSON.parse(raw) : [];
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : [];
   } catch {
     return [];
   }
@@ -524,8 +549,13 @@ export function pairHostWithPin(
             saveAuthToken(msg.pairingToken);
             finish(msg.pairingToken);
           } else if (msg.event === 'ERROR') {
-            // Only fall back to legacy plaintext PAIR if host specifically lacks PAIR_INIT support
-            if (sentEncryptedInit && /unavailable|binary protocol|unknown/i.test(String(msg.error || ''))) {
+            // Anti-downgrade: never transmit the 6-digit PIN in cleartext over unencrypted ws://
+            const isTlsTransport = wsUri.trim().toLowerCase().startsWith('wss://');
+            if (
+              isTlsTransport &&
+              sentEncryptedInit &&
+              /unavailable|binary protocol|unknown/i.test(String(msg.error || ''))
+            ) {
               sentEncryptedInit = false;
               cleanupSecrets();
               ws?.send(JSON.stringify({ action: 'PAIR', pin: cleanPin, device: deviceLabel }));

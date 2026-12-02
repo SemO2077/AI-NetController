@@ -20,8 +20,13 @@ Future<void> widgetBackgroundCallback(Uri? uri) async {
     final String? mac = uri.queryParameters['mac']?.trim();
     final String? ip = uri.queryParameters['ip']?.trim();
     final String? routerIp = uri.queryParameters['router']?.trim();
-    if (mac == null || mac.isEmpty || ip == null || ip.isEmpty) {
-      debugPrint('Wake widget aborted: missing target MAC or IP in widget URI');
+    if (mac == null ||
+        mac.isEmpty ||
+        ip == null ||
+        ip.isEmpty ||
+        NetworkValidators.parseMacBytes(mac) == null ||
+        !NetworkValidators.isValidIpv4(ip)) {
+      debugPrint('Wake widget aborted: missing or invalid target MAC/IP in widget URI');
       return;
     }
 
@@ -176,10 +181,12 @@ class OsIntegrationsManager {
       await _saveWidgetData('target_mac', hostMac);
       await _saveWidgetData('is_online', isOnline);
       await _saveWidgetData('status_text', isOnline ? 'ONLINE' : 'OFFLINE');
+      final double safeCpu = cpuUsage.isFinite ? cpuUsage.clamp(0.0, 100.0) : 0.0;
+      final double safeRam = ramUsage.isFinite ? ramUsage.clamp(0.0, 100.0) : 0.0;
       await _saveWidgetData(
         'metrics_text',
         isOnline
-            ? 'CPU ${cpuUsage.toStringAsFixed(0)}% • RAM ${ramUsage.toStringAsFixed(0)}%'
+            ? 'CPU ${safeCpu.toStringAsFixed(0)}% • RAM ${safeRam.toStringAsFixed(0)}%'
             : 'Ready for WoL',
       );
       await _saveWidgetData(

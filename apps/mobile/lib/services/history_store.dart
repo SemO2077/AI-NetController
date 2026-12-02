@@ -533,13 +533,26 @@ class HistoryNotifier extends StateNotifier<List<ActivityHistoryEntry>> {
   }
 
   static String _csvField(String raw) {
+    String safe = raw;
+    if (safe.isNotEmpty) {
+      final int first = safe.codeUnitAt(0);
+      final bool isFormulaLead = first == 0x3D || // '='
+          first == 0x2B || // '+'
+          first == 0x40 || // '@'
+          first == 0x09 || // '\t'
+          first == 0x0D || // '\r'
+          (first == 0x2D && num.tryParse(safe) == null); // '-' unless numeric
+      if (isFormulaLead) {
+        safe = "'$safe";
+      }
+    }
     final needsQuoting =
-        raw.contains(',') ||
-        raw.contains('"') ||
-        raw.contains('\n') ||
-        raw.contains('\r');
-    if (!needsQuoting) return raw;
-    return '"${raw.replaceAll('"', '""')}"';
+        safe.contains(',') ||
+        safe.contains('"') ||
+        safe.contains('\n') ||
+        safe.contains('\r');
+    if (!needsQuoting) return safe;
+    return '"${safe.replaceAll('"', '""')}"';
   }
 }
 

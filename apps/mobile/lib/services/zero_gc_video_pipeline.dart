@@ -184,7 +184,9 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
             debugPrint(
                 '[ZeroGC-Pipeline] Malformed frame size (${currentBytes.length}B). Dropping.');
             _requestKeyframeResync();
-            widget.onFrameDropped?.call();
+            try {
+              widget.onFrameDropped?.call();
+            } catch (_) {}
           } else if (currentBytes[0] != 0xFF ||
               currentBytes[1] != 0xD8 ||
               currentBytes[currentBytes.length - 2] != 0xFF ||
@@ -192,7 +194,9 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
             debugPrint(
                 '[ZeroGC-Pipeline] Corrupted JPEG frame markers! Discarding chunk.');
             _requestKeyframeResync();
-            widget.onFrameDropped?.call();
+            try {
+              widget.onFrameDropped?.call();
+            } catch (_) {}
           } else {
             // Avoid redundant ring-buffer memcpy when currentBytes is already an
             // unshared owned frame slice (e.g. from FrameDecryptIsolate).

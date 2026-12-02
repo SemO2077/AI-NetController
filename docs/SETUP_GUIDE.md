@@ -1,6 +1,6 @@
 # Setup Guide
 
-This guide covers configuring and running **AI NetController** (`v0.100.0` / Beta `0.100.00`) on Windows, Linux/macOS, and Android.
+This guide covers configuring and running **AI NetController** (`v0.110.0` / Beta `0.110.00`) on Windows, Linux/macOS, and Android.
 
 ## 1. System Requirements
 
@@ -59,7 +59,7 @@ npm run build
 npm start
 ```
 
-Launcher scripts are also included in the root directory: `START_HERE_WINDOWS.bat` on Windows and `./START_HERE_LINUX.sh` on Linux/macOS. Once started, open `http://localhost:3000`.
+To start both the Host Agent Daemon and the Web Console together across Windows, Linux, or macOS, run `python scripts/ainet.py start` (or `npm run dev:all`). Once started, open `http://localhost:3000`.
 
 ## 3. Host Agent Daemon
 
@@ -67,8 +67,8 @@ The host daemon listens on WebSocket port `8765`, advertises via mDNS (`_cst-age
 
 ### Pre-Built Windows Binary
 
-1. Download `AI_NetController_HostAgent_v0.100.0_win64.exe` (or the portable `.zip` archive) from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.100.0) or [GitLab Releases](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.100.0).
-2. Run the executable to open the desktop Control Center and tray service.
+1. Download `AI_NetController_HostAgent_v0.110.0_win64.exe` (or the portable `.zip` archive) from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.110.0) or [GitLab Releases](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.110.0).
+2. Run the executable to open the desktop Control Center, 4-step Guided Setup wizard (with live QR code & 6-digit PIN), and tray service.
 
 ### Run from Source
 
@@ -91,15 +91,15 @@ Configuration is persisted to `%LOCALAPPDATA%\AI NetController\config.json` (Win
 
 ## 4. Client Pairing
 
-1. Open the host Desktop Control Center (or the Web Console Quick Setup dialog).
-2. View the host pairing token / 6-digit PIN (`15m` TTL) and QR code.
-3. On Android or the Web Console, enter the host IP (`<host-ip>:8765`) and pair via PIN (`PAIR_INIT`/`PAIR_FINISH`) or token.
+1. Open the host Desktop Control Center (Guided Setup Step 2), or the Web Console (the 6-step Guided Onboarding opens automatically on first launch).
+2. View the host 6-digit PIN (`15m` TTL), `ainet://pair` link, and QR code.
+3. On Android or the Web Console, enter the host IP (`<host-ip>:8765`) + PIN, scan the QR code, or paste the `ainet://pair` link.
 
 ## 5. Android Companion App
 
-1. Download `AI_NetController_v0.100.0_arm64-v8a.apk` (or the universal APK) from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.100.0) or [GitLab Releases](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.100.0).
-2. Install via ADB (`adb install -r AI_NetController_v0.100.0_arm64-v8a.apk`) or directly on device.
-3. Connect the phone to the same LAN subnet to discover active hosts over mDNS (`_cst-agent._tcp.local.`).
+1. Download `AI_NetController_v0.110.0_arm64-v8a.apk` (or the universal APK) from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.110.0) or [GitLab Releases](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.110.0).
+2. Install via ADB (`adb install -r AI_NetController_v0.110.0_arm64-v8a.apk`) or directly on device.
+3. Connect the phone to the same LAN subnet, follow the 5-step Quick Setup Tour to pick your theme and tap **Scan Wi-Fi**, then open the **AI Companion** tab to configure an API key or scan for local Ollama / LM Studio models.
 
 ## 6. Running Tests
 

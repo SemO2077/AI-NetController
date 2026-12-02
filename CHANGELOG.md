@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v0.110.0] (Beta 0.110.00) - 2026-12-02
+
+### Guided First-Run Onboarding & Cross-Platform QOL (`apps/web/`, `apps/mobile/`, `agent/`, `docs/`)
+- **Web Control Console Onboarding & QOL (`OnboardingModal.tsx`, `App.tsx`, `ModalManager.tsx`, `QuickSetupModal.tsx`, `AddHostModal.tsx`, `FleetDashboard.tsx`, `AiCompanionTab.tsx`, `AiCompanionDrawers.tsx`, `constants/version.ts`)**:
+  - Replaced static Web tour with a 6-step bilingual (`EN`/`BG`) Guided Setup Wizard that auto-opens cleanly on genuine first launch (guarded against session-auth flash and deep-link flags) and supports live Theme/Accent selection, live local daemon detection + 1-click pairing, Phone/PWA QR codes, live API key & local Ollama/LM Studio detection, 4-tab + Broadcast/Per-PC Memory tour, and a live readiness checklist.
+  - Promoted standalone Windows `.EXE` to Option A in `QuickSetupModal.tsx`, added 1-click `ainet://` pair link parsing + clearer optional WoL MAC / PIN hints in `AddHostModal.tsx`, added a dismissible Getting Started checklist + 1-2-3 empty-fleet guide in `FleetDashboard.tsx`, added an inline AI setup readiness strip + 4 1-tap starter prompt chips + drawer tips in `AiCompanionTab.tsx` / `AiCompanionDrawers.tsx`, fixed Daylight text contrast, and centralized version constants in `apps/web/src/constants/version.ts`.
+- **Mobile Onboarding & Simplified Pairing (`apps/mobile/lib/ui/onboarding_sheet.dart`, `main.dart`, `ai_companion_tab.dart`)**:
+  - Converted `AdaptiveOnboardingSheet` into a 5-step interactive `ConsumerStatefulWidget` with live Obsidian/Daylight & accent controls, actionable **Scan Wi-Fi** / **Add PC** / **Configure AI** callbacks, gesture cheat-sheet, AI & per-PC memory overview, and live readiness check.
+  - Upgraded onboarding progress banner and empty fleet state in `main.dart`, moved Port / Optional WoL MAC / WSS TLS inside an expandable `Advanced & Wake-on-LAN (Optional)` section with upfront 1-tap `ainet://` paste in `_HostEditorDialog`, and added an inline AI setup readiness banner, starter prompt chips, and helper hints in `ai_companion_tab.dart`.
+- **Host Agent 4-Step Wizard & Docs (`agent/agent_gui.py`, `agent/icon_assets.py`, `README.md`, `docs/`, `SECURITY.md`)**:
+  - Rebuilt `_open_setup_wizard()` with live Step 1 theme switching, embedded Step 2 scannable QR code + Copy PIN / Copy Pair Link / New PIN actions, plain-English Step 3 toggles, and Step 4 safety presets; added a 60-second Quick Start to `README.md`.
+
+### AI Companion & Multi-PC Control
+- Added dedicated **AI Companion** tab across Web & Mobile supporting BYO API keys (Gemini, OpenAI, Anthropic), free open-source/self-hosted models (Ollama, LM Studio, Host-PC Relay, custom), **Single PC / Selected Subset / All PCs Broadcast / Host Groups** scopes, **Persistent Per-PC Memory** (remembering preferred browsers like Zen/Chrome/Firefox and custom facts per PC), Vision snapshots, Health Audits, Smart Clipboard Relay, and Saved Routines.
+
+### Codebase Audit, Hardening & Unified `v0.110.0` Release
+- Completed line-by-line security & performance hardening across protocol framing, AEAD crypto, DPAPI/Keystore sealing, AST firewall, and build tooling; bumped all artifacts, manifests, Android `versionCode 1100` (`0.110.00-beta`), Windows PE/MSIX (`0.110.0.0`), and release notes to **`v0.110.0` (`Beta 0.110.00`)**.
+
+---
+
 ## [v0.100.0] (Beta 0.100.00) - 2026-11-27
 
 ### Host Agent Hardening, Telemetry & Desktop Ergonomics (`agent/`)

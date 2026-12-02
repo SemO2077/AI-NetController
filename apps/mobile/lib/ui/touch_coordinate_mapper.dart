@@ -327,6 +327,29 @@ class TouchCoordinateMapper {
     if (transform == null || transform.isIdentity()) {
       return point;
     }
+    // Zero-allocation fast path for 2D scale + translate pinch/pan matrices (120Hz touch hot path)
+    final s = transform.storage;
+    if (s[1] == 0.0 &&
+        s[2] == 0.0 &&
+        s[3] == 0.0 &&
+        s[4] == 0.0 &&
+        s[6] == 0.0 &&
+        s[7] == 0.0 &&
+        s[8] == 0.0 &&
+        s[9] == 0.0 &&
+        s[11] == 0.0 &&
+        s[14] == 0.0 &&
+        s[15] == 1.0) {
+      final double sx = s[0];
+      final double sy = s[5];
+      if (!sx.isFinite || !sy.isFinite || sx.abs() < 1e-12 || sy.abs() < 1e-12) {
+        return point;
+      }
+      final double ix = (point.dx - s[12]) / sx;
+      final double iy = (point.dy - s[13]) / sy;
+      if (!ix.isFinite || !iy.isFinite) return point;
+      return Offset(ix, iy);
+    }
     final Matrix4 inv = Matrix4.identity();
     final double det = inv.copyInverse(transform);
     if (!det.isFinite || det.abs() < 1e-12) {

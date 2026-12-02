@@ -149,6 +149,8 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
 
   const screenStageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const canvasElForCtxRef = useRef<HTMLCanvasElement | null>(null);
   const canvasNatSizeRef = useRef<{ width: number; height: number }>({ width: 1920, height: 1080 });
   const hasFrameRef = useRef(false);
   const isPausedRef = useRef(isPaused);
@@ -836,7 +838,11 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
               );
             }
             canvasNatSizeRef.current = { width: bmp.width, height: bmp.height };
-            const ctx = canvas.getContext('2d', { alpha: false });
+            if (canvasElForCtxRef.current !== canvas) {
+              canvasElForCtxRef.current = canvas;
+              canvasCtxRef.current = canvas.getContext('2d', { alpha: false });
+            }
+            const ctx = canvasCtxRef.current;
             if (ctx) {
               ctx.drawImage(bmp, 0, 0);
             }
@@ -2425,6 +2431,43 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                         <Send className="w-3.5 h-3.5" />
                       )}
                       <span>{isBg ? 'Изпълни' : 'Run AI'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHapticFeedback('medium');
+                        const rawFrame = getLatestScreenFrame();
+                        let base64 = '';
+                        if (rawFrame && rawFrame.byteLength > 0) {
+                          const bytes = new Uint8Array(rawFrame);
+                          let bin = '';
+                          const chunk = 0x8000;
+                          for (let i = 0; i < bytes.length; i += chunk) {
+                            bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+                          }
+                          base64 = btoa(bin);
+                        }
+                        useUIStore.getState().openAiCompanionWith({
+                          scope: 'single',
+                          targetHostIds: [device.id],
+                          attachScreen: !base64,
+                          attachedImage: base64
+                            ? { hostId: device.id, hostName: device.name, mime: 'image/jpeg', base64 }
+                            : undefined,
+                          prompt:
+                            aiPrompt.trim() ||
+                            (isBg
+                              ? `Анализирай какво се вижда в момента на екрана на ${device.name} и помогни при нужда.`
+                              : `Analyze what is currently visible on ${device.name}'s screen and help with any issues.`),
+                          autoSend: false,
+                        });
+                        onClose();
+                      }}
+                      className="px-3 py-2 rounded-full liquid-control-pill border border-violet-400/40 text-violet-300 text-xs font-display font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                      title={isBg ? 'Отвори екрана в AI Companion (Vision)' : 'Send live screen to AI Companion (Vision)'}
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span className="hidden md:inline">{isBg ? 'Към AI Tab' : 'In AI Tab'}</span>
                     </button>
                   </form>
                 ) : (

@@ -161,11 +161,19 @@ class PacketFragmenter {
         seq: seq,
       );
 
-      // 12-byte Fragmentation Sub-Header
-      final ByteData bd = ByteData.sublistView(framedPacket);
-      bd.setUint32(kHeaderSize + 0, messageId, Endian.big);
-      bd.setUint32(kHeaderSize + 4, offset, Endian.big);
-      bd.setUint32(kHeaderSize + 8, totalLength, Endian.big);
+      // 12-byte Fragmentation Sub-Header (zero-alloc big-endian write)
+      framedPacket[kHeaderSize + 0] = (messageId >>> 24) & 0xFF;
+      framedPacket[kHeaderSize + 1] = (messageId >>> 16) & 0xFF;
+      framedPacket[kHeaderSize + 2] = (messageId >>> 8) & 0xFF;
+      framedPacket[kHeaderSize + 3] = messageId & 0xFF;
+      framedPacket[kHeaderSize + 4] = (offset >>> 24) & 0xFF;
+      framedPacket[kHeaderSize + 5] = (offset >>> 16) & 0xFF;
+      framedPacket[kHeaderSize + 6] = (offset >>> 8) & 0xFF;
+      framedPacket[kHeaderSize + 7] = offset & 0xFF;
+      framedPacket[kHeaderSize + 8] = (totalLength >>> 24) & 0xFF;
+      framedPacket[kHeaderSize + 9] = (totalLength >>> 16) & 0xFF;
+      framedPacket[kHeaderSize + 10] = (totalLength >>> 8) & 0xFF;
+      framedPacket[kHeaderSize + 11] = totalLength & 0xFF;
 
       // Chunk Payload (Zero-allocation range copy)
       framedPacket.setRange(
@@ -195,6 +203,7 @@ class PacketReassembler {
       StreamController<int>.broadcast();
   Timer? _cleanupTimer;
   int _lastVideoMessageId = 0;
+  int _totalBufferedBytes = 0;
   bool _isDisposed = false;
 
   Stream<ProtocolPacket> get onPacketReassembled =>
@@ -264,13 +273,21 @@ class PacketReassembler {
       );
     }
 
-    // Fragmented packet: Extract fragmentation sub-header
+    // Fragmented packet: Extract fragmentation sub-header (zero-alloc BE read)
     if (payloadLength < kFragmentHeaderSize) return null;
 
-    final ByteData bd = ByteData.sublistView(payload, 0, kFragmentHeaderSize);
-    final int messageId = bd.getUint32(0, Endian.big);
-    final int offset = bd.getUint32(4, Endian.big);
-    final int totalLength = bd.getUint32(8, Endian.big);
+    final int messageId = (payload[0] << 24) |
+        (payload[1] << 16) |
+        (payload[2] << 8) |
+        payload[3];
+    final int offset = (payload[4] << 24) |
+        (payload[5] << 16) |
+        (payload[6] << 8) |
+        payload[7];
+    final int totalLength = (payload[8] << 24) |
+        (payload[9] << 16) |
+        (payload[10] << 8) |
+        payload[11];
     final int chunkBytesLength = payloadLength - kFragmentHeaderSize;
 
     // Guard against forged/corrupted fragment headers causing OOM
@@ -284,36 +301,37 @@ class PacketReassembler {
 
     final (int, int) sessionKey = (opcode, messageId);
     if (!_sessions.containsKey(sessionKey)) {
-      int totalBufferedBytes = _sessions.values.fold<int>(
-        0,
-        (sum, s) => sum + s.totalLength,
-      );
       if (_sessions.length >= _maxActiveSessions ||
-          totalBufferedBytes + totalLength > _maxTotalBufferedBytes) {
+          _totalBufferedBytes + totalLength > _maxTotalBufferedBytes) {
         _purgeStaleSessions();
-        totalBufferedBytes = _sessions.values.fold<int>(
-          0,
-          (sum, s) => sum + s.totalLength,
-        );
         while (_sessions.isNotEmpty &&
             (_sessions.length >= _maxActiveSessions ||
-                totalBufferedBytes + totalLength > _maxTotalBufferedBytes)) {
+                _totalBufferedBytes + totalLength > _maxTotalBufferedBytes)) {
           final removed = _sessions.remove(_sessions.keys.first);
           if (removed != null) {
-            totalBufferedBytes -= removed.totalLength;
+            _totalBufferedBytes -= removed.totalLength;
           }
         }
       }
     }
 
-    // Detect skipped frame in video stream (Opcode 0x03)
+    // Detect skipped frame in video stream (Opcode 0x03), handling 31-bit wraparound cleanly
     if (opcode == BinaryOpcode.frame) {
-      if (messageId > _lastVideoMessageId + 1 && _lastVideoMessageId != 0) {
-        // Gap detected: chunks from intermediate frame dropped
-        _requestKeyframeResync(BinaryOpcode.frameSync);
-      }
-      if (messageId > _lastVideoMessageId) {
+      final bool isWraparound =
+          _lastVideoMessageId >= 0x7FFFFF00 && messageId > 0 && messageId < 1024;
+      if (isWraparound) {
+        if (messageId > 1) {
+          _requestKeyframeResync(BinaryOpcode.frameSync);
+        }
         _lastVideoMessageId = messageId;
+      } else {
+        if (messageId > _lastVideoMessageId + 1 && _lastVideoMessageId != 0) {
+          // Gap detected: chunks from intermediate frame dropped
+          _requestKeyframeResync(BinaryOpcode.frameSync);
+        }
+        if (messageId > _lastVideoMessageId) {
+          _lastVideoMessageId = messageId;
+        }
       }
     }
 
@@ -326,13 +344,16 @@ class PacketReassembler {
     // Get or initialize assembly session scoped by (opcode, messageId)
     final FragmentAssemblySession session = _sessions.putIfAbsent(
       sessionKey,
-      () => FragmentAssemblySession(
-        messageId: messageId,
-        opcode: opcode,
-        totalLength: totalLength,
-        baseFlags: flags & ~kFlagIsFragmented & ~kFlagIsLastFragment,
-        baseSeq: seq,
-      ),
+      () {
+        _totalBufferedBytes += totalLength;
+        return FragmentAssemblySession(
+          messageId: messageId,
+          opcode: opcode,
+          totalLength: totalLength,
+          baseFlags: flags & ~kFlagIsFragmented & ~kFlagIsLastFragment,
+          baseSeq: seq,
+        );
+      },
     );
     _ensureCleanupTimer();
 
@@ -344,7 +365,10 @@ class PacketReassembler {
 
     // Check completion
     if (session.isComplete) {
-      _sessions.remove(sessionKey);
+      final removed = _sessions.remove(sessionKey);
+      if (removed != null) {
+        _totalBufferedBytes -= removed.totalLength;
+      }
       _stopCleanupTimerIfIdle();
       final ProtocolPacket reassembled = ProtocolPacket(
         opcode: session.opcode,
@@ -372,12 +396,16 @@ class PacketReassembler {
     _sessions.removeWhere((id, session) {
       final bool isExpired =
           now.difference(session.lastActivity) > kFragmentSessionTtl;
-      if (isExpired && session.opcode == BinaryOpcode.frame) {
-        // Incomplete video frame dropped - request keyframe resync
-        _requestKeyframeResync(BinaryOpcode.frameSync);
+      if (isExpired) {
+        _totalBufferedBytes -= session.totalLength;
+        if (session.opcode == BinaryOpcode.frame) {
+          // Incomplete video frame dropped - request keyframe resync
+          _requestKeyframeResync(BinaryOpcode.frameSync);
+        }
       }
       return isExpired;
     });
+    if (_totalBufferedBytes < 0) _totalBufferedBytes = 0;
     _stopCleanupTimerIfIdle();
   }
 
@@ -388,5 +416,6 @@ class PacketReassembler {
     unawaited(_completePacketStream.close());
     unawaited(_frameSyncRequestStream.close());
     _sessions.clear();
+    _totalBufferedBytes = 0;
   }
 }

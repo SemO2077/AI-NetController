@@ -14,6 +14,9 @@ export 'security/network_validators.dart';
 export 'security/secure_secret_store.dart';
 
 export 'services/app_preferences.dart';
+export 'services/ai_companion_models.dart';
+export 'services/ai_provider_client.dart';
+export 'services/ai_companion_controller.dart';
 export 'services/file_transfer_engine.dart';
 export 'services/frame_decrypt_isolate.dart';
 export 'services/history_store.dart';
@@ -27,6 +30,7 @@ export 'theme/fluid_theme.dart';
 
 export 'ui/activity_history_panel.dart';
 export 'ui/adaptive_layout_builder.dart';
+export 'ui/ai_companion_tab.dart';
 export 'ui/connection_diagnostics_sheet.dart';
 export 'ui/fullscreen_stream_page.dart';
 export 'ui/host_snapshot_preview.dart';

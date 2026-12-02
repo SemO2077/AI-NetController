@@ -1,858 +1,1411 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
+import QRCode from 'qrcode';
 import {
   Sparkles,
-  ShieldCheck,
-  Cpu,
-  Zap,
-  TerminalSquare,
-  Monitor,
-  Smartphone,
-  QrCode,
-  Wifi,
+  CheckCircle2,
+  X,
   ArrowRight,
   ArrowLeft,
+  Laptop,
+  Smartphone,
+  Bot,
+  Compass,
+  Rocket,
+  Download,
+  Copy,
   Check,
-  CheckCircle2,
-  Globe,
-  Lock,
-  Activity,
-  X,
-  Play,
-  Radio,
-  SlidersHorizontal,
+  RefreshCw,
+  Wifi,
+  KeyRound,
+  Cpu,
+  ShieldCheck,
   Sun,
   Moon,
+  LayoutGrid,
+  MonitorPlay,
+  Activity,
+  Settings,
+  Database,
+  Layers,
+  Terminal,
+  ExternalLink,
+  AlertCircle,
 } from 'lucide-react';
-import { useTranslation } from '../../i18n/useTranslation';
-import { useUIStore } from '../../store/uiStore';
+import { HostDevice } from '../../types';
+import {
+  useUIStore,
+  AccentColorPreset,
+} from '../../store/uiStore';
 import { triggerHapticFeedback } from '../../services/hapticService';
-import { SPRING_BUBBLY, SPRING_POP, MODAL_BUBBLE_VARIANTS } from '../../utils/springPhysics';
+import { SPRING_BUBBLY, MODAL_BUBBLE_VARIANTS } from '../../utils/springPhysics';
+import {
+  APP_VERSION_TAG,
+  WIN_EXE_FILENAME,
+  WIN_EXE_URL,
+  APK_ARM64_FILENAME,
+  APK_ARM64_URL,
+} from '../../constants/version';
 
-interface OnboardingModalProps {
+export interface AutoPairHostInput {
+  ip: string;
+  port: number;
+  pin?: string;
+  hostname?: string;
+}
+
+export interface OnboardingModalProps {
   isOpen: boolean;
   onClose: () => void;
+  hosts: HostDevice[];
+  isConnected: boolean;
+  onAutoPairHost: (input: AutoPairHostInput) => Promise<void> | void;
+  onRescanMdns?: () => void;
   onOpenQuickSetup?: () => void;
+  onOpenAiTab?: () => void;
 }
+
+interface SetupInfoPayload {
+  lanIp?: string;
+  webPort?: number;
+  webUrl?: string;
+  daemonRunning?: boolean;
+  daemonPort?: number;
+  daemonPin?: string | null;
+  pairingUri?: string | null;
+  hostname?: string;
+  localIps?: string[];
+}
+
+interface AiProviderSummary {
+  id: string;
+  name?: string;
+  hasApiKey?: boolean;
+  requiresApiKey?: boolean;
+  enabled?: boolean;
+}
+
+const TOTAL_STEPS = 6;
+
+const ONBOARDING_ACCENTS: Array<{ id: AccentColorPreset; label: string; color: string }> = [
+  { id: 'cyan', label: 'Cyan', color: '#06b6d4' },
+  { id: 'cobalt', label: 'Cobalt', color: '#3b82f6' },
+  { id: 'violet', label: 'Violet', color: '#8b5cf6' },
+  { id: 'emerald', label: 'Emerald', color: '#10b981' },
+  { id: 'amber', label: 'Amber', color: '#f59e0b' },
+  { id: 'rose', label: 'Rose', color: '#f43f5e' },
+];
 
 export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   isOpen,
   onClose,
+  hosts,
+  isConnected,
+  onAutoPairHost,
+  onRescanMdns,
   onOpenQuickSetup,
+  onOpenAiTab,
 }) => {
-  const { language, setLanguage } = useTranslation();
-  const isBg = language === 'bg';
-
-  const [currentStep, setCurrentStep] = useState(0);
-  const selectedModel = useUIStore((s) => s.selectedModel);
-  const setSelectedModel = useUIStore((s) => s.setSelectedModel);
+  const language = useUIStore((s) => s.language);
+  const setLanguage = useUIStore((s) => s.setLanguage);
   const themeMode = useUIStore((s) => s.themeMode);
   const setThemeMode = useUIStore((s) => s.setThemeMode);
+  const accentColor = useUIStore((s) => s.accentColor);
+  const setAccentColor = useUIStore((s) => s.setAccentColor);
   const setCompletedOnboarding = useUIStore((s) => s.setCompletedOnboarding);
-  const [dontShowAgain, setDontShowAgain] = useState(true);
-  const setupTimerRef = useRef<number | null>(null);
+  const setSelectedModel = useUIStore((s) => s.setSelectedModel);
+  const isBg = language === 'bg';
 
-  const TOTAL_STEPS = 5;
+  const [step, setStep] = useState(0);
+  const [dontShowAgain, setDontShowAgain] = useState(true);
+
+  // Step 2: PC setup + live detection + inline pair
+  const [setupInfo, setSetupInfo] = useState<SetupInfoPayload | null>(null);
+  const [loadingSetup, setLoadingSetup] = useState(false);
+  const [pairIp, setPairIp] = useState('');
+  const [pairPort, setPairPort] = useState('8765');
+  const [pairPin, setPairPin] = useState('');
+  const [pairName, setPairName] = useState('');
+  const [isPairing, setIsPairing] = useState(false);
+  const [pairStatus, setPairStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Step 3: Phone QR
+  const [qrTab, setQrTab] = useState<'android' | 'pwa'>('android');
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+
+  // Step 4: AI quick setup
+  const [aiProvId, setAiProvId] = useState<'gemini' | 'openai' | 'anthropic' | 'ollama'>('gemini');
+  const [aiApiKey, setAiApiKey] = useState('');
+  const [aiAutonomy, setAiAutonomy] = useState<'confirm' | 'auto'>('confirm');
+  const [aiProviders, setAiProviders] = useState<AiProviderSummary[]>([]);
+  const [discoveredCount, setDiscoveredCount] = useState(0);
+  const [isSavingAi, setIsSavingAi] = useState(false);
+  const [isScanningAi, setIsScanningAi] = useState(false);
+  const [aiStatus, setAiStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const timerRef = useRef<number | null>(null);
+
+  const copyText = useCallback((id: string, text: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedId(id);
+    triggerHapticFeedback('light');
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopiedId(null), 1800);
+  }, []);
 
   useEffect(() => {
     return () => {
-      if (setupTimerRef.current !== null) {
-        window.clearTimeout(setupTimerRef.current);
-        setupTimerRef.current = null;
-      }
+      if (timerRef.current) window.clearTimeout(timerRef.current);
     };
   }, []);
 
-  useEffect(() => {
-    if (isOpen) {
-      setCurrentStep(0);
-    }
-  }, [isOpen]);
+  const refreshSetupInfo = useCallback(async () => {
+    setLoadingSetup(true);
+    try {
+      const res = await fetch('/api/setup/info', { credentials: 'include' });
+      if (res.ok) {
+        const data = await res.json();
+        const daemon = data.daemonStatus || {};
+        const lanIp =
+          (Array.isArray(data.lanIps) && data.lanIps[0]) ||
+          data.lanIp ||
+          window.location.hostname ||
+          '127.0.0.1';
+        const webPort = Number(data.webPort || window.location.port || 3000);
+        const daemonPort = Number(daemon.port || 8765);
+        const daemonPin = daemon.pairingPin || null;
+        const hostName = daemon.hostname || data.hostname || 'THIS-PC';
+        const pairingUri =
+          daemon.pairingUri ||
+          (daemon.running && daemonPin
+            ? `ainet://pair?host=${encodeURIComponent(lanIp)}&port=${daemonPort}&pin=${encodeURIComponent(daemonPin)}&name=${encodeURIComponent(hostName)}`
+            : `ainet://pair?host=${encodeURIComponent(lanIp)}&port=${daemonPort}&name=${encodeURIComponent(hostName)}`);
 
-  const handleFinish = useCallback(
-    (openSetup: boolean | unknown = false) => {
-      triggerHapticFeedback('heavy');
-      if (dontShowAgain) {
-        try {
-          setCompletedOnboarding();
-        } catch {}
-      }
-      onClose();
-      if (openSetup === true && onOpenQuickSetup) {
-        if (setupTimerRef.current !== null) {
-          window.clearTimeout(setupTimerRef.current);
+        setSetupInfo({
+          lanIp,
+          webPort,
+          webUrl: `http://${lanIp}:${webPort}`,
+          daemonRunning: Boolean(daemon.running),
+          daemonPort,
+          daemonPin,
+          pairingUri,
+          hostname: hostName,
+          localIps: Array.isArray(data.lanIps) ? data.lanIps : [lanIp],
+        });
+        setPairIp((prev) => prev || (daemon.running ? '127.0.0.1' : lanIp));
+        if (daemonPin && !pairPin) {
+          setPairPin(String(daemonPin));
         }
-        setupTimerRef.current = window.setTimeout(() => {
-          setupTimerRef.current = null;
-          onOpenQuickSetup();
-        }, 300);
+        if (hostName && !pairName) {
+          setPairName(hostName);
+        }
       }
-    },
-    [dontShowAgain, setCompletedOnboarding, onClose, onOpenQuickSetup]
-  );
-
-  const handlePrev = useCallback(() => {
-    triggerHapticFeedback('light');
-    setCurrentStep((prev) => (prev > 0 ? prev - 1 : prev));
-  }, []);
-
-  const handleNext = useCallback(() => {
-    triggerHapticFeedback('light');
-    if (currentStep < TOTAL_STEPS - 1) {
-      setCurrentStep((prev) => prev + 1);
-    } else {
-      handleFinish();
+    } catch {
+      // Offline / static preview fallback
+    } finally {
+      setLoadingSetup(false);
     }
-  }, [currentStep, TOTAL_STEPS, handleFinish]);
+  }, [pairName, pairPin]);
+
+  const refreshAiState = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ai/providers', { credentials: 'include' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.providers)) {
+          setAiProviders(data.providers);
+        }
+      }
+    } catch {
+      // Ignore transient load error
+    }
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
+    refreshSetupInfo();
+    refreshAiState();
+  }, [isOpen, refreshSetupInfo, refreshAiState]);
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowRight' || e.key === 'Enter') {
-        if (currentStep < TOTAL_STEPS - 1) {
-          e.preventDefault();
-          handleNext();
-        }
-      } else if (e.key === 'ArrowLeft') {
-        if (currentStep > 0) {
-          e.preventDefault();
-          handlePrev();
-        }
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        handleFinish();
+  useEffect(() => {
+    if (!isOpen) return;
+    const targetUrl =
+      qrTab === 'android'
+        ? setupInfo?.pairingUri ||
+          `ainet://pair?host=${encodeURIComponent(setupInfo?.lanIp || window.location.hostname)}&port=${setupInfo?.daemonPort || 8765}`
+        : setupInfo?.webUrl || window.location.origin;
+
+    QRCode.toDataURL(targetUrl, {
+      width: 200,
+      margin: 2,
+      color: { dark: '#040915', light: '#FFFFFF' },
+    })
+      .then(setQrDataUrl)
+      .catch(() => setQrDataUrl(null));
+  }, [isOpen, qrTab, setupInfo]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleFinish(false);
       }
     };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, currentStep, TOTAL_STEPS, handleNext, handlePrev, handleFinish]);
+  if (!isOpen) return null;
 
-  const stepTitles = [
-    isBg ? 'Добре дошли' : 'Welcome',
-    isBg ? 'Сигурност и архитектура' : 'Security & Architecture',
-    isBg ? 'Свързване на хост' : 'Host Pairing',
-    isBg ? 'Ключови възможности' : 'Core Superpowers',
-    isBg ? 'Готови за старт' : 'Ready to Launch',
+  const hasPairedHost = hosts.length > 0;
+  const hasOnlineHost = hosts.some((h) => h.isOnline);
+  const hasAiReady =
+    aiProviders.some((p) => p.hasApiKey) ||
+    discoveredCount > 0 ||
+    aiStatus?.ok === true;
+
+  const handleFinish = (openAiAfter = false) => {
+    triggerHapticFeedback('medium');
+    if (dontShowAgain) setCompletedOnboarding();
+    onClose();
+    if (openAiAfter && onOpenAiTab) {
+      onOpenAiTab();
+    }
+  };
+
+  const handleQuickPairSubmit = async (customPin?: string, customIp?: string, customName?: string) => {
+    const ipToUse = (customIp ?? pairIp).trim();
+    const portToUse = Number(pairPort) || 8765;
+    const pinToUse = (customPin ?? pairPin).trim();
+    if (!ipToUse) {
+      setPairStatus({
+        ok: false,
+        msg: isBg ? 'Въведете IP адрес на компютъра.' : 'Please enter the PC IP address.',
+      });
+      return;
+    }
+    setIsPairing(true);
+    setPairStatus(null);
+    try {
+      await onAutoPairHost({
+        ip: ipToUse,
+        port: portToUse,
+        pin: pinToUse || undefined,
+        hostname: (customName ?? pairName).trim() || undefined,
+      });
+      setPairStatus({
+        ok: true,
+        msg: isBg
+          ? `✓ Свързан с ${ipToUse}:${portToUse}`
+          : `✓ Paired with ${ipToUse}:${portToUse}`,
+      });
+    } catch (err: any) {
+      setPairStatus({
+        ok: false,
+        msg: err?.message || (isBg ? 'Неуспешно сдвояване.' : 'Pairing failed.'),
+      });
+    } finally {
+      setIsPairing(false);
+    }
+  };
+
+  const handleSaveAiKey = async () => {
+    if (!aiApiKey.trim()) {
+      setAiStatus({
+        ok: false,
+        msg: isBg ? 'Поставете API ключ първо.' : 'Paste an API key first.',
+      });
+      return;
+    }
+    setIsSavingAi(true);
+    setAiStatus(null);
+    try {
+      const res = await fetch(`/api/ai/providers/${encodeURIComponent(aiProvId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ apiKey: aiApiKey.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setAiApiKey('');
+        await refreshAiState();
+        setAiStatus({
+          ok: true,
+          msg: isBg
+            ? `✓ ${aiProvId.toUpperCase()} ключът е шифриран и активен`
+            : `✓ ${aiProvId.toUpperCase()} key encrypted & ready`,
+        });
+      } else {
+        setAiStatus({ ok: false, msg: data.error || `HTTP ${res.status}` });
+      }
+    } catch {
+      setAiStatus({
+        ok: false,
+        msg: isBg ? 'Сървърът не отговаря.' : 'Control server unreachable.',
+      });
+    } finally {
+      setIsSavingAi(false);
+    }
+  };
+
+  const handleScanLocalAi = async () => {
+    setIsScanningAi(true);
+    setAiStatus(null);
+    try {
+      const res = await fetch('/api/ai/models/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          relayHosts: hosts
+            .filter((h) => h.isOnline)
+            .map((h) => ({
+              id: h.id,
+              name: h.name,
+              ip: h.ip,
+              port: h.port || 8765,
+              isOnline: h.isOnline,
+            })),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const found = Array.isArray(data.models) ? data.models : [];
+      setDiscoveredCount(found.length);
+      if (found.length > 0) {
+        setSelectedModel(found[0].id);
+        setAiStatus({
+          ok: true,
+          msg: isBg
+            ? `✓ Открити ${found.length} безплатни локални модела (${found[0].id})`
+            : `✓ Found ${found.length} free local model(s) — selected ${found[0].id}`,
+        });
+      } else {
+        setAiStatus({
+          ok: false,
+          msg: isBg
+            ? 'Не е открит Ollama / LM Studio. Можете да използвате вградените безплатни модели или API ключ.'
+            : 'No Ollama or LM Studio detected right now. Free hosted models or API keys still work anytime.',
+        });
+      }
+    } catch {
+      setAiStatus({
+        ok: false,
+        msg: isBg ? 'Грешка при локално сканиране.' : 'Local AI scan failed.',
+      });
+    } finally {
+      setIsScanningAi(false);
+    }
+  };
+
+  const stepMeta = [
+    {
+      icon: Sparkles,
+      title: isBg ? 'Добре дошли и стил' : 'Welcome & Style',
+      subtitle: isBg ? 'Език, тема и бърз преглед' : 'Language, look & 2-min overview',
+    },
+    {
+      icon: Laptop,
+      title: isBg ? 'Свържете компютър' : 'Connect Your PC',
+      subtitle: isBg ? 'Агент и 1-клик PIN сдвояване' : 'Install agent & 1-click PIN pair',
+    },
+    {
+      icon: Smartphone,
+      title: isBg ? 'Свържете телефон' : 'Phone & QR Setup',
+      subtitle: isBg ? 'Android APK или браузър за 10 сек' : 'Android APK or Web App in 10s',
+    },
+    {
+      icon: Bot,
+      title: isBg ? 'Настройте AI спътник' : 'AI Companion Setup',
+      subtitle: isBg ? 'API ключ, локален Ollama или безплатен AI' : 'API key, local Ollama, or free OSS',
+    },
+    {
+      icon: Compass,
+      title: isBg ? 'Обиколка на приложението' : 'App Tour & Memory',
+      subtitle: isBg ? '4 раздела + контрол на много PC' : '4 tabs, Broadcast & Per-PC Memory',
+    },
+    {
+      icon: Rocket,
+      title: isBg ? 'Готови за старт!' : "You're All Set!",
+      subtitle: isBg ? 'Проверка и мигновено стартиране' : 'Live readiness check & launch',
+    },
   ];
 
+  const currentMeta = stepMeta[step];
+  const StepIcon = currentMeta.icon;
+
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={isBg ? 'Добре дошли в AI NetController' : 'Welcome to AI NetController'}
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
-        >
-          {/* Adaptive Backdrop */}
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => handleFinish()}
-            style={{ backgroundColor: 'var(--backdrop-scrim)' }}
-            className="fixed inset-0 backdrop-blur-md transition-opacity"
-          />
-
-          {/* Main Liquid Glass Dialog Container */}
-          <motion.div
-            variants={MODAL_BUBBLE_VARIANTS}
-            initial="initial"
-            animate="animate"
-            exit="exit"
-            className="relative w-full max-w-2xl glass-liquid-modal rounded-[28px] overflow-hidden flex flex-col my-auto max-h-[92dvh] z-10"
-          >
-            {/* Top Progress Glow Line */}
-            <div className="w-full bg-[var(--surface-border-subtle)] h-1.5 relative overflow-hidden">
-              <motion.div
-                className="h-full bg-gradient-to-r from-[var(--theme-accent)] via-[var(--theme-secondary)] to-[var(--theme-tertiary)]"
-                animate={{ width: `${((currentStep + 1) / TOTAL_STEPS) * 100}%` }}
-                transition={SPRING_BUBBLY}
-              />
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-md"
+      role="dialog"
+      aria-modal="true"
+      aria-label={isBg ? 'Съветник за първоначално настройване' : 'Guided First-Run Setup'}
+    >
+      <motion.div
+        variants={MODAL_BUBBLE_VARIANTS}
+        initial="hidden"
+        animate="visible"
+        exit="exit"
+        className="w-full max-w-3xl max-h-[92vh] rounded-[28px] glass-liquid-strong border border-[var(--surface-border-strong)] shadow-2xl flex flex-col overflow-hidden"
+      >
+        {/* Header + Progress */}
+        <div className="px-5 py-4 border-b border-[var(--surface-border-subtle)] glass-liquid-subtle flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-[var(--theme-accent)]/15 border border-[var(--theme-accent)]/35 flex items-center justify-center text-[var(--theme-accent)] shrink-0">
+              <StepIcon className="w-5 h-5" />
             </div>
-
-            {/* Header Bar */}
-            <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[var(--surface-border-subtle)] flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-9 h-9 squircle-badge squircle-hero shrink-0">
-                  <Sparkles className="w-4.5 h-4.5" />
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-display font-bold tracking-wide text-[var(--theme-accent)] truncate">
-                      AI NetController
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[var(--theme-accent)]/14 border border-[var(--theme-accent)]/30 text-[var(--theme-accent)] shrink-0">
-                      v0.100.0
-                    </span>
-                  </div>
-                  <h2 className="text-sm font-display font-bold ink-primary truncate">
-                    {stepTitles[currentStep]}
-                  </h2>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2.5">
-                <span className="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold liquid-control-pill ink-secondary tabular-nums">
-                  {currentStep + 1} / {TOTAL_STEPS}
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-base sm:text-lg font-display font-extrabold ink-primary truncate">
+                  {currentMeta.title}
+                </h2>
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-[var(--theme-accent)]/14 text-[var(--theme-accent)] border border-[var(--theme-accent)]/30">
+                  {APP_VERSION_TAG}
                 </span>
-
-                <button
-                  type="button"
-                  onClick={() => handleFinish()}
-                  className="min-w-[40px] min-h-[40px] w-10 h-10 flex items-center justify-center rounded-full liquid-control-pill ink-secondary hover:ink-primary transition cursor-pointer"
-                  title={isBg ? 'Затвори' : 'Close'}
-                  aria-label={isBg ? 'Затвори' : 'Close'}
-                >
-                  <X className="w-4 h-4" />
-                </button>
               </div>
+              <p className="text-xs ink-secondary truncate">{currentMeta.subtitle}</p>
             </div>
+          </div>
 
-            {/* Slide Body */}
-            <div className="p-5 sm:p-7 overflow-y-auto bouncy-scroll flex-1 text-sm">
-              <AnimatePresence mode="wait">
-                {/* STEP 1: WELCOME & QUICK PREFERENCES */}
-                {currentStep === 0 && (
-                  <motion.div
-                    key="step-0"
-                    initial={{ opacity: 0, x: 20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: -20 }}
-                    transition={SPRING_BUBBLY}
-                    className="space-y-5"
-                  >
-                    <div className="text-center space-y-2 py-1">
-                      <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--theme-accent)]/12 border border-[var(--theme-accent)]/30 text-[var(--theme-accent)] text-xs font-display font-semibold">
-                        <Radio className="w-3.5 h-3.5 animate-pulse" />
-                        {isBg ? 'Автономен локален системен мост' : 'Autonomous Local-First SysAdmin'}
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-[11px] font-mono font-bold ink-muted px-2.5 py-1 rounded-full glass-liquid border border-[var(--surface-border-subtle)]">
+              {step + 1} / {TOTAL_STEPS}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleFinish(false)}
+              aria-label={isBg ? 'Затвори съветника' : 'Close setup wizard'}
+              className="w-9 h-9 rounded-full liquid-control-pill flex items-center justify-center ink-secondary hover:ink-primary cursor-pointer transition"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Clickable Stepper Pills */}
+        <div className="px-5 pt-3 pb-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-[var(--surface-border-subtle)] shrink-0">
+          {stepMeta.map((item, idx) => {
+            const Icon = item.icon;
+            const isActive = idx === step;
+            const isDone = idx < step;
+            return (
+              <button
+                key={item.title}
+                type="button"
+                onClick={() => {
+                  triggerHapticFeedback('light');
+                  setStep(idx);
+                }}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer shrink-0 ${
+                  isActive
+                    ? 'liquid-hero-btn preserve-white shadow-sm'
+                    : isDone
+                    ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                    : 'glass-liquid ink-muted border border-[var(--surface-border-subtle)] hover:ink-primary'
+                }`}
+              >
+                {isDone ? (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Icon className="w-3.5 h-3.5" />
+                )}
+                <span className="hidden sm:inline">{item.title}</span>
+                <span className="sm:hidden">{idx + 1}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Scrollable Step Body */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={step}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ ...SPRING_BUBBLY, duration: 0.22 }}
+              className="space-y-4"
+            >
+              {/* STEP 0: WELCOME & CUSTOMIZE */}
+              {step === 0 && (
+                <>
+                  <div className="rounded-2xl p-4 sm:p-5 glass-liquid border border-[var(--surface-border-subtle)] space-y-2">
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--theme-accent)]/12 text-[var(--theme-accent)] text-[11px] font-bold">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>{isBg ? 'Бърза настройка за начинаещи' : 'Beginner-Friendly Setup'}</span>
+                    </div>
+                    <h3 className="text-lg font-display font-extrabold ink-primary">
+                      {isBg
+                        ? 'Управлявайте всички ваши компютри от едно място — с телефон, браузър или AI.'
+                        : 'Control all your PCs from anywhere — with live screen view, mouse/keyboard, and an AI Companion.'}
+                    </h3>
+                    <p className="text-xs sm:text-sm ink-secondary leading-relaxed">
+                      {isBg
+                        ? 'Този съветник отнема под 2 минути: 1) Сложете малкия агент на компютъра си, 2) Свържете телефон или този браузър с 6-цифрен PIN, 3) Добавете AI модел по избор.'
+                        : 'Setup takes under 2 minutes: (1) Run the tiny Host Agent on your PC, (2) Pair with a 6-digit PIN or QR code, and (3) Pick an AI brain that can control one PC, several PCs, or all of them at once.'}
+                    </p>
+                  </div>
+
+                  {/* Live Language & Theme & Accent Pickers */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] space-y-2.5">
+                      <span className="text-xs font-display font-bold ink-primary block">
+                        {isBg ? '1. Език (Language)' : '1. Language'}
+                      </span>
+                      <div className="grid grid-cols-2 gap-2">
+                        {(['en', 'bg'] as const).map((lang) => (
+                          <button
+                            key={lang}
+                            type="button"
+                            onClick={() => {
+                              triggerHapticFeedback('light');
+                              setLanguage(lang);
+                            }}
+                            className={`py-2 px-3 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                              language === lang
+                                ? 'bg-[var(--theme-accent)]/18 border-[var(--theme-accent)] text-[var(--theme-accent)]'
+                                : 'glass-liquid-subtle border-[var(--surface-border-subtle)] ink-secondary hover:ink-primary'
+                            }`}
+                          >
+                            {lang === 'en' ? 'English (EN)' : 'Български (BG)'}
+                          </button>
+                        ))}
                       </div>
-                      <h1 className="text-xl sm:text-2xl font-display font-extrabold ink-primary tracking-tight">
+                    </div>
+
+                    <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] space-y-2.5">
+                      <span className="text-xs font-display font-bold ink-primary block">
+                        {isBg ? '2. Тема (Dark / Daylight)' : '2. Theme Polarity'}
+                      </span>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHapticFeedback('light');
+                            setThemeMode('dark');
+                          }}
+                          className={`py-2 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                            themeMode === 'dark'
+                              ? 'bg-[var(--theme-accent)]/18 border-[var(--theme-accent)] text-[var(--theme-accent)]'
+                              : 'glass-liquid-subtle border-[var(--surface-border-subtle)] ink-secondary hover:ink-primary'
+                          }`}
+                        >
+                          <Moon className="w-3.5 h-3.5" />
+                          <span>Obsidian</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHapticFeedback('light');
+                            setThemeMode('light');
+                          }}
+                          className={`py-2 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                            themeMode === 'light'
+                              ? 'bg-[var(--theme-accent)]/18 border-[var(--theme-accent)] text-[var(--theme-accent)]'
+                              : 'glass-liquid-subtle border-[var(--surface-border-subtle)] ink-secondary hover:ink-primary'
+                          }`}
+                        >
+                          <Sun className="w-3.5 h-3.5" />
+                          <span>Daylight</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Accent Color Swatches */}
+                  <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] flex items-center justify-between gap-3 flex-wrap">
+                    <span className="text-xs font-display font-bold ink-primary">
+                      {isBg ? '3. Акцентен цвят' : '3. Accent Glow Color'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {ONBOARDING_ACCENTS.map((swatch) => {
+                        const active = accentColor === swatch.id;
+                        return (
+                          <button
+                            key={swatch.id}
+                            type="button"
+                            onClick={() => {
+                              triggerHapticFeedback('light');
+                              setAccentColor(swatch.id);
+                            }}
+                            aria-label={swatch.label}
+                            className={`w-7 h-7 rounded-full transition cursor-pointer flex items-center justify-center border-2 ${
+                              active ? 'scale-110 border-white shadow-md' : 'border-transparent opacity-80 hover:opacity-100'
+                            }`}
+                            style={{ backgroundColor: swatch.color }}
+                          >
+                            {active && <Check className="w-3.5 h-3.5 text-white drop-shadow" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                    <div className="rounded-xl p-3 glass-liquid-subtle border border-[var(--surface-border-subtle)]">
+                      <div className="font-bold ink-primary flex items-center gap-1.5 mb-1">
+                        <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                        <span>{isBg ? 'Криптирана локална мрежа' : 'Private & Encrypted'}</span>
+                      </div>
+                      <p className="ink-secondary leading-snug">
                         {isBg
-                          ? 'Добре дошли в AI NetController'
-                          : 'Welcome to AI NetController'}
-                      </h1>
-                      <p className="ink-secondary max-w-lg mx-auto text-xs sm:text-sm leading-relaxed">
-                        {isBg
-                          ? 'Платформа от ново поколение за управление на локална компютърна инфраструктура с изкуствен интелект, Zero-Trust криптография и 120Hz поточно видео.'
-                          : 'Next-generation local-first platform for autonomous AI system administration, zero-trust hardware control, and sub-5ms 120Hz display streaming.'}
+                          ? 'Всичко остава във вашата Wi-Fi/LAN мрежа. Ключовете се пазят криптирано.'
+                          : 'Runs directly over your local Wi-Fi/LAN with PIN + encrypted keys — no cloud lock-in.'}
                       </p>
                     </div>
-
-                    {/* 3 Core Highlights */}
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div className="p-3.5 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)]">
-                        <div className="w-9 h-9 squircle-badge squircle-sky mb-2.5">
-                          <Lock className="w-4 h-4" />
-                        </div>
-                        <h3 className="font-display font-bold ink-primary text-xs mb-1">
-                          {isBg ? '100% Локално (LAN)' : '100% Local-First'}
-                        </h3>
-                        <p className="text-[11.5px] ink-secondary leading-normal">
-                          {isBg
-                            ? 'Няма външни облачни сървъри. Данните и телеметрията остават във вашата мрежа.'
-                            : 'No third-party cloud telemetry. Commands and screen data stay on your LAN.'}
-                        </p>
+                    <div className="rounded-xl p-3 glass-liquid-subtle border border-[var(--surface-border-subtle)]">
+                      <div className="font-bold ink-primary flex items-center gap-1.5 mb-1">
+                        <Layers className="w-4 h-4 text-[var(--theme-accent)]" />
+                        <span>{isBg ? 'Един или всички PC' : '1 PC or All PCs at Once'}</span>
                       </div>
-
-                      <div className="p-3.5 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)]">
-                        <div className="w-9 h-9 squircle-badge squircle-emerald mb-2.5">
-                          <Zap className="w-4 h-4" />
-                        </div>
-                        <h3 className="font-display font-bold ink-primary text-xs mb-1">
-                          {isBg ? '120Hz Поточен екран' : '120Hz Display Stream'}
-                        </h3>
-                        <p className="text-[11.5px] ink-secondary leading-normal">
-                          {isBg
-                            ? 'Хардуерно ускорен видео стрийминг с виртуално дистанционно управление.'
-                            : 'Hardware-accelerated sub-5ms desktop mirroring with virtual remote control.'}
-                        </p>
-                      </div>
-
-                      <div className="p-3.5 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)]">
-                        <div className="w-9 h-9 squircle-badge squircle-violet mb-2.5">
-                          <Cpu className="w-4 h-4" />
-                        </div>
-                        <h3 className="font-display font-bold ink-primary text-xs mb-1">
-                          {isBg ? 'AI Администратор' : 'AI Autonomous Admin'}
-                        </h3>
-                        <p className="text-[11.5px] ink-secondary leading-normal">
-                          {isBg
-                            ? 'Команди на естествен език, диагностика и Human-in-the-Loop защита.'
-                            : 'Natural language sysadmin prompts, automated triage, and HITL safety.'}
-                        </p>
-                      </div>
+                      <p className="ink-secondary leading-snug">
+                        {isBg
+                          ? 'Задайте команда на 1 компютър, избрана група или целия флот наведнъж.'
+                          : 'Target 1 PC, a custom selection of PCs, or broadcast a task to all PCs simultaneously.'}
+                      </p>
                     </div>
-
-                    {/* Quick Personalization: Language & Daylight/Dark Glass */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div className="flex items-center justify-between gap-2 p-3 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] text-xs">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Globe className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
-                          <span className="ink-primary font-display font-semibold truncate">
-                            {isBg ? 'Език' : 'Language'}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHapticFeedback('light');
-                              setLanguage('bg');
-                            }}
-                            className={`min-h-[34px] px-3 rounded-full text-xs font-display font-bold cursor-pointer transition ${
-                              isBg
-                                ? 'liquid-hero-btn preserve-white'
-                                : 'liquid-control-pill ink-secondary hover:ink-primary'
-                            }`}
-                          >
-                            БГ
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHapticFeedback('light');
-                              setLanguage('en');
-                            }}
-                            className={`min-h-[34px] px-3 rounded-full text-xs font-display font-bold cursor-pointer transition ${
-                              !isBg
-                                ? 'liquid-hero-btn preserve-white'
-                                : 'liquid-control-pill ink-secondary hover:ink-primary'
-                            }`}
-                          >
-                            EN
-                          </button>
-                        </div>
+                    <div className="rounded-xl p-3 glass-liquid-subtle border border-[var(--surface-border-subtle)]">
+                      <div className="font-bold ink-primary flex items-center gap-1.5 mb-1">
+                        <Database className="w-4 h-4 text-violet-500" />
+                        <span>{isBg ? 'Постоянна памет за PC' : 'Per-PC AI Memory'}</span>
                       </div>
+                      <p className="ink-secondary leading-snug">
+                        {isBg
+                          ? 'AI помни предпочитания браузър или приложения на всеки компютър поотделно.'
+                          : 'AI remembers each PC’s preferred browser (Zen, Chrome, Firefox) & personal habits.'}
+                      </p>
+                    </div>
+                  </div>
+                </>
+              )}
 
-                      <div className="flex items-center justify-between gap-2 p-3 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] text-xs">
-                        <div className="flex items-center gap-2 min-w-0">
-                          {themeMode === 'light' ? (
-                            <Sun className="w-4 h-4 text-amber-500 shrink-0" />
-                          ) : (
-                            <Moon className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
+              {/* STEP 1: CONNECT YOUR PC */}
+              {step === 1 && (
+                <>
+                  {/* Live Local Daemon Detection Banner */}
+                  <div
+                    className={`rounded-2xl p-4 border flex items-center justify-between gap-3 flex-wrap ${
+                      setupInfo?.daemonRunning
+                        ? 'bg-emerald-500/10 border-emerald-500/35'
+                        : 'glass-liquid border-[var(--surface-border-subtle)]'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                          setupInfo?.daemonRunning
+                            ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        <Laptop className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-display font-extrabold ink-primary flex items-center gap-2 flex-wrap">
+                          <span>
+                            {setupInfo?.daemonRunning
+                              ? isBg
+                                ? `Открит активен PC агент (${setupInfo.hostname || 'localhost'})`
+                                : `Host Agent Detected on This PC (${setupInfo.hostname || 'localhost'})`
+                              : isBg
+                              ? 'Този компютър все още няма стартиран агент'
+                              : 'No Host Agent Detected Locally Yet'}
+                          </span>
+                          {setupInfo?.daemonPin && (
+                            <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                              PIN: {setupInfo.daemonPin}
+                            </span>
                           )}
-                          <span className="ink-primary font-display font-semibold truncate">
-                            {isBg ? 'Визия' : 'Glass Mode'}
-                          </span>
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHapticFeedback('light');
-                              setThemeMode('light');
-                            }}
-                            className={`min-h-[34px] px-2.5 rounded-full text-xs font-display font-bold cursor-pointer transition flex items-center gap-1 ${
-                              themeMode === 'light'
-                                ? 'liquid-hero-btn preserve-white'
-                                : 'liquid-control-pill ink-secondary hover:ink-primary'
-                            }`}
-                          >
-                            <Sun className="w-3 h-3" />
-                            <span>{isBg ? 'Ден' : 'Day'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHapticFeedback('light');
-                              setThemeMode('dark');
-                            }}
-                            className={`min-h-[34px] px-2.5 rounded-full text-xs font-display font-bold cursor-pointer transition flex items-center gap-1 ${
-                              themeMode === 'dark'
-                                ? 'liquid-hero-btn preserve-white'
-                                : 'liquid-control-pill ink-secondary hover:ink-primary'
-                            }`}
-                          >
-                            <Moon className="w-3 h-3" />
-                            <span>{isBg ? 'Нощ' : 'Dark'}</span>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
-
-                {/* STEP 2: ARCHITECTURE & ZERO-TRUST SECURITY */}
-                {currentStep === 1 && (
-                  <motion.div
-                    key="step-1"
-                    initial={{ opacity: 0, x: 20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: -20 }}
-                    transition={SPRING_BUBBLY}
-                    className="space-y-4"
-                  >
-                    <div className="space-y-1">
-                      <span className="inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-display font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
-                        {isBg ? 'Zero-Trust архитектура' : 'Zero-Trust Architecture'}
-                      </span>
-                      <h3 className="text-lg font-display font-extrabold ink-primary">
-                        {isBg
-                          ? 'Как AI NetController защитава вашите системи'
-                          : 'How AI NetController Protects Your Machines'}
-                      </h3>
-                      <p className="ink-secondary text-xs leading-relaxed">
-                        {isBg
-                          ? 'Никоя команда не се изпълнява без проверка. Системата комбинира криптография, синтактичен анализ и човешки надзор.'
-                          : 'No command executes unchecked. The system combines modern cryptography, AST syntax inspection, and operator oversight.'}
-                      </p>
-                    </div>
-
-                    <div className="space-y-2.5">
-                      <div className="p-3.5 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] flex items-start gap-3">
-                        <div className="w-9 h-9 squircle-badge squircle-sky shrink-0 mt-0.5">
-                          <Lock className="w-4 h-4" />
-                        </div>
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <h4 className="font-display font-bold ink-primary text-xs">
-                              {isBg
-                                ? 'Ефемерен X25519 & ChaCha20-Poly1305'
-                                : 'Ephemeral X25519 & ChaCha20-Poly1305'}
-                            </h4>
-                            <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-700 dark:text-sky-300">
-                              RFC 8439
-                            </span>
-                          </div>
-                          <p className="text-[11.5px] ink-secondary leading-normal">
-                            {isBg
-                              ? 'Всяка WebSocket сесия генерира нов еднократен ключ. Защита срещу Replay атаки чрез 128-битов прозорец (RFC 6479).'
-                              : 'Every session establishes fresh ephemeral keys. Replay protection is enforced via RFC 6479 128-bit sliding bitmap windows.'}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="p-3.5 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] flex items-start gap-3">
-                        <div className="w-9 h-9 squircle-badge squircle-amber shrink-0 mt-0.5">
-                          <ShieldCheck className="w-4 h-4" />
-                        </div>
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <h4 className="font-display font-bold ink-primary text-xs">
-                              {isBg ? 'Human-in-the-Loop (HITL) портал' : 'Human-in-the-Loop (HITL) Gate'}
-                            </h4>
-                            <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                              Safety
-                            </span>
-                          </div>
-                          <p className="text-[11.5px] ink-secondary leading-normal">
-                            {isBg
-                              ? 'Критични команди (рестарт, форматиране, изтриване) изискват изрично одобрение от оператора.'
-                              : 'Destructive operations (reboot, format, file purge) require mandatory explicit operator approval.'}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="p-3.5 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] flex items-start gap-3">
-                        <div className="w-9 h-9 squircle-badge squircle-emerald shrink-0 mt-0.5">
-                          <TerminalSquare className="w-4 h-4" />
-                        </div>
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <h4 className="font-display font-bold ink-primary text-xs">
-                              {isBg ? 'AST командна защитна стена' : 'AST Command Firewall'}
-                            </h4>
-                            <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                              De-Obfuscation
-                            </span>
-                          </div>
-                          <p className="text-[11.5px] ink-secondary leading-normal">
-                            {isBg
-                              ? 'Разпознава опити за маскиране на шел команди (символи ^, `, env променливи) и блокира опасни скриптове.'
-                              : 'Resolves shell obfuscation tricks (caret ^, backtick `, env slices) and neutralizes dangerous commands pre-flight.'}
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
-
-                {/* STEP 3: HOST PAIRING */}
-                {currentStep === 2 && (
-                  <motion.div
-                    key="step-2"
-                    initial={{ opacity: 0, x: 20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: -20 }}
-                    transition={SPRING_BUBBLY}
-                    className="space-y-4"
-                  >
-                    <div className="space-y-1">
-                      <span className="inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-display font-bold bg-[var(--theme-accent)]/14 text-[var(--theme-accent)] border border-[var(--theme-accent)]/25">
-                        {isBg ? 'Лесно свързване' : 'Host Pairing'}
-                      </span>
-                      <h3 className="text-lg font-display font-extrabold ink-primary">
-                        {isBg
-                          ? 'Как да свържете вашия компютър'
-                          : 'How to Connect Your Computer'}
-                      </h3>
-                      <p className="ink-secondary text-xs leading-relaxed">
-                        {isBg
-                          ? 'Стартирайте лекия фонов агент на вашата машина с 1 клик, за да получите пълен достъп през конзолата.'
-                          : 'Launch the lightweight background agent on your machine in 1 click to enable full autonomous control.'}
-                      </p>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="p-4 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] flex flex-col justify-between">
-                        <div className="space-y-2">
-                          <div className="w-9 h-9 squircle-badge squircle-sky">
-                            <Monitor className="w-4.5 h-4.5" />
-                          </div>
-                          <h4 className="font-display font-bold ink-primary text-xs">
-                            {isBg ? 'Компютър (Windows / Linux)' : 'PC (Windows / Linux)'}
-                          </h4>
-                          <p className="text-[11.5px] ink-secondary leading-normal">
-                            {isBg
-                              ? 'Стартирайте START_HERE_WINDOWS.bat или AI_NetController_HostAgent.exe. Демонът слуша на порт 8765 с mDNS.'
-                              : 'Run START_HERE_WINDOWS.bat or AI_NetController_HostAgent.exe. The daemon listens on port 8765 with zero-config mDNS.'}
-                          </p>
-                        </div>
-
-                        <div className="mt-3 pt-3 border-t border-[var(--surface-border-subtle)] flex items-center justify-between text-[11px] font-mono">
-                          <span className="text-[var(--theme-accent)] font-semibold">Port 8765</span>
-                          <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-300 font-semibold">
-                            <Check className="w-3.5 h-3.5" /> mDNS Ready
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="p-4 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] flex flex-col justify-between">
-                        <div className="space-y-2">
-                          <div className="w-9 h-9 squircle-badge squircle-emerald">
-                            <Smartphone className="w-4.5 h-4.5" />
-                          </div>
-                          <h4 className="font-display font-bold ink-primary text-xs">
-                            {isBg ? 'Мобилно устройство / PWA' : 'Mobile / Phone PWA'}
-                          </h4>
-                          <p className="text-[11.5px] ink-secondary leading-normal">
-                            {isBg
-                              ? 'Сканирайте QR кода от „Бърза настройка“ с камерата на телефона за мигновено сдвояване.'
-                              : 'Scan the QR code from "Quick Setup" with your phone camera for zero-typing instantaneous pairing.'}
-                          </p>
-                        </div>
-
-                        <div className="mt-3 pt-3 border-t border-[var(--surface-border-subtle)] flex items-center justify-between text-[11px] font-mono">
-                          <span className="text-emerald-600 dark:text-emerald-300 font-semibold">
-                            PWA / Android
-                          </span>
-                          <span className="flex items-center gap-1 text-[var(--theme-accent)] font-semibold">
-                            <QrCode className="w-3.5 h-3.5" /> QR Scan
-                          </span>
-                        </div>
+                        <p className="text-xs ink-secondary mt-0.5">
+                          {setupInfo?.daemonRunning
+                            ? isBg
+                              ? 'Натиснете „Свържи веднага“, за да добавите този компютър с 1 клик.'
+                              : 'Click "Pair This PC Now" below to connect immediately using the active PIN.'
+                            : isBg
+                            ? 'Свалете .EXE файла по-долу на компютъра, който искате да управлявате (или сканирайте мрежата за друг PC).'
+                            : 'Run the .EXE agent on the Windows PC you want to control (or run LAN Scan if pairing another PC).'}
+                        </p>
                       </div>
                     </div>
 
-                    <div className="p-3.5 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] flex items-center justify-between font-mono text-xs">
-                      <div className="flex items-center gap-2 text-[var(--theme-accent)] font-semibold">
-                        <Wifi className="w-4 h-4" />
-                        <span>ws://localhost:8765</span>
-                      </div>
-                      <span className="text-[11px] ink-muted">
-                        {isBg ? 'Стандартен адрес' : 'Default URI'}
-                      </span>
+                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                      {setupInfo?.daemonRunning && (
+                        <button
+                          type="button"
+                          disabled={isPairing}
+                          onClick={() =>
+                            handleQuickPairSubmit(
+                              setupInfo.daemonPin || pairPin,
+                              '127.0.0.1',
+                              setupInfo.hostname || 'This-PC'
+                            )
+                          }
+                          className="px-3.5 py-2 rounded-full liquid-hero-btn preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <Wifi className="w-3.5 h-3.5" />
+                          <span>{isBg ? 'Свържи веднага' : 'Pair This PC Now'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={refreshSetupInfo}
+                        className="px-3 py-2 rounded-full liquid-control-pill text-xs font-semibold ink-primary flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${loadingSetup ? 'animate-spin' : ''}`} />
+                        <span>{isBg ? 'Обнови' : 'Re-check'}</span>
+                      </button>
                     </div>
-                  </motion.div>
-                )}
+                  </div>
 
-                {/* STEP 4: CORE SUPERPOWERS */}
-                {currentStep === 3 && (
-                  <motion.div
-                    key="step-3"
-                    initial={{ opacity: 0, x: 20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: -20 }}
-                    transition={SPRING_BUBBLY}
-                    className="space-y-4"
-                  >
-                    <div className="space-y-1">
-                      <span className="inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-display font-bold bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/25">
-                        {isBg ? 'Възможности на системата' : 'Core Capabilities'}
-                      </span>
-                      <h3 className="text-lg font-display font-extrabold ink-primary">
-                        {isBg
-                          ? 'Всичко необходимо в един изчистен интерфейс'
-                          : 'Everything You Need in One Unified Console'}
-                      </h3>
-                      <p className="ink-secondary text-xs leading-relaxed">
-                        {isBg
-                          ? 'Превключвайте между 4-те режима чрез долната плаваща лента или клавиши [1]–[4].'
-                          : 'Cycle between the 4 main tabs using the floating Liquid Glass dock or keys [1]–[4].'}
-                      </p>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div className="p-3.5 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] flex items-start gap-2.5">
-                        <div className="w-8 h-8 squircle-badge squircle-sky shrink-0">
-                          <Activity className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h4 className="font-display font-bold ink-primary text-xs">
-                            {isBg ? 'Устройства и топология [1]' : 'Devices & Topology [1]'}
-                          </h4>
-                          <p className="text-[11px] ink-secondary">
-                            {isBg
-                              ? 'Следете RTT, RAM, CPU и визуализирайте мрежата в интерактивна D3 графика.'
-                              : 'Monitor real-time RTT jitter, RAM/CPU, and interactive D3 network graphs.'}
-                          </p>
-                        </div>
+                  {/* Option A / B Install Cards */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] space-y-2.5 flex flex-col justify-between">
+                      <div>
+                        <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--theme-accent)]/14 text-[var(--theme-accent)] mb-1.5">
+                          {isBg ? 'Препоръчително • Без инсталация на Python' : 'Recommended • Zero Python Needed'}
+                        </span>
+                        <h4 className="text-sm font-display font-bold ink-primary">
+                          {isBg ? 'Windows Host Agent (.EXE)' : 'Standalone Windows .EXE Agent'}
+                        </h4>
+                        <p className="text-xs ink-secondary mt-1">
+                          {isBg
+                            ? 'Просто стартирайте файла на компютъра. Ще се отвори прозорец с вашия 6-цифрен PIN и QR код.'
+                            : 'Double-click on any Windows 10/11 PC you want to control. It opens a simple window with your 6-digit PIN & QR.'}
+                        </p>
                       </div>
-
-                      <div className="p-3.5 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] flex items-start gap-2.5">
-                        <div className="w-8 h-8 squircle-badge squircle-emerald shrink-0">
-                          <TerminalSquare className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h4 className="font-display font-bold ink-primary text-xs">
-                            {isBg ? 'Команден терминал [2]' : 'Command Terminal [2]'}
-                          </h4>
-                          <p className="text-[11px] ink-secondary">
-                            {isBg
-                              ? 'Изпълнявайте PowerShell/Bash команди с мигновен поточно изведен резултат.'
-                              : 'Execute remote PowerShell/Bash commands with live streamed stdout/stderr.'}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="p-3.5 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] flex items-start gap-2.5">
-                        <div className="w-8 h-8 squircle-badge squircle-violet shrink-0">
-                          <Sparkles className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h4 className="font-display font-bold ink-primary text-xs">
-                            {isBg ? 'AI Асистент и чат [3]' : 'AI Copilot & Chat [3]'}
-                          </h4>
-                          <p className="text-[11px] ink-secondary">
-                            {isBg
-                              ? 'Управлявайте машините на естествен език чрез Gemini или локален DeepSeek.'
-                              : 'Orchestrate hosts in plain English or Bulgarian using Gemini or DeepSeek.'}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="p-3.5 rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] flex items-start gap-2.5">
-                        <div className="w-8 h-8 squircle-badge squircle-amber shrink-0">
-                          <Zap className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h4 className="font-display font-bold ink-primary text-xs">
-                            {isBg ? 'Wake-on-LAN и енергия' : 'Wake-on-LAN & Energy'}
-                          </h4>
-                          <p className="text-[11px] ink-secondary">
-                            {isBg
-                              ? 'Събуждайте спящи хостове, планирайте графици и следете енергийната икономия.'
-                              : 'Wake sleeping PCs with IEEE 802.3 packets, schedules & live energy savings.'}
-                          </p>
-                        </div>
-                      </div>
+                      <a
+                        href={WIN_EXE_URL}
+                        download={WIN_EXE_FILENAME}
+                        onClick={() => triggerHapticFeedback('medium')}
+                        className="w-full py-2.5 px-3 rounded-xl liquid-hero-btn preserve-white text-xs font-bold flex items-center justify-center gap-2 transition"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>{isBg ? `Свали ${WIN_EXE_FILENAME}` : `Download ${WIN_EXE_FILENAME}`}</span>
+                      </a>
                     </div>
 
-                    <div className="p-3 rounded-2xl bg-[var(--theme-accent)]/10 border border-[var(--theme-accent)]/25 flex items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-2 text-[var(--theme-accent)] font-display font-semibold">
-                        <SlidersHorizontal className="w-4 h-4 shrink-0" />
+                    <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] space-y-2.5 flex flex-col justify-between">
+                      <div>
+                        <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-500/15 ink-secondary mb-1.5">
+                          {isBg ? 'За разработчици / Linux / macOS' : 'Developer / Source / Linux'}
+                        </span>
+                        <h4 className="text-sm font-display font-bold ink-primary">
+                          {isBg ? 'Стартиране с 1 команда' : 'Run From Source (1 Command)'}
+                        </h4>
+                        <p className="text-xs ink-secondary mt-1">
+                          {isBg
+                            ? 'Стартира сървъра и графичния интерфейс на агента заедно:'
+                            : 'Starts the Host Agent daemon and tray GUI cleanly:'}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <code className="flex-1 px-2.5 py-2 rounded-xl bg-black/25 dark:bg-black/40 border border-[var(--surface-border-subtle)] text-[11px] font-mono ink-primary truncate">
+                          python scripts/ainet.py start
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => copyText('cmd', 'python scripts/ainet.py start')}
+                          className="p-2 rounded-xl liquid-control-pill ink-primary cursor-pointer"
+                          title="Copy command"
+                        >
+                          {copiedId === 'cmd' ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Quick Inline Pair Form + LAN Rescan */}
+                  <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h4 className="text-xs font-display font-extrabold ink-primary uppercase tracking-wider">
+                        {isBg ? 'Свържете друг компютър в мрежата' : 'Pair a PC Right Here'}
+                      </h4>
+                      {onRescanMdns && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHapticFeedback('light');
+                            onRescanMdns();
+                          }}
+                          className="px-3 py-1 rounded-full liquid-control-pill text-[11px] font-semibold ink-primary flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Wifi className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+                          <span>{isBg ? 'Сканирай Wi-Fi (mDNS)' : 'Scan Wi-Fi (mDNS)'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <input
+                        type="text"
+                        value={pairIp}
+                        onChange={(e) => setPairIp(e.target.value)}
+                        placeholder={isBg ? 'IP адрес (напр. 192.168.1.50)' : 'PC IP (e.g. 192.168.1.50)'}
+                        className="sm:col-span-5 px-3 py-2 rounded-xl liquid-input text-xs font-mono ink-primary"
+                      />
+                      <input
+                        type="text"
+                        value={pairPort}
+                        onChange={(e) => setPairPort(e.target.value)}
+                        placeholder="8765"
+                        className="sm:col-span-2 px-3 py-2 rounded-xl liquid-input text-xs font-mono ink-primary"
+                      />
+                      <input
+                        type="text"
+                        value={pairPin}
+                        onChange={(e) => setPairPin(e.target.value)}
+                        placeholder={isBg ? '6-цифрен PIN' : '6-digit PIN'}
+                        className="sm:col-span-3 px-3 py-2 rounded-xl liquid-input text-xs font-mono ink-primary"
+                      />
+                      <button
+                        type="button"
+                        disabled={isPairing}
+                        onClick={() => handleQuickPairSubmit()}
+                        className="sm:col-span-2 px-3 py-2 rounded-xl liquid-hero-btn preserve-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {isPairing ? '...' : isBg ? 'Свържи' : 'Pair'}
+                      </button>
+                    </div>
+
+                    {pairStatus && (
+                      <div
+                        className={`text-xs font-semibold flex items-center gap-1.5 ${
+                          pairStatus.ok
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {pairStatus.ok ? <CheckCircle2 className="w-4 h-4" /> : <AlertCircle className="w-4 h-4" />}
+                        <span>{pairStatus.msg}</span>
+                      </div>
+                    )}
+
+                    {hasPairedHost && (
+                      <div className="text-xs text-emerald-700 dark:text-emerald-300 font-semibold flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4" />
                         <span>
                           {isBg
-                            ? 'Бързо меню: Натиснете [Ctrl + K] или [/] навсякъде'
-                            : 'Quick Omnibar: Press [Ctrl + K] or [/] anytime'}
+                            ? `Свързани компютри: ${hosts.length}`
+                            : `${hosts.length} PC(s) already in your Fleet (${hosts.filter((h) => h.isOnline).length} online)`}
                         </span>
                       </div>
-                      <span className="font-mono text-[10.5px] font-bold px-2.5 py-0.5 rounded-full bg-[var(--theme-accent)]/18 text-[var(--theme-accent)] shrink-0">
-                        Spotlight
-                      </span>
-                    </div>
-                  </motion.div>
-                )}
+                    )}
+                  </div>
+                </>
+              )}
 
-                {/* STEP 5: PREFERENCES & READY TO LAUNCH */}
-                {currentStep === 4 && (
-                  <motion.div
-                    key="step-4"
-                    initial={{ opacity: 0, x: 20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: -20 }}
-                    transition={SPRING_BUBBLY}
-                    className="space-y-4"
-                  >
-                    <div className="text-center space-y-1.5 py-1">
-                      <div className="w-12 h-12 squircle-badge squircle-emerald mx-auto">
-                        <CheckCircle2 className="w-6 h-6" />
-                      </div>
-                      <h3 className="text-lg font-display font-extrabold ink-primary">
-                        {isBg ? 'Готови сте за работа!' : 'You Are All Set!'}
-                      </h3>
-                      <p className="ink-secondary text-xs max-w-md mx-auto">
+              {/* STEP 2: PHONE & QR SETUP */}
+              {step === 2 && (
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                  <div className="md:col-span-5 rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] flex flex-col items-center space-y-3">
+                    <div className="grid grid-cols-2 gap-1.5 w-full p-1 rounded-xl glass-liquid-subtle border border-[var(--surface-border-subtle)]">
+                      <button
+                        type="button"
+                        onClick={() => setQrTab('android')}
+                        className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                          qrTab === 'android'
+                            ? 'liquid-hero-btn preserve-white'
+                            : 'ink-secondary hover:ink-primary'
+                        }`}
+                      >
+                        {isBg ? 'Android Приложение' : 'Android App QR'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQrTab('pwa')}
+                        className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                          qrTab === 'pwa'
+                            ? 'liquid-hero-btn preserve-white'
+                            : 'ink-secondary hover:ink-primary'
+                        }`}
+                      >
+                        {isBg ? 'Браузър на телефон' : 'Phone Web Console'}
+                      </button>
+                    </div>
+
+                    <div className="bg-white p-3 rounded-2xl shadow-md">
+                      {qrDataUrl ? (
+                        <img
+                          src={qrDataUrl}
+                          alt="Quick Pairing QR Code"
+                          className="w-44 h-44 object-contain"
+                        />
+                      ) : (
+                        <div className="w-44 h-44 flex items-center justify-center text-xs text-slate-500">
+                          Generating QR...
+                        </div>
+                      )}
+                    </div>
+
+                    <p className="text-[11px] ink-secondary text-center leading-snug">
+                      {qrTab === 'android'
+                        ? isBg
+                          ? 'Отворете AI NetController на телефона -> Добави PC -> Сканирай QR.'
+                          : 'Open AI NetController on Android -> Add PC -> Scan QR to auto-fill IP, Port & PIN.'
+                        : isBg
+                        ? 'Сканирайте с камерата на iPhone/Android, за да отворите тази конзола директно.'
+                        : 'Scan with your phone camera to open this exact Web Console over your Wi-Fi.'}
+                    </p>
+                  </div>
+
+                  <div className="md:col-span-7 space-y-3">
+                    <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] space-y-2.5">
+                      <h4 className="text-sm font-display font-bold ink-primary">
+                        {isBg ? 'Инсталирайте Android приложението' : 'Install Android Mobile Controller'}
+                      </h4>
+                      <p className="text-xs ink-secondary">
                         {isBg
-                          ? 'Изберете предпочитан AI модел и стартирайте управлението на вашата мрежа.'
-                          : 'Select your preferred AI model and dive right into your local network console.'}
+                          ? 'Управлявайте мишката с жестове, клавиатура, глас, скрийнстрийм и AI директно от телефона.'
+                          : 'Trackpad gestures, 60 FPS live screen view, quick macros, and full AI Companion on the go.'}
+                      </p>
+                      <a
+                        href={APK_ARM64_URL}
+                        download={APK_ARM64_FILENAME}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl liquid-hero-btn preserve-white text-xs font-bold"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>{isBg ? `Свали ${APK_ARM64_FILENAME}` : `Download ${APK_ARM64_FILENAME}`}</span>
+                      </a>
+                    </div>
+
+                    <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] space-y-2">
+                      <div className="text-xs font-display font-bold ink-primary">
+                        {isBg ? 'Ръчни данни за свързване' : 'Manual Quick Details'}
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-xs py-1 border-b border-[var(--surface-border-subtle)]">
+                        <span className="ink-muted">LAN IP & Port</span>
+                        <div className="flex items-center gap-1.5 font-mono ink-primary">
+                          <span>{setupInfo?.lanIp || window.location.hostname}:{setupInfo?.daemonPort || 8765}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyText('lan', `${setupInfo?.lanIp || window.location.hostname}:${setupInfo?.daemonPort || 8765}`)
+                            }
+                            className="p-1 rounded-lg hover:bg-[var(--surface-pill-hover)] cursor-pointer"
+                          >
+                            {copiedId === 'lan' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-xs py-1">
+                        <span className="ink-muted">{isBg ? 'Активен PIN код' : 'Live 6-Digit PIN'}</span>
+                        <div className="flex items-center gap-1.5 font-mono ink-primary">
+                          <span>{setupInfo?.daemonPin || (isBg ? 'Вижте прозореца на PC агента' : 'Shown in PC Agent window')}</span>
+                          {setupInfo?.daemonPin && (
+                            <button
+                              type="button"
+                              onClick={() => copyText('pin', setupInfo.daemonPin || '')}
+                              className="p-1 rounded-lg hover:bg-[var(--surface-pill-hover)] cursor-pointer"
+                            >
+                              {copiedId === 'pin' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {onOpenQuickSetup && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenQuickSetup();
+                          }}
+                          className="text-[11px] font-semibold text-[var(--theme-accent)] hover:underline flex items-center gap-1 pt-1 cursor-pointer"
+                        >
+                          <span>{isBg ? 'Отвори подробната страница за сдвояване' : 'Open Full Quick-Setup & IP Switcher'}</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* STEP 3: AI COMPANION SETUP */}
+              {step === 3 && (
+                <>
+                  <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <h4 className="text-sm font-display font-bold ink-primary flex items-center gap-2">
+                          <KeyRound className="w-4 h-4 text-[var(--theme-accent)]" />
+                          <span>{isBg ? 'Вариант A: Добавете собствен API ключ' : 'Option A: Bring Your Own API Key'}</span>
+                        </h4>
+                        <p className="text-xs ink-secondary">
+                          {isBg
+                            ? 'Ключовете се съхраняват шифрирано само на вашето устройство.'
+                            : 'Keys stay encrypted on your own controller — never sent anywhere except your chosen AI.'}
+                        </p>
+                      </div>
+                      {hasAiReady && (
+                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                          {isBg ? '✓ AI е готов' : '✓ AI Configured'}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      {(['gemini', 'openai', 'anthropic'] as const).map((p) => {
+                        const configured = aiProviders.some((item) => item.id === p && item.hasApiKey);
+                        return (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => setAiProvId(p)}
+                            className={`py-2 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                              aiProvId === p
+                                ? 'bg-[var(--theme-accent)]/18 border-[var(--theme-accent)] text-[var(--theme-accent)]'
+                                : 'glass-liquid-subtle border-[var(--surface-border-subtle)] ink-secondary hover:ink-primary'
+                            }`}
+                          >
+                            <span className="capitalize">{p}</span>
+                            {configured && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="password"
+                        value={aiApiKey}
+                        onChange={(e) => setAiApiKey(e.target.value)}
+                        placeholder={
+                          aiProvId === 'gemini'
+                            ? 'AIza...'
+                            : aiProvId === 'openai'
+                            ? 'sk-...'
+                            : 'sk-ant-...'
+                        }
+                        className="flex-1 px-3 py-2 rounded-xl liquid-input text-xs font-mono ink-primary"
+                      />
+                      <button
+                        type="button"
+                        disabled={isSavingAi}
+                        onClick={handleSaveAiKey}
+                        className="px-4 py-2 rounded-xl liquid-hero-btn preserve-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {isSavingAi ? '...' : isBg ? 'Запази ключ' : 'Save & Encrypt'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Option B: Free Open-Source / Self-Hosted */}
+                  <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] flex items-center justify-between gap-3 flex-wrap">
+                    <div className="space-y-1 max-w-md">
+                      <h4 className="text-sm font-display font-bold ink-primary flex items-center gap-2">
+                        <Cpu className="w-4 h-4 text-emerald-500" />
+                        <span>{isBg ? 'Вариант B: Безплатен локален AI (Ollama / LM Studio)' : 'Option B: Free Self-Hosted AI (Ollama / LM Studio)'}</span>
+                      </h4>
+                      <p className="text-xs ink-secondary">
+                        {isBg
+                          ? 'Без API ключ и без месечна такса. Натиснете, за да проверим дали Ollama или LM Studio работят на този компютър или в мрежата.'
+                          : 'Zero API fees. Scan locally or across paired PCs for running Ollama or LM Studio models — or skip this and use free open-source presets.'}
                       </p>
                     </div>
-
-                    <div className="space-y-2">
-                      <label className="text-xs font-display font-bold ink-primary">
-                        {isBg ? 'Предпочитан AI модел' : 'Default AI Model'}
-                      </label>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerHapticFeedback('light');
-                            setSelectedModel('gemini-2.5-flash');
-                          }}
-                          className={`p-3.5 rounded-2xl text-left border transition cursor-pointer flex items-start gap-3 ${
-                            selectedModel === 'gemini-2.5-flash'
-                              ? 'bg-[var(--theme-accent)]/14 border-[var(--theme-accent)]/50 shadow-sm'
-                              : 'glass-liquid-subtle border-[var(--surface-border-subtle)] hover:border-[var(--theme-accent)]/35'
-                          }`}
-                        >
-                          <div className="w-8 h-8 squircle-badge squircle-hero shrink-0">
-                            <Sparkles className="w-4 h-4" />
-                          </div>
-                          <div>
-                            <div className="font-display font-bold text-xs ink-primary">
-                              Gemini 2.5 Flash
-                            </div>
-                            <div className="text-[11px] ink-secondary">
-                              {isBg ? 'Препоръчан • Бърз и точен' : 'Recommended • Fast & Accurate'}
-                            </div>
-                          </div>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerHapticFeedback('light');
-                            setSelectedModel('deepseek-r1:latest');
-                          }}
-                          className={`p-3.5 rounded-2xl text-left border transition cursor-pointer flex items-start gap-3 ${
-                            selectedModel === 'deepseek-r1:latest'
-                              ? 'bg-emerald-500/14 border-emerald-500/50 shadow-sm'
-                              : 'glass-liquid-subtle border-[var(--surface-border-subtle)] hover:border-emerald-500/35'
-                          }`}
-                        >
-                          <div className="w-8 h-8 squircle-badge squircle-emerald shrink-0">
-                            <Cpu className="w-4 h-4" />
-                          </div>
-                          <div>
-                            <div className="font-display font-bold text-xs ink-primary">
-                              DeepSeek-R1 (Local)
-                            </div>
-                            <div className="text-[11px] ink-secondary">
-                              {isBg ? '100% Офлайн през Ollama' : '100% Offline via Ollama'}
-                            </div>
-                          </div>
-                        </button>
-                      </div>
-                    </div>
-
-                    <label
-                      htmlFor="dontShowAgain"
-                      className="flex items-center gap-2.5 pt-1 text-xs ink-secondary cursor-pointer select-none"
-                    >
-                      <input
-                        type="checkbox"
-                        id="dontShowAgain"
-                        checked={dontShowAgain}
-                        onChange={(e) => setDontShowAgain(e.target.checked)}
-                        className="w-4 h-4 rounded accent-[var(--theme-accent)] cursor-pointer"
-                      />
-                      <span>
-                        {isBg
-                          ? 'Запомни завършването (не показвай автоматично при следващ старт)'
-                          : 'Remember completion (do not auto-popup on next startup)'}
-                      </span>
-                    </label>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-
-            {/* Footer Navigation Bar */}
-            <div className="px-4 sm:px-5 py-3.5 border-t border-[var(--surface-border-subtle)] glass-liquid-subtle flex flex-wrap items-center justify-between gap-2 shrink-0">
-              <div className="shrink-0">
-                {currentStep > 0 && (
-                  <button
-                    type="button"
-                    onClick={handlePrev}
-                    className="min-h-[40px] px-3.5 py-2 rounded-full liquid-control-pill ink-primary text-xs font-display font-semibold flex items-center gap-1.5 transition cursor-pointer"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    <span>{isBg ? 'Назад' : 'Back'}</span>
-                  </button>
-                )}
-              </div>
-
-              {/* Interactive Step Indicator Pills */}
-              <div className="hidden xs:flex items-center gap-1">
-                {Array.from({ length: TOTAL_STEPS }).map((_, idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    onClick={() => {
-                      triggerHapticFeedback('light');
-                      setCurrentStep(idx);
-                    }}
-                    className="min-w-[28px] min-h-[28px] flex items-center justify-center cursor-pointer"
-                    title={`${isBg ? 'Стъпка' : 'Step'} ${idx + 1}: ${stepTitles[idx]}`}
-                    aria-label={`${isBg ? 'Стъпка' : 'Step'} ${idx + 1}`}
-                  >
-                    <span
-                      className={`h-2 rounded-full transition-all ${
-                        idx === currentStep
-                          ? 'w-6 bg-[var(--theme-accent)]'
-                          : idx < currentStep
-                          ? 'w-2 bg-emerald-500'
-                          : 'w-2 bg-[var(--surface-border-subtle)] hover:bg-[var(--theme-accent)]/50'
-                      }`}
-                    />
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex items-center gap-2 ml-auto">
-                {currentStep < TOTAL_STEPS - 1 ? (
-                  <motion.button
-                    type="button"
-                    whileHover={{ scale: 1.02 }}
-                    whileTap={{ scale: 0.96 }}
-                    transition={SPRING_POP}
-                    onClick={handleNext}
-                    className="min-h-[40px] px-5 py-2 rounded-full liquid-hero-btn preserve-white font-display font-bold text-xs sm:text-sm flex items-center gap-1.5 transition cursor-pointer"
-                  >
-                    <span>{isBg ? 'Напред' : 'Next'}</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </motion.button>
-                ) : (
-                  <div className="flex items-center gap-2 flex-wrap justify-end">
                     <button
                       type="button"
-                      onClick={() => handleFinish(true)}
-                      className="min-h-[40px] px-4 py-2 rounded-full liquid-control-pill ink-primary font-display font-semibold text-xs sm:text-sm flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
-                      title={isBg ? 'Свържи реален PC демон сега' : 'Pair Live PC Daemon Now'}
+                      disabled={isScanningAi}
+                      onClick={handleScanLocalAi}
+                      className="px-4 py-2 rounded-xl liquid-control-pill text-xs font-bold ink-primary flex items-center gap-2 cursor-pointer disabled:opacity-50"
                     >
-                      <QrCode className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
-                      <span>{isBg ? 'Сдвояване' : 'Pair Host'}</span>
+                      <RefreshCw className={`w-3.5 h-3.5 ${isScanningAi ? 'animate-spin' : ''}`} />
+                      <span>{isBg ? 'Открий локален AI' : 'Detect Local AI'}</span>
                     </button>
-                    <motion.button
-                      type="button"
-                      whileHover={{ scale: 1.02 }}
-                      whileTap={{ scale: 0.96 }}
-                      transition={SPRING_POP}
-                      onClick={() => handleFinish(false)}
-                      className="min-h-[40px] px-5 py-2 rounded-full liquid-hero-btn preserve-white font-display font-bold text-xs sm:text-sm flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
-                    >
-                      <Play className="w-3.5 h-3.5 fill-current shrink-0" />
-                      <span>{isBg ? 'Към конзолата' : 'Enter Console'}</span>
-                    </motion.button>
                   </div>
-                )}
-              </div>
-            </div>
-          </motion.div>
+
+                  {/* Autonomy Preset */}
+                  <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] space-y-2">
+                    <div className="text-xs font-display font-bold ink-primary">
+                      {isBg ? 'Как да действа AI спътникът?' : 'Safety Preference (Change anytime in AI tab)'}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setAiAutonomy('confirm')}
+                        className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                          aiAutonomy === 'confirm'
+                            ? 'bg-emerald-500/12 border-emerald-500/45 ink-primary'
+                            : 'glass-liquid-subtle border-[var(--surface-border-subtle)] ink-secondary'
+                        }`}
+                      >
+                        <div className="text-xs font-bold flex items-center gap-1.5">
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                          <span>{isBg ? 'Питай преди изпълнение (Препоръчано)' : 'Ask Before Acting (Recommended)'}</span>
+                        </div>
+                        <p className="text-[11px] ink-muted mt-0.5">
+                          {isBg ? 'Виждате командата и потвърждавате с 1 клик.' : 'Shows planned actions first with a 1-tap Approve button.'}
+                        </p>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAiAutonomy('auto')}
+                        className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                          aiAutonomy === 'auto'
+                            ? 'bg-amber-500/12 border-amber-500/45 ink-primary'
+                            : 'glass-liquid-subtle border-[var(--surface-border-subtle)] ink-secondary'
+                        }`}
+                      >
+                        <div className="text-xs font-bold flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                          <span>{isBg ? 'Бързо изпълнение' : 'Autonomous Safe Commands'}</span>
+                        </div>
+                        <p className="text-[11px] ink-muted mt-0.5">
+                          {isBg ? 'Опасните системни команди пак изискват вашето разрешение.' : 'High-risk system commands still require approval.'}
+                        </p>
+                      </button>
+                    </div>
+                  </div>
+
+                  {aiStatus && (
+                    <div
+                      className={`text-xs font-semibold flex items-center gap-1.5 ${
+                        aiStatus.ok
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      {aiStatus.ok ? <CheckCircle2 className="w-4 h-4" /> : <AlertCircle className="w-4 h-4" />}
+                      <span>{aiStatus.msg}</span>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* STEP 4: APP TOUR & MULTI-PC + PER-PC MEMORY */}
+              {step === 4 && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {[
+                      {
+                        icon: LayoutGrid,
+                        title: isBg ? '1. Флот (Fleet)' : '1. Fleet Dashboard',
+                        desc: isBg
+                          ? 'Виждате всички компютри, CPU/RAM на живо, събуждане (Wake-on-LAN) и бързо отваряне на екран.'
+                          : 'All paired PCs at a glance: live CPU/RAM cards, 1-tap Wake-on-LAN, Screen Stream, and Terminal.',
+                      },
+                      {
+                        icon: Bot,
+                        title: isBg ? '2. AI Спътник (AI Companion)' : '2. AI Companion',
+                        desc: isBg
+                          ? 'Пишете на естествен език: „Отвори браузъра“ или „Почисти кеша“ с избор на 1, няколко или ВСИЧКИ компютри.'
+                          : 'Ask AI in plain English to control 1 PC, a custom selection, or Broadcast to ALL PCs at once.',
+                      },
+                      {
+                        icon: Activity,
+                        title: isBg ? '3. Топология (Topology)' : '3. Live Topology',
+                        desc: isBg
+                          ? 'Интерактивна карта на мрежата между контролера, рутера и всеки свързан компютър.'
+                          : 'Visual map showing live latency and connection health across every PC in your home or studio.',
+                      },
+                      {
+                        icon: Settings,
+                        title: isBg ? '4. Настройки (Settings)' : '4. Settings & Security',
+                        desc: isBg
+                          ? 'Теми, език, графици за Wake-on-LAN, журнал на командите и сигурност.'
+                          : 'Appearance, Wake-on-LAN schedules, command audit history, and security controls.',
+                      },
+                    ].map((card) => {
+                      const CardIcon = card.icon;
+                      return (
+                        <div
+                          key={card.title}
+                          className="rounded-2xl p-3.5 glass-liquid border border-[var(--surface-border-subtle)] space-y-1.5"
+                        >
+                          <div className="text-xs font-display font-extrabold ink-primary flex items-center gap-2">
+                            <CardIcon className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
+                            <span>{card.title}</span>
+                          </div>
+                          <p className="text-xs ink-secondary leading-relaxed">{card.desc}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Multi-PC Scopes + Per-PC Memory Example */}
+                  <div className="rounded-2xl p-4 glass-liquid border border-[var(--surface-border-subtle)] space-y-2.5">
+                    <div className="text-xs font-display font-extrabold ink-primary flex items-center gap-2">
+                      <Database className="w-4 h-4 text-violet-500" />
+                      <span>
+                        {isBg
+                          ? 'Суперсилата на AI: Обхват + Индивидуална памет на всяко PC'
+                          : 'AI Superpowers: Target Scopes + Per-PC Memory'}
+                      </span>
+                    </div>
+                    <p className="text-xs ink-secondary leading-relaxed">
+                      {isBg
+                        ? '• Пример за памет: На Главния компютър кажете „Винаги отваряй Zen Browser по подразбиране“, а на Лаптопа — „Използвай Chrome“. Когато просто кажете „Отвори браузъра“, всеки компютър ще отвори правилния браузър автоматично!'
+                        : '• Persistent Per-PC Memory Example: Tell the AI "On Desktop-PC, my default browser is Zen Browser" and "On Laptop, use Firefox". Next time you say "Open my browser" across both PCs, each machine opens its own remembered browser!' }
+                    </p>
+                    <div className="flex flex-wrap gap-1.5 pt-1 text-[11px] font-mono">
+                      <span className="px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                        All PCs (Broadcast)
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30">
+                        Selected Subset
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-violet-500/12 text-violet-700 dark:text-violet-300 border border-violet-500/30">
+                        Single PC
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full glass-liquid-subtle ink-secondary border border-[var(--surface-border-subtle)] flex items-center gap-1">
+                        <MonitorPlay className="w-3 h-3" />
+                        <span>Screen Vision</span>
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full glass-liquid-subtle ink-secondary border border-[var(--surface-border-subtle)] flex items-center gap-1">
+                        <Terminal className="w-3 h-3" />
+                        <span>Smart Shell</span>
+                      </span>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* STEP 5: LIVE READINESS CHECKLIST & LAUNCH */}
+              {step === 5 && (
+                <>
+                  <div className="rounded-2xl p-4 sm:p-5 glass-liquid border border-[var(--surface-border-subtle)] space-y-3">
+                    <h3 className="text-base font-display font-extrabold ink-primary">
+                      {isBg ? 'Моментна проверка на готовността' : 'Live Setup Readiness Checklist'}
+                    </h3>
+
+                    <div className="space-y-2">
+                      {[
+                        {
+                          done: isConnected || Boolean(setupInfo?.daemonRunning) || hasPairedHost,
+                          title: isBg ? 'Сървърът за управление работи' : 'Web Control Console Active',
+                          hint: setupInfo?.webUrl || window.location.origin,
+                        },
+                        {
+                          done: hasPairedHost,
+                          title: isBg ? 'Поне 1 компютър е добавен във флота' : 'At Least 1 PC Paired in Fleet',
+                          hint: hasPairedHost
+                            ? isBg
+                              ? `${hosts.length} компютър(а) добавени (${hasOnlineHost ? 'има онлайн' : 'офлайн/WoL'})`
+                              : `${hosts.length} PC(s) paired`
+                            : isBg
+                            ? 'Можете да се върнете на стъпка 2 или да добавите от бутона "+ Добави PC".'
+                            : 'Optional now — jump back to Step 2 or click "+ Add PC" on Fleet anytime.',
+                        },
+                        {
+                          done: hasAiReady,
+                          title: isBg ? 'AI доставчик или локален модел е конфигуриран' : 'AI Provider or Local Ollama Ready',
+                          hint: hasAiReady
+                            ? isBg
+                              ? 'AI спътникът е готов за команди.'
+                              : 'Ready for multi-PC commands & per-PC memory.'
+                            : isBg
+                            ? 'Можете да добавите ключ по всяко време в раздел „AI Спътник“.'
+                            : 'Free built-in / self-hosted models work out of the box; add keys anytime in AI tab.',
+                        },
+                      ].map((row) => (
+                        <div
+                          key={row.title}
+                          className={`rounded-xl p-3 border flex items-start gap-3 ${
+                            row.done
+                              ? 'bg-emerald-500/10 border-emerald-500/35'
+                              : 'glass-liquid-subtle border-[var(--surface-border-subtle)]'
+                          }`}
+                        >
+                          <div
+                            className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
+                              row.done
+                                ? 'bg-emerald-500 text-white'
+                                : 'bg-slate-500/20 ink-muted'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold ink-primary">{row.title}</div>
+                            <div className="text-[11px] ink-secondary break-all">{row.hint}</div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2.5 text-xs ink-secondary cursor-pointer px-1 select-none">
+                    <input
+                      type="checkbox"
+                      checked={dontShowAgain}
+                      onChange={(e) => setDontShowAgain(e.target.checked)}
+                      className="rounded accent-[var(--theme-accent)] w-4 h-4"
+                    />
+                    <span>
+                      {isBg
+                        ? 'Не показвай този съветник автоматично при следващо отваряне (достъпен е от бутона "Помощ / Тур").'
+                        : "Don't auto-open on future launches (you can reopen anytime from Quick Setup / Help)."}
+                    </span>
+                  </label>
+                </>
+              )}
+            </motion.div>
+          </AnimatePresence>
         </div>
-      )}
-    </AnimatePresence>
+
+        {/* Footer Navigation */}
+        <div className="px-5 py-3.5 border-t border-[var(--surface-border-subtle)] glass-liquid-subtle flex items-center justify-between gap-2 flex-wrap shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              if (step > 0) {
+                triggerHapticFeedback('light');
+                setStep((s) => s - 1);
+              } else {
+                handleFinish(false);
+              }
+            }}
+            className="px-4 py-2 rounded-full liquid-control-pill text-xs font-bold ink-primary flex items-center gap-1.5 cursor-pointer"
+          >
+            {step > 0 ? (
+              <>
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>{isBg ? 'Назад' : 'Back'}</span>
+              </>
+            ) : (
+              <span>{isBg ? 'Пропусни' : 'Skip Tour'}</span>
+            )}
+          </button>
+
+          <div className="flex items-center gap-2">
+            {step < TOTAL_STEPS - 1 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHapticFeedback('light');
+                  setStep((s) => Math.min(TOTAL_STEPS - 1, s + 1));
+                }}
+                className="px-5 py-2 rounded-full liquid-hero-btn preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <span>{isBg ? 'Напред' : 'Next Step'}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleFinish(false)}
+                  className="px-4 py-2 rounded-full liquid-control-pill text-xs font-bold ink-primary cursor-pointer"
+                >
+                  {isBg ? 'Отвори Флота' : 'Go to Fleet'}
+                </button>
+                {onOpenAiTab && (
+                  <button
+                    type="button"
+                    onClick={() => handleFinish(true)}
+                    className="px-5 py-2 rounded-full liquid-hero-btn preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Bot className="w-3.5 h-3.5" />
+                    <span>{isBg ? 'Отвори AI Спътник' : 'Open AI Companion'}</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </motion.div>
+    </div>
   );
 };

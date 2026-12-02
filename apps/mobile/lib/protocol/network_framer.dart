@@ -54,12 +54,15 @@ class WirePacket {
 class NetworkFramer {
   // Pre-allocated ring accumulator to prevent GC thrashing during 60 FPS streaming
   static const int kInitialAccumulatorCapacity = 512 * 1024; // 512 KB
+  static const int _maxAccumulatorCapacity =
+      kMaxPayloadSize + kHeaderLength + (64 * 1024);
   static const int _maxActiveSessions = 32;
   static const int _maxTotalBufferedBytes = 32 * 1024 * 1024;
 
   Uint8List _accumulator = Uint8List(kInitialAccumulatorCapacity);
   int _writeIndex = 0;
   int _readIndex = 0;
+  int _totalBufferedBytes = 0;
   bool _disposed = false;
 
   // Reassembly Session Cache ((opcode, messageId) -> Shared Assembly Session)
@@ -91,7 +94,21 @@ class NetworkFramer {
   /// Pushes raw chunks received from the TCP or WebSocket stream
   void pushChunk(Uint8List chunk) {
     if (_disposed || chunk.isEmpty) return;
-    _ensureAccumulatorCapacity(chunk.length);
+    if (chunk.length > _maxAccumulatorCapacity) {
+      // Single chunk exceeds maximum legal frame + framing overhead: reset and drop
+      _readIndex = 0;
+      _writeIndex = 0;
+      return;
+    }
+    if (!_ensureAccumulatorCapacity(chunk.length)) {
+      // Corrupted stream overflowed max accumulator bound: drop stale unread data and resync
+      _readIndex = 0;
+      _writeIndex = 0;
+      if (_accumulator.length > kInitialAccumulatorCapacity * 4) {
+        _accumulator = Uint8List(kInitialAccumulatorCapacity);
+      }
+      if (!_ensureAccumulatorCapacity(chunk.length)) return;
+    }
 
     // Copy chunk into accumulator without unnecessary allocations
     _accumulator.setRange(_writeIndex, _writeIndex + chunk.length, chunk);
@@ -100,11 +117,14 @@ class NetworkFramer {
     _processAccumulator();
   }
 
-  void _ensureAccumulatorCapacity(int incomingBytes) {
+  bool _ensureAccumulatorCapacity(int incomingBytes) {
     final int available = _accumulator.length - _writeIndex;
-    if (available >= incomingBytes) return;
+    if (available >= incomingBytes) return true;
 
     final int unreadBytes = _writeIndex - _readIndex;
+    if (unreadBytes + incomingBytes > _maxAccumulatorCapacity) {
+      return false;
+    }
     if (unreadBytes + incomingBytes <= _accumulator.length) {
       // Shift unread bytes to start of buffer in-place without allocating a sublist copy
       if (unreadBytes > 0) {
@@ -113,8 +133,13 @@ class NetworkFramer {
       _readIndex = 0;
       _writeIndex = unreadBytes;
     } else {
-      // Expand buffer (doubling size)
-      final int newCapacity = (_accumulator.length * 2) + incomingBytes;
+      // Expand buffer (doubling size, capped at _maxAccumulatorCapacity)
+      final int needed = unreadBytes + incomingBytes;
+      int newCapacity = _accumulator.length * 2;
+      if (newCapacity < needed) newCapacity = needed;
+      if (newCapacity > _maxAccumulatorCapacity) {
+        newCapacity = _maxAccumulatorCapacity;
+      }
       final Uint8List newBuf = Uint8List(newCapacity);
       if (unreadBytes > 0) {
         newBuf.setRange(0, unreadBytes, _accumulator, _readIndex);
@@ -123,15 +148,29 @@ class NetworkFramer {
       _readIndex = 0;
       _writeIndex = unreadBytes;
     }
+    return true;
   }
 
   void _processAccumulator() {
     while ((_writeIndex - _readIndex) >= kHeaderLength) {
+      // Fast-skip non-sync bytes to avoid repeated header parsing on corrupted streams
+      if (_accumulator[_readIndex] != kSyncByte0) {
+        final int nextSync = _accumulator.indexOf(kSyncByte0, _readIndex + 1);
+        if (nextSync == -1 || nextSync >= _writeIndex) {
+          _readIndex = _writeIndex;
+          break;
+        }
+        _readIndex = nextSync;
+        if ((_writeIndex - _readIndex) < kHeaderLength) {
+          break;
+        }
+      }
+
       // 1. Frame Resynchronization & Header Decode via Canonical Parser
       final bp.ProtocolHeader? header =
           bp.parseHeader(_accumulator, offset: _readIndex);
       if (header == null) {
-        // Invalid magic or oversized corrupted length: discard 1 byte and resynchronize
+        // Invalid second magic byte or oversized corrupted length: advance past sync byte
         _readIndex++;
         continue;
       }
@@ -177,11 +216,18 @@ class NetworkFramer {
       int opcode, int flags, int seq, Uint8List fragmentPayload) {
     if (fragmentPayload.length < kFragSubHeaderLength) return;
 
-    final ByteData bd =
-        ByteData.sublistView(fragmentPayload, 0, kFragSubHeaderLength);
-    final int messageId = bd.getUint32(0, Endian.big);
-    final int offset = bd.getUint32(4, Endian.big);
-    final int totalLength = bd.getUint32(8, Endian.big);
+    final int messageId = (fragmentPayload[0] << 24) |
+        (fragmentPayload[1] << 16) |
+        (fragmentPayload[2] << 8) |
+        fragmentPayload[3];
+    final int offset = (fragmentPayload[4] << 24) |
+        (fragmentPayload[5] << 16) |
+        (fragmentPayload[6] << 8) |
+        fragmentPayload[7];
+    final int totalLength = (fragmentPayload[8] << 24) |
+        (fragmentPayload[9] << 16) |
+        (fragmentPayload[10] << 8) |
+        fragmentPayload[11];
 
     // Guard against forged/malicious fragment totalLength causing OOM (max 10 MiB/msg, 32 MiB total, max 32 sessions)
     if (totalLength <= 0 || totalLength > kMaxPayloadSize) return;
@@ -190,23 +236,15 @@ class NetworkFramer {
 
     final (int, int) sessionKey = (opcode, messageId);
     if (!_fragmentSessions.containsKey(sessionKey)) {
-      int totalBufferedBytes = _fragmentSessions.values.fold<int>(
-        0,
-        (sum, s) => sum + s.totalLength,
-      );
       if (_fragmentSessions.length >= _maxActiveSessions ||
-          totalBufferedBytes + totalLength > _maxTotalBufferedBytes) {
+          _totalBufferedBytes + totalLength > _maxTotalBufferedBytes) {
         _reapExpiredSessions();
-        totalBufferedBytes = _fragmentSessions.values.fold<int>(
-          0,
-          (sum, s) => sum + s.totalLength,
-        );
         while (_fragmentSessions.isNotEmpty &&
             (_fragmentSessions.length >= _maxActiveSessions ||
-                totalBufferedBytes + totalLength > _maxTotalBufferedBytes)) {
+                _totalBufferedBytes + totalLength > _maxTotalBufferedBytes)) {
           final removed = _fragmentSessions.remove(_fragmentSessions.keys.first);
           if (removed != null) {
-            totalBufferedBytes -= removed.totalLength;
+            _totalBufferedBytes -= removed.totalLength;
           }
         }
       }
@@ -217,13 +255,16 @@ class NetworkFramer {
 
     final FragmentAssemblySession session = _fragmentSessions.putIfAbsent(
       sessionKey,
-      () => FragmentAssemblySession(
-        messageId: messageId,
-        totalLength: totalLength,
-        opcode: opcode,
-        baseFlags: flags & ~(WireFlags.fragmented | WireFlags.lastFragment),
-        baseSeq: seq,
-      ),
+      () {
+        _totalBufferedBytes += totalLength;
+        return FragmentAssemblySession(
+          messageId: messageId,
+          totalLength: totalLength,
+          opcode: opcode,
+          baseFlags: flags & ~(WireFlags.fragmented | WireFlags.lastFragment),
+          baseSeq: seq,
+        );
+      },
     );
     _ensureReaperTimer();
 
@@ -235,7 +276,10 @@ class NetworkFramer {
 
     // Check completion condition across contiguous interval [0, totalLength)
     if (session.isComplete) {
-      _fragmentSessions.remove(sessionKey);
+      final removed = _fragmentSessions.remove(sessionKey);
+      if (removed != null) {
+        _totalBufferedBytes -= removed.totalLength;
+      }
       _stopReaperTimerIfIdle();
       if (!_packetStreamController.isClosed) {
         _packetStreamController.add(WirePacket(
@@ -250,8 +294,14 @@ class NetworkFramer {
 
   void _reapExpiredSessions() {
     final now = DateTime.now();
-    _fragmentSessions.removeWhere((id, session) =>
-        now.difference(session.lastActivity) > fragmentTimeout);
+    _fragmentSessions.removeWhere((id, session) {
+      final expired = now.difference(session.lastActivity) > fragmentTimeout;
+      if (expired) {
+        _totalBufferedBytes -= session.totalLength;
+      }
+      return expired;
+    });
+    if (_totalBufferedBytes < 0) _totalBufferedBytes = 0;
     _stopReaperTimerIfIdle();
   }
 
@@ -261,5 +311,6 @@ class NetworkFramer {
     _reaperTimer = null;
     unawaited(_packetStreamController.close());
     _fragmentSessions.clear();
+    _totalBufferedBytes = 0;
   }
 }

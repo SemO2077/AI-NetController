@@ -419,7 +419,12 @@ class MultiMonitorStreamer:
 
             # 2. Fallback to Pillow (zero-copy frombuffer + thread-local reusable BytesIO)
             if Image:
-                raw_src = bgra_arr if dxgi_arr is not None else raw_sct_img.bgra
+                if dxgi_arr is not None:
+                    raw_src = bgra_arr
+                else:
+                    raw_src = getattr(raw_sct_img, "raw", None)
+                    if raw_src is None:
+                        raw_src = raw_sct_img.bgra
                 img = Image.frombuffer("RGB", (width, height), raw_src, "raw", "BGRX", 0, 1)
                 buf = getattr(self._tls, "bio", None)
                 if buf is None:
@@ -447,9 +452,37 @@ class MultiMonitorStreamer:
         and vibrant color clustering. Filters out dark taskbars and washed whites.
         """
         try:
-            # Sample a 32x32 grid across the screen to maintain <2ms CPU overhead
+            # Sample a 32x32 grid across the screen to maintain <0.5ms CPU overhead
             step_x = max(1, width // 32)
             step_y = max(1, height // 32)
+
+            if np is not None and width > 0 and height > 0 and len(raw_bgra) >= width * height * 4:
+                arr = np.frombuffer(raw_bgra, dtype=np.uint8, count=width * height * 4).reshape((height, width, 4))
+                sample = arr[::step_y, ::step_x, :3]  # BGR
+                b = sample[:, :, 0]
+                g = sample[:, :, 1]
+                r = sample[:, :, 2]
+                max_c = np.maximum(np.maximum(r, g), b)
+                min_c = np.minimum(np.minimum(r, g), b)
+                delta = (max_c - min_c).astype(np.int32)
+                mask = (max_c >= 45) & (min_c <= 225) & (delta >= 35)
+                if bool(np.any(mask)):
+                    qr = ((r[mask] >> 4) << 4).astype(np.uint32)
+                    qg = ((g[mask] >> 4) << 4).astype(np.uint32)
+                    qb = ((b[mask] >> 4) << 4).astype(np.uint32)
+                    keys = (qr << 16) | (qg << 8) | qb
+                    weights = delta[mask]
+                    uniq_keys, inv = np.unique(keys, return_inverse=True)
+                    scores = np.bincount(inv, weights=weights)
+                    best_key = int(uniq_keys[int(np.argmax(scores))])
+                    hex_val = f"#{(best_key >> 16) & 0xFF:02X}{(best_key >> 8) & 0xFF:02X}{best_key & 0xFF:02X}"
+                    with self._lock:
+                        self._dominant_hex_color = hex_val
+                    logger.info(f"Extracted Desktop Wallpaper Dominant Color: {hex_val}")
+                    return
+                with self._lock:
+                    self._dominant_hex_color = "#00F0FF"
+                return
 
             color_buckets: Dict[Tuple[int, int, int], int] = {}
 

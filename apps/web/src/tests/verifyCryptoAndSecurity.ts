@@ -17,8 +17,11 @@ import {
   destroyEncryptedPairSession,
   toBase64,
   fromBase64,
+  MAX_WIRE_PAYLOAD_SIZE,
 } from '../utils/cryptoVault.ts';
 import { validateLanAgentHost } from '../utils/networkGuard.ts';
+import { packFrame, Opcode } from '../utils/binaryFramer.ts';
+import { deobfuscateShellCommand, inspectCommandSecurity } from '../services/securityService.ts';
 
 let totalTests = 0;
 let passedTests = 0;
@@ -221,7 +224,17 @@ print(json.dumps({
     assert(false, 'TS<->Python Interop Step 1', `Python failed: ${step1Proc.stderr || step1Proc.error}`);
   } else {
     const s1 = JSON.parse(step1Proc.stdout.trim());
-    const resp80 = vault.processHostChallenge(fromBase64(s1.chal91_b64));
+    const chal91Bytes = fromBase64(s1.chal91_b64);
+    const downgrade59Vault = new WebCryptoVault(psk);
+    const rejected59 = downgrade59Vault.processHostChallenge(chal91Bytes.subarray(0, 59));
+    downgrade59Vault.close();
+    assert(
+      rejected59 === null,
+      'Mutual ECDH Anti-Downgrade',
+      'WebCryptoVault strictly rejects 59-byte unauthenticated ECDH challenge'
+    );
+
+    const resp80 = vault.processHostChallenge(chal91Bytes);
     assert(resp80 !== null && resp80.length === 80, 'TS<->Python ECDH', 'WebCryptoVault verified 91-byte HostCryptoVault mutual MAC and produced 80-byte response');
 
     if (resp80) {
@@ -389,6 +402,41 @@ print(json.dumps({
     badValid.length === 0 && badInvalid.length === 0,
     'SSRF Guard (validateLanAgentHost)',
     `Accepted all ${validHosts.length} LAN/loopback hosts and rejected all ${invalidHosts.length} non-LAN/injected targets`
+  );
+}
+
+// 6. Wire Frame Size Bounds & Command Firewall Evasion Regression Tests
+{
+  let oversizedBlocked = false;
+  try {
+    packFrame(Opcode.OP_AI_CONTROL, 1, new Uint8Array(MAX_WIRE_PAYLOAD_SIZE + 1));
+  } catch (err) {
+    oversizedBlocked = err instanceof RangeError;
+  }
+  assert(
+    oversizedBlocked && Opcode.OP_FRAME_ACK === 0x0e && Opcode.OP_AI_CONTROL === 0x0f,
+    'BinaryFramer Bounds',
+    'packFrame enforces 10 MiB payload cap and exposes canonical OP_FRAME_ACK (0x0E) & OP_AI_CONTROL (0x0F)'
+  );
+
+  const dangerousVariants = [
+    'rm -rf /',
+    'rm -r -f /',
+    'rm --recursive --force /',
+    'rm -rf ~',
+    'rm -rf $HOME',
+    '\\r\\m -rf /',
+    'r\\m -r -f /',
+  ];
+  const unblocked = dangerousVariants.filter((cmd) => {
+    const r = inspectCommandSecurity(cmd);
+    return r.isAllowed || r.category !== 'BLOCKED_MALICIOUS';
+  });
+  const winPathPreserved = deobfuscateShellCommand('dir C:\\Windows\\System32') === 'dir C:\\Windows\\System32';
+  assert(
+    unblocked.length === 0 && winPathPreserved,
+    'Command Firewall Evasion',
+    `Blocked all ${dangerousVariants.length} destructive rm/POSIX-escape variants while preserving Windows drive paths`
   );
 }
 

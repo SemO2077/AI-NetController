@@ -937,39 +937,42 @@ class _RemoteKeyboardBarState extends State<RemoteKeyboardBar> {
       message: _liveMode
           ? 'Live mode: keys send immediately (tap for Batch)'
           : 'Batch mode: compose text then tap Send (tap for Live)',
-      child: InkWell(
-        key: const ValueKey('remote-keyboard-mode-toggle'),
-        onTap: () {
-          _hapticLight();
-          setState(() {
-            _liveMode = !_liveMode;
-            _textController.clear();
-            _prevLiveText = '';
-          });
-        },
-        borderRadius: BorderRadius.circular(10),
-        child: Container(
-          height: 36,
-          padding: const EdgeInsets.symmetric(horizontal: 9),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: _liveMode
-                ? palette.primary.withValues(
-                    alpha: palette.isDaylight ? 0.16 : 0.24,
-                  )
-                : palette.surface.withValues(alpha: 0.78),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: _liveMode ? palette.primary : palette.dividerColor,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: const ValueKey('remote-keyboard-mode-toggle'),
+          onTap: () {
+            _hapticLight();
+            setState(() {
+              _liveMode = !_liveMode;
+              _textController.clear();
+              _prevLiveText = '';
+            });
+          },
+          borderRadius: BorderRadius.circular(10),
+          child: Container(
+            height: 36,
+            padding: const EdgeInsets.symmetric(horizontal: 9),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: _liveMode
+                  ? palette.primary.withValues(
+                      alpha: palette.isDaylight ? 0.16 : 0.24,
+                    )
+                  : palette.surface.withValues(alpha: 0.78),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: _liveMode ? palette.primary : palette.dividerColor,
+              ),
             ),
-          ),
-          child: Text(
-            _liveMode ? 'LIVE' : 'TEXT',
-            style: TextStyle(
-              fontFamily: 'monospace',
-              fontSize: 10.5,
-              fontWeight: FontWeight.w800,
-              color: _liveMode ? palette.primary : palette.textSecondary,
+            child: Text(
+              _liveMode ? 'LIVE' : 'TEXT',
+              style: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 10.5,
+                fontWeight: FontWeight.w800,
+                color: _liveMode ? palette.primary : palette.textSecondary,
+              ),
             ),
           ),
         ),
@@ -986,30 +989,33 @@ class _RemoteKeyboardBarState extends State<RemoteKeyboardBar> {
   }) {
     return Tooltip(
       message: tooltip,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(10),
-        child: Container(
-          width: 36,
-          height: 36,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: isAccent
-                ? palette.primary.withValues(
-                    alpha: palette.isDaylight ? 0.16 : 0.25,
-                  )
-                : palette.isDaylight
-                    ? palette.primary.withValues(alpha: 0.07)
-                    : Colors.white.withValues(alpha: 0.08),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: isAccent ? palette.primary : palette.dividerColor,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(10),
+          child: Container(
+            width: 36,
+            height: 36,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: isAccent
+                  ? palette.primary.withValues(
+                      alpha: palette.isDaylight ? 0.16 : 0.25,
+                    )
+                  : palette.isDaylight
+                      ? palette.primary.withValues(alpha: 0.07)
+                      : Colors.white.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: isAccent ? palette.primary : palette.dividerColor,
+              ),
             ),
-          ),
-          child: Icon(
-            icon,
-            size: 18,
-            color: isAccent ? palette.primary : palette.textPrimary,
+            child: Icon(
+              icon,
+              size: 18,
+              color: isAccent ? palette.primary : palette.textPrimary,
+            ),
           ),
         ),
       ),

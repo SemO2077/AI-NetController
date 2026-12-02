@@ -11,6 +11,7 @@ Implements:
 
 import asyncio
 from collections import deque
+import ctypes
 import enum
 import inspect
 import logging
@@ -100,9 +101,12 @@ class ChaosProfile:
 
 def scrub_bytes(data: Optional[bytearray]) -> None:
     """Secure in-place zeroization of ephemeral keys from RAM."""
-    if data is not None and isinstance(data, bytearray):
-        for i in range(len(data)):
-            data[i] = 0
+    if data is not None and isinstance(data, bytearray) and len(data) > 0:
+        try:
+            n = len(data)
+            ctypes.memset(ctypes.addressof((ctypes.c_char * n).from_buffer(data)), 0, n)
+        except Exception:
+            data[:] = bytes(len(data))
 
 
 class NetworkFuzzerShield:
@@ -289,7 +293,7 @@ class NetworkFuzzerShield:
         if len(raw_packet) < HEADER_SIZE:
             return None
 
-        magic, opcode, _, _, length = HEADER_STRUCT.unpack_from(raw_packet, 0)
+        magic, opcode, flags, _, length = HEADER_STRUCT.unpack_from(raw_packet, 0)
         if magic != MAGIC or length > MAX_PAYLOAD_SIZE or len(raw_packet) != HEADER_SIZE + length:
             return None
 
@@ -309,8 +313,9 @@ class NetworkFuzzerShield:
                 logger.warning("Rejected opcode 0x%02X from %s during %s", opcode, client_id, state.name)
                 return None
 
-        # Handle Frame Resync Request (Opcode 0xED)
-        if opcode == OP_FRAME_SYNC:
+        # Handle plaintext Frame Resync Request (Opcode 0xED) directly;
+        # pass AEAD-encrypted (flags & 0x02) frames through so the daemon authenticates MAC & anti-replay first.
+        if opcode == OP_FRAME_SYNC and not (flags & 0x02):
             logger.info("Opcode 0xED (Frame Sync) received from %s", client_id)
             self.stats["sync_requests_handled"] += 1
             if on_keyframe_request:

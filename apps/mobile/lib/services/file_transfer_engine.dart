@@ -139,9 +139,18 @@ class FileTransferEngine {
       },
     );
 
-    final String filename = file.uri.pathSegments.isNotEmpty
-        ? file.uri.pathSegments.last
-        : 'upload_${DateTime.now().millisecondsSinceEpoch}.bin';
+    final String rawName = file.uri.pathSegments
+            .where((s) => s.isNotEmpty)
+            .lastOrNull ??
+        '';
+    final String cleanName = rawName
+        .replaceAll(RegExp(r'[\x00-\x1F\x7F/\\]'), '_')
+        .replaceAll('..', '_')
+        .trim();
+    final String filename =
+        (cleanName.isNotEmpty && cleanName != '.' && cleanName != '..')
+            ? cleanName
+            : 'upload_${DateTime.now().millisecondsSinceEpoch}.bin';
     int totalBytes = 0;
     int bytesSent = 0;
     RandomAccessFile? raf;

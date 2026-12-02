@@ -46,7 +46,6 @@ let sessionVault: WebCryptoVault | null = null;
 let vaultHandshakePending = false;
 let vaultEstablished = false;
 const pendingPings = new Map<number, number>();
-let activeProtocolMode: 'auto' | 'binary' | 'json' = 'auto';
 
 let outboundSeq = 0;
 let highestInboundSeq = 0;
@@ -94,7 +93,11 @@ let lastRttSample = 0;
 let jitter = 0.8;
 
 // Outbound message queue for transient disconnection resilience
-const outboundQueue: Array<{ type: 'json' | 'binary' | 'opcode'; opcode?: number; payload: any }> = [];
+type OutboundQueueItem =
+  | { type: 'json'; payload: Record<string, unknown> }
+  | { type: 'binary'; payload: ArrayBuffer }
+  | { type: 'opcode'; opcode: number; payload: Uint8Array };
+const outboundQueue: OutboundQueueItem[] = [];
 const MAX_QUEUE_SIZE = 10;
 
 function resetVaultState() {
@@ -107,16 +110,18 @@ function resetVaultState() {
 }
 
 function sendBinaryOpcode(opcode: number, bodyBytes: Uint8Array): boolean {
-  const isHandshakeOp = opcode === Opcode.OP_PING || opcode === Opcode.OP_AUTH;
-  if (socket && socket.readyState === WebSocket.OPEN && (sessionAuthenticated || isHandshakeOp)) {
+  if (
+    socket &&
+    socket.readyState === WebSocket.OPEN &&
+    sessionAuthenticated &&
+    vaultEstablished &&
+    sessionVault &&
+    opcode !== Opcode.OP_AUTH
+  ) {
     outboundSeq = ((outboundSeq + 1) >>> 0) || 1;
     const seq = outboundSeq;
     try {
-      if (vaultEstablished && sessionVault && opcode !== Opcode.OP_AUTH) {
-        socket.send(sessionVault.encryptWirePacket(opcode, bodyBytes, seq));
-      } else {
-        socket.send(packFrame(opcode, seq, bodyBytes));
-      }
+      socket.send(sessionVault.encryptWirePacket(opcode, bodyBytes, seq));
       return true;
     } catch {
       return false;
@@ -187,17 +192,19 @@ function handlePongReceived(seq?: number) {
 }
 
 function flushOutboundQueue() {
-  if (!socket || socket.readyState !== WebSocket.OPEN || !sessionAuthenticated) return;
+  if (!socket || socket.readyState !== WebSocket.OPEN || !sessionAuthenticated || !vaultEstablished || !sessionVault) {
+    return;
+  }
   while (outboundQueue.length > 0) {
     const item = outboundQueue.shift();
     if (!item) break;
     try {
-      if (item.type === 'opcode' && typeof item.opcode === 'number') {
+      if (item.type === 'opcode') {
         sendBinaryOpcode(item.opcode, item.payload);
       } else if (item.type === 'json') {
-        dispatchJsonOrEncrypted(item.payload, false);
+        dispatchJsonOrEncrypted(item.payload);
       } else if (item.type === 'binary') {
-        socket.send(item.payload);
+        dispatchBinaryBuffer(item.payload);
       }
     } catch {
       // ignore
@@ -213,7 +220,9 @@ function clearAuthHandshakeTimer() {
 }
 
 function sendPing() {
-  if (!socket || socket.readyState !== WebSocket.OPEN || !sessionAuthenticated) return;
+  if (!socket || socket.readyState !== WebSocket.OPEN || !sessionAuthenticated || !vaultEstablished || !sessionVault) {
+    return;
+  }
 
   outboundSeq = ((outboundSeq + 1) >>> 0) || 1;
   const sentSeq = outboundSeq;
@@ -227,31 +236,10 @@ function sendPing() {
     }
   }
 
-  if (vaultEstablished && sessionVault) {
-    try {
-      socket.send(sessionVault.encryptWirePacket(Opcode.OP_PING, PING_PAYLOAD, sentSeq));
-    } catch {
-      // ignore
-    }
-  } else if (activeProtocolMode === 'binary' || activeProtocolMode === 'auto') {
-    try {
-      socket.send(packFrame(Opcode.OP_PING, sentSeq, PING_PAYLOAD));
-    } catch {
-      // ignore
-    }
-  } else {
-    try {
-      socket.send(
-        JSON.stringify({
-          action: 'PING',
-          event: 'PING',
-          seq: sentSeq,
-          timestamp: Date.now(),
-        })
-      );
-    } catch {
-      // ignore
-    }
+  try {
+    socket.send(sessionVault.encryptWirePacket(Opcode.OP_PING, PING_PAYLOAD, sentSeq));
+  } catch {
+    // ignore
   }
 
   // Watchdog strictly shorter than 2500ms ping interval so missed PONGs always trigger
@@ -342,7 +330,6 @@ function establishConnection(url: string, token: string = currentToken) {
   authRejected = false;
   resetVaultState();
   pendingPings.clear();
-  activeProtocolMode = 'auto';
 
   // Fail closed when PSK token is missing (00-shared-contracts §3.1 & §4)
   if (!currentToken.trim()) {
@@ -404,10 +391,10 @@ function establishConnection(url: string, token: string = currentToken) {
       clearConnectionWatchdog();
       autoReconnectEnabled = true;
 
-      // Wait for binary OP_AUTH HMAC-SHA256 challenge-response; never transmit raw PSK on ws.onopen
+      // Wait for binary OP_AUTH HMAC-SHA256 + mutual ECDH AEAD vault handshake; never transmit raw PSK
       clearAuthHandshakeTimer();
       authHandshakeTimer = setTimeout(() => {
-        if (!sessionAuthenticated && socket === ws && ws.readyState === WebSocket.OPEN) {
+        if ((!sessionAuthenticated || !vaultEstablished) && socket === ws && ws.readyState === WebSocket.OPEN) {
           ws.onopen = null;
           ws.onmessage = null;
           ws.onerror = null;
@@ -421,7 +408,7 @@ function establishConnection(url: string, token: string = currentToken) {
           self.postMessage({
             type: 'STATUS',
             status: 'timeout',
-            message: 'Host agent did not complete OP_AUTH handshake within 3.5s.',
+            message: 'Host agent did not complete OP_AUTH + ECDH AEAD handshake within 3.5s.',
           });
           try {
             ws.close(4008, 'Auth handshake timeout');
@@ -438,50 +425,46 @@ function establishConnection(url: string, token: string = currentToken) {
     ws.onmessage = (e: MessageEvent) => {
       if (socket !== ws) return;
       if (e.data instanceof ArrayBuffer) {
-        activeProtocolMode = 'binary';
         parseBinaryFrame(new Uint8Array(e.data));
       } else if (typeof e.data === 'string') {
-        if (activeProtocolMode === 'auto') {
-          activeProtocolMode = 'json';
+        // Anti-downgrade & fail-closed: never accept plaintext JSON frames before or after AEAD vault lock
+        if (vaultEstablished) {
+          self.postMessage({
+            type: 'JSON_FRAME',
+            data: {
+              event: 'ERROR',
+              error: 'Anti-downgrade guard: rejected plaintext text frame after AEAD vault lock.',
+            },
+          });
+          return;
         }
+        let errMessage = 'Rejected unauthenticated plaintext JSON frame (binary OP_AUTH + ECDH AEAD vault required).';
         try {
-          const json = JSON.parse(e.data);
-          const isPong = json.event === 'PONG' || json.action === 'PONG' || json.type === 'PONG';
-
-          // Anti-Replay: RFC 6479 128-bit sliding window validation if seq provided on non-PONG frames
-          if (!isPong && typeof json.seq === 'number') {
-            if (!verifyInboundSequence(json.seq)) {
-              return;
-            }
+          const parsed = JSON.parse(e.data);
+          if (parsed && typeof parsed === 'object' && parsed.event === 'ERROR' && typeof parsed.error === 'string' && parsed.error.trim()) {
+            errMessage = parsed.error.trim();
           }
-
-          // Fail-closed pre-auth JSON gate
-          const isPreAuthEvent =
-            isPong ||
-            json.event === 'AUTHENTICATED' ||
-            json.event === 'ERROR' ||
-            json.event === 'AUTH_CHALLENGE';
-          if (!sessionAuthenticated && !isPreAuthEvent) {
-            return;
-          }
-
-          if (isPong) {
-            handlePongReceived(typeof json.seq === 'number' ? json.seq : undefined);
-            return;
-          }
-
-          if (json.event === 'AUTHENTICATED') {
-            reconnectAttempts = 0;
-            sessionAuthenticated = true;
-            clearAuthHandshakeTimer();
-            self.postMessage({ type: 'STATUS', status: 'connected' });
-            startHeartbeat();
-            flushOutboundQueue();
-          }
-
-          self.postMessage({ type: 'JSON_FRAME', data: json });
         } catch {
-          // Ignore non-JSON frame
+          // Keep default security rejection message
+        }
+        authRejected = true;
+        sessionAuthenticated = false;
+        autoReconnectEnabled = false;
+        clearAuthHandshakeTimer();
+        resetVaultState();
+        self.postMessage({
+          type: 'STATUS',
+          status: 'auth_required',
+          message: errMessage,
+        });
+        self.postMessage({
+          type: 'JSON_FRAME',
+          data: { event: 'ERROR', error: errMessage },
+        });
+        try {
+          ws.close(4001, 'Plaintext JSON protocol rejected');
+        } catch {
+          // ignore
         }
       }
     };
@@ -522,9 +505,10 @@ function establishConnection(url: string, token: string = currentToken) {
         scheduleReconnect();
       }
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     clearConnectionWatchdog();
-    self.postMessage({ type: 'STATUS', status: 'disconnected', message: err?.message });
+    const message = err instanceof Error ? err.message : String(err ?? 'Connection error');
+    self.postMessage({ type: 'STATUS', status: 'disconnected', message });
     if (autoReconnectEnabled && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
       scheduleReconnect();
     }
@@ -604,7 +588,11 @@ function respondToBinaryAuthChallenge(nonceBytes: Uint8Array, seq: number) {
   }
   authChallengeResponded = true;
   const sigBytes = hmacSha256(UTF8_ENCODER.encode(secretStr), nonceBytes);
-  socket.send(packFrame(Opcode.OP_AUTH, seq, sigBytes));
+  try {
+    socket.send(packFrame(Opcode.OP_AUTH, seq, sigBytes));
+  } catch {
+    // Socket closed mid-handshake; onclose handles state transition
+  }
 }
 
 function startVaultHandshake() {
@@ -615,7 +603,11 @@ function startVaultHandshake() {
   sessionVault = new WebCryptoVault(secretStr);
   vaultHandshakePending = true;
   outboundSeq = ((outboundSeq + 1) >>> 0) || 1;
-  socket.send(packFrame(Opcode.OP_AUTH, outboundSeq, sessionVault.createMutualInitPayload()));
+  try {
+    socket.send(packFrame(Opcode.OP_AUTH, outboundSeq, sessionVault.createMutualInitPayload()));
+  } catch {
+    resetVaultState();
+  }
 }
 
 function parseBinaryFrame(bytes: Uint8Array) {
@@ -679,9 +671,8 @@ function parseBinaryFrame(bytes: Uint8Array) {
   }
 
   if (
-    !sessionAuthenticated &&
+    (!sessionAuthenticated || !vaultEstablished) &&
     opcode !== Opcode.OP_AUTH &&
-    opcode !== Opcode.OP_PING &&
     opcode !== Opcode.OP_ERR
   ) {
     return;
@@ -717,7 +708,11 @@ function parseBinaryFrame(bytes: Uint8Array) {
     ) {
       return;
     }
-    const frameBuffer = payloadSlice.slice().buffer;
+    // Zero-copy transfer when AEAD decrypt already allocated an exact-fit buffer
+    const frameBuffer =
+      payloadSlice.byteOffset === 0 && payloadSlice.byteLength === payloadSlice.buffer.byteLength
+        ? (payloadSlice.buffer as ArrayBuffer)
+        : payloadSlice.slice().buffer;
     (self as unknown as Worker).postMessage({ type: 'SCREEN_FRAME', buffer: frameBuffer }, [frameBuffer]);
   } else if (opcode === Opcode.OP_SHELL) {
     try {
@@ -742,10 +737,30 @@ function parseBinaryFrame(bytes: Uint8Array) {
     // which would otherwise be misclassified as a 16-byte HMAC nonce challenge.
     const statusStr = payloadSlice.length > 0 ? UTF8_DECODER.decode(payloadSlice).trim() : '';
     if (statusStr === 'OK_ECDH_VAULT') {
+      if (!sessionVault || !sessionVault.isKeysReady) {
+        authRejected = true;
+        sessionAuthenticated = false;
+        autoReconnectEnabled = false;
+        clearAuthHandshakeTimer();
+        resetVaultState();
+        self.postMessage({
+          type: 'JSON_FRAME',
+          data: {
+            event: 'ERROR',
+            error: 'Unexpected OK_ECDH_VAULT received before ECDH key agreement completed.',
+          },
+        });
+        try {
+          socket?.close(4001, 'Premature vault ack');
+        } catch {
+          // ignore
+        }
+        return;
+      }
       reconnectAttempts = 0;
       vaultHandshakePending = false;
       vaultEstablished = true;
-      sessionVault?.confirmEstablished();
+      sessionVault.confirmEstablished();
       sessionAuthenticated = true;
       clearAuthHandshakeTimer();
       self.postMessage({ type: 'STATUS', status: 'connected', encrypted: true });
@@ -757,7 +772,7 @@ function parseBinaryFrame(bytes: Uint8Array) {
     } else if (
       vaultHandshakePending &&
       (flags & 0x01) !== 0 &&
-      (payloadSlice.length === 91 || payloadSlice.length === 59)
+      payloadSlice.length === 91
     ) {
       const hsResp = sessionVault?.processHostChallenge(payloadSlice) || null;
       if (!hsResp) {
@@ -778,7 +793,27 @@ function parseBinaryFrame(bytes: Uint8Array) {
         return;
       }
       outboundSeq = ((outboundSeq + 1) >>> 0) || 1;
-      socket?.send(packFrame(Opcode.OP_AUTH, outboundSeq, hsResp));
+      try {
+        socket?.send(packFrame(Opcode.OP_AUTH, outboundSeq, hsResp));
+      } catch {
+        // Socket closed during handshake
+      }
+    } else if (vaultHandshakePending && (flags & 0x01) !== 0 && payloadSlice.length === 59) {
+      authRejected = true;
+      sessionAuthenticated = false;
+      autoReconnectEnabled = false;
+      clearAuthHandshakeTimer();
+      resetVaultState();
+      self.postMessage({
+        type: 'JSON_FRAME',
+        data: { event: 'ERROR', error: 'Rejected unauthenticated 59-byte ECDH challenge (MITM downgrade protection).' },
+      });
+      try {
+        socket?.close(4001, 'ECDH downgrade rejected');
+      } catch {
+        // ignore
+      }
+      return;
     } else if (statusStr === 'OK_AUTHENTICATED' || statusStr === 'AUTH_OK') {
       startVaultHandshake();
     } else if (payloadSlice.length === 16 && !authChallengeResponded) {
@@ -840,46 +875,59 @@ function parseBinaryFrame(bytes: Uint8Array) {
   }
 }
 
-function dispatchJsonOrEncrypted(envelope: Record<string, any>, isAuthMsg: boolean) {
-  if (!socket || socket.readyState !== WebSocket.OPEN) {
+function dispatchBinaryBuffer(buffer: ArrayBuffer) {
+  if (!socket || socket.readyState !== WebSocket.OPEN || !sessionAuthenticated || !vaultEstablished || !sessionVault) {
     return;
   }
-  if (vaultEstablished && sessionVault && !isAuthMsg) {
-    const action = String(envelope.action || '').toUpperCase();
-    if (action === 'EXECUTE_PROMPT') {
-      const cmd = String(envelope.prompt || envelope.command || '');
-      sendBinaryOpcode(Opcode.OP_SHELL, UTF8_ENCODER.encode(cmd));
+  try {
+    const dv = new DataView(buffer);
+    const parsed = parseValidatedFrame(dv);
+    if (!parsed.isValid || parsed.opcode === Opcode.OP_AUTH) return;
+    if ((parsed.flags & 0x02) !== 0) {
+      socket.send(buffer);
       return;
     }
-    if (action === 'APPROVAL_RESPONSE' || action === 'PANIC_KILL_ALL' || action === 'PANIC') {
-      sendBinaryOpcode(Opcode.OP_HITL, UTF8_ENCODER.encode(JSON.stringify(envelope)));
-      return;
-    }
-    if (action === 'CLIPBOARD_SYNC') {
-      sendBinaryOpcode(Opcode.OP_CLIP, UTF8_ENCODER.encode(String(envelope.text || '')));
-      return;
-    }
-    if (action === 'INPUT_EVENT' || action === 'PC_CONTROL') {
-      sendBinaryOpcode(Opcode.OP_INPUT, UTF8_ENCODER.encode(JSON.stringify(envelope)));
-      return;
-    }
-    // Never emit unencrypted JSON once AEAD vault is established
-    sendBinaryOpcode(Opcode.OP_INPUT, UTF8_ENCODER.encode(JSON.stringify(envelope)));
-    return;
-  }
-  if (sessionAuthenticated || isAuthMsg) {
-    socket.send(JSON.stringify(envelope));
+    const body = new Uint8Array(buffer, HEADER_SIZE, parsed.payloadLength);
+    sendBinaryOpcode(parsed.opcode, body);
+  } catch {
+    // send failed
   }
 }
 
-function sendOrQueueJson(envelope: Record<string, any>, isAuthMsg: boolean) {
-  if (socket && socket.readyState === WebSocket.OPEN && (sessionAuthenticated || isAuthMsg)) {
+function dispatchJsonOrEncrypted(envelope: Record<string, unknown>) {
+  if (!socket || socket.readyState !== WebSocket.OPEN || !sessionAuthenticated || !vaultEstablished || !sessionVault) {
+    return;
+  }
+  const action = String(envelope.action || '').toUpperCase();
+  if (action === 'EXECUTE_PROMPT') {
+    const cmd = String(envelope.prompt || envelope.command || '');
+    sendBinaryOpcode(Opcode.OP_SHELL, UTF8_ENCODER.encode(cmd));
+    return;
+  }
+  if (action === 'APPROVAL_RESPONSE' || action === 'PANIC_KILL_ALL' || action === 'PANIC') {
+    sendBinaryOpcode(Opcode.OP_HITL, UTF8_ENCODER.encode(JSON.stringify(envelope)));
+    return;
+  }
+  if (action === 'CLIPBOARD_SYNC') {
+    sendBinaryOpcode(Opcode.OP_CLIP, UTF8_ENCODER.encode(String(envelope.text || '')));
+    return;
+  }
+  if (action === 'INPUT_EVENT' || action === 'PC_CONTROL') {
+    sendBinaryOpcode(Opcode.OP_INPUT, UTF8_ENCODER.encode(JSON.stringify(envelope)));
+    return;
+  }
+  // Never emit unencrypted JSON: route operational envelopes through the AEAD vault
+  sendBinaryOpcode(Opcode.OP_INPUT, UTF8_ENCODER.encode(JSON.stringify(envelope)));
+}
+
+function sendOrQueueJson(envelope: Record<string, unknown>) {
+  if (socket && socket.readyState === WebSocket.OPEN && sessionAuthenticated && vaultEstablished && sessionVault) {
     try {
-      dispatchJsonOrEncrypted(envelope, isAuthMsg);
+      dispatchJsonOrEncrypted(envelope);
     } catch {
       // send failed
     }
-  } else if (autoReconnectEnabled || (socket && socket.readyState === WebSocket.OPEN && !sessionAuthenticated)) {
+  } else if (autoReconnectEnabled || (socket && socket.readyState === WebSocket.OPEN && (!sessionAuthenticated || !vaultEstablished))) {
     if (outboundQueue.length < MAX_QUEUE_SIZE) {
       outboundQueue.push({ type: 'json', payload: envelope });
     }
@@ -938,14 +986,17 @@ self.onmessage = (event: MessageEvent) => {
     }
 
     case 'SEND_JSON': {
+      // Never transmit legacy plaintext JSON AUTHENTICATE frames (binary OP_AUTH + ECDH AEAD only)
+      if (payload?.action === 'AUTHENTICATE') {
+        break;
+      }
       outboundSeq = ((outboundSeq + 1) >>> 0) || 1;
       const seqNum = outboundSeq;
-      const envelope: Record<string, any> = {
+      const envelope: Record<string, unknown> = {
         ...payload,
         _seq: seqNum,
         _nonce: `${Date.now()}-${seqNum}`,
       };
-      const isAuthMsg = payload?.action === 'AUTHENTICATE';
 
       // Sign remote HITL approvals with HMAC-SHA256(secret, "${approval_id}:${nonce}:${command}")
       if (
@@ -958,29 +1009,23 @@ self.onmessage = (event: MessageEvent) => {
         const approvalId = String(payload.approval_id || payload.command_id || '');
         const proofInput = `${approvalId}:${payload.challenge_nonce}:${String(payload.command ?? '')}`;
         const hmacHex = hmacSha256HexSync(currentToken.trim(), proofInput);
-        sendOrQueueJson(
-          {
-            ...envelope,
-            signature: hmacHex,
-            approval_hmac: hmacHex,
-          },
-          false
-        );
+        sendOrQueueJson({
+          ...envelope,
+          signature: hmacHex,
+          approval_hmac: hmacHex,
+        });
         break;
       }
 
-      sendOrQueueJson(envelope, isAuthMsg);
+      sendOrQueueJson(envelope);
       break;
     }
 
     case 'SEND_BINARY': {
-      if (socket && socket.readyState === WebSocket.OPEN && sessionAuthenticated) {
-        try {
-          socket.send(payload.buffer);
-        } catch {
-          // send failed
-        }
-      } else if (autoReconnectEnabled || (socket && socket.readyState === WebSocket.OPEN && !sessionAuthenticated)) {
+      if (!(payload?.buffer instanceof ArrayBuffer)) break;
+      if (socket && socket.readyState === WebSocket.OPEN && sessionAuthenticated && vaultEstablished && sessionVault) {
+        dispatchBinaryBuffer(payload.buffer);
+      } else if (autoReconnectEnabled || (socket && socket.readyState === WebSocket.OPEN && (!sessionAuthenticated || !vaultEstablished))) {
         if (outboundQueue.length < MAX_QUEUE_SIZE) {
           outboundQueue.push({ type: 'binary', payload: payload.buffer });
         }
@@ -990,8 +1035,8 @@ self.onmessage = (event: MessageEvent) => {
 
     case 'SEND_OPCODE': {
       const rawOpcode = Number(payload?.opcode);
-      if (!Number.isInteger(rawOpcode) || rawOpcode <= 0 || rawOpcode > 0xff) {
-        return; // Never silently coerce invalid or OP_UNKNOWN (0x00) opcodes (00-shared-contracts §2)
+      if (!Number.isInteger(rawOpcode) || rawOpcode <= 0 || rawOpcode > 0xff || rawOpcode === Opcode.OP_AUTH) {
+        return; // Never coerce invalid/OP_UNKNOWN (0x00) or allow external OP_AUTH injection
       }
       const opcode = rawOpcode & 0xff;
       const rawText = typeof payload.data === 'string' ? payload.data : JSON.stringify(payload.data || {});
@@ -999,11 +1044,10 @@ self.onmessage = (event: MessageEvent) => {
       if (bodyBytes.length > MAX_PAYLOAD_SIZE) {
         return;
       }
-      const isHandshakeOp = opcode === Opcode.OP_PING || opcode === Opcode.OP_AUTH;
 
-      if (socket && socket.readyState === WebSocket.OPEN && (sessionAuthenticated || isHandshakeOp)) {
+      if (socket && socket.readyState === WebSocket.OPEN && sessionAuthenticated && vaultEstablished && sessionVault) {
         sendBinaryOpcode(opcode, bodyBytes);
-      } else if (autoReconnectEnabled || (socket && socket.readyState === WebSocket.OPEN && !sessionAuthenticated)) {
+      } else if (autoReconnectEnabled || (socket && socket.readyState === WebSocket.OPEN && (!sessionAuthenticated || !vaultEstablished))) {
         if (outboundQueue.length < MAX_QUEUE_SIZE) {
           outboundQueue.push({ type: 'opcode', opcode, payload: bodyBytes });
         }

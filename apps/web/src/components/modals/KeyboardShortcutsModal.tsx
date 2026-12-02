@@ -4,6 +4,7 @@ import { Keyboard, X, Command, Sparkles } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { triggerHapticFeedback } from '../../services/hapticService';
 import { SPRING_BUBBLY } from '../../utils/springPhysics';
+import { APP_VERSION_TAG } from '../../constants/version';
 
 interface KeyboardShortcutsModalProps {
   isOpen: boolean;
@@ -112,8 +113,8 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
                 <div className="min-w-0">
                   <h3 className="text-base font-display font-extrabold ink-primary flex items-center gap-2 flex-wrap">
                     <span>{language === 'bg' ? 'Бързи клавиши' : 'Keyboard Shortcuts'}</span>
-                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-cyan-500/14 text-cyan-400 border border-cyan-400/35">
-                      v0.100.0
+                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-cyan-500/14 text-cyan-700 dark:text-cyan-400 border border-cyan-500/35 dark:border-cyan-400/35">
+                      {APP_VERSION_TAG}
                     </span>
                   </h3>
                   <p className="text-xs ink-muted truncate">

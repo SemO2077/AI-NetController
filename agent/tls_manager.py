@@ -58,7 +58,12 @@ def _detect_local_san_ips() -> list[str]:
         for info in socket.getaddrinfo(hostname, None):
             addr = info[4][0]
             if isinstance(addr, str) and "%" not in addr:
-                ips.add(addr)
+                clean = addr.strip()
+                if not clean or clean in ("0.0.0.0", "::"):
+                    continue
+                if clean.startswith("169.254.") or clean.lower().startswith("fe80:"):
+                    continue
+                ips.add(clean)
     except Exception:
         pass
     try:
@@ -117,7 +122,7 @@ def _ensure_tls_certificate_locked(
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.x509.oid import NameOID
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
     private_key = ec.generate_private_key(ec.SECP256R1())
     hostname = socket.gethostname() or "ai-netcontroller-host"
@@ -154,6 +159,21 @@ def _ensure_tls_certificate_locked(
         .not_valid_after(now + datetime.timedelta(days=365))
         .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .sign(private_key, hashes.SHA256())
     )
 
@@ -322,5 +342,9 @@ def build_server_ssl_context(
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.options |= getattr(ssl, "OP_NO_COMPRESSION", 0)
     ctx.options |= getattr(ssl, "OP_CIPHER_SERVER_PREFERENCE", 0)
+    try:
+        ctx.set_ciphers("ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!eNULL:!MD5:!RC4:!DES:!3DES")
+    except ssl.SSLError:
+        pass
     ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
     return ctx, fp

@@ -37,16 +37,21 @@ _DecryptFrameResult _decryptAndValidateWireFrame(
     return (plaintext: null, errorKind: 'header', nonceSeq: 0);
   }
 
-  final ByteData nonceBd = ByteData.sublistView(
-    rawWirePacket,
-    kHeaderSize,
-    kHeaderSize + kNonceSize,
-  );
-  final int epoch = nonceBd.getUint32(0, Endian.big);
+  final int epoch = (rawWirePacket[kHeaderSize] << 24) |
+      (rawWirePacket[kHeaderSize + 1] << 16) |
+      (rawWirePacket[kHeaderSize + 2] << 8) |
+      rawWirePacket[kHeaderSize + 3];
   if (epoch != 0) {
     return (plaintext: null, errorKind: 'header', nonceSeq: 0);
   }
-  final int nonceSeq = nonceBd.getUint64(4, Endian.big);
+  final int nonceSeq = (rawWirePacket[kHeaderSize + 4] << 56) |
+      (rawWirePacket[kHeaderSize + 5] << 48) |
+      (rawWirePacket[kHeaderSize + 6] << 40) |
+      (rawWirePacket[kHeaderSize + 7] << 32) |
+      (rawWirePacket[kHeaderSize + 8] << 24) |
+      (rawWirePacket[kHeaderSize + 9] << 16) |
+      (rawWirePacket[kHeaderSize + 10] << 8) |
+      rawWirePacket[kHeaderSize + 11];
 
   final Uint8List aad = Uint8List.sublistView(rawWirePacket, 0, kHeaderSize);
   final Uint8List nonce =
@@ -133,6 +138,7 @@ class FrameDecryptIsolate {
   bool _isolateUnavailable = false;
   bool _isBusy = false;
 
+  int? _inflightSeq;
   int? _inflightNonceSeq;
   Uint8List? _pendingPacket;
   int? _pendingSeq;
@@ -226,10 +232,12 @@ class FrameDecryptIsolate {
     // Unexpected worker exit: fall back cleanly to synchronous decryption so
     // the video pipeline can never deadlock with _isBusy stuck true.
     debugPrint('[FrameDecryptIsolate] Worker exited unexpectedly; switching to sync fallback.');
+    final int? droppedInflightSeq = _inflightSeq;
     _isolateUnavailable = true;
     _workerSendPort = null;
     _isolate = null;
     _isBusy = false;
+    _inflightSeq = null;
     _inflightNonceSeq = null;
     unawaited(_mainSub?.cancel());
     _mainSub = null;
@@ -241,6 +249,13 @@ class FrameDecryptIsolate {
     _exitReceivePort = null;
     if (!_readyCompleter.isCompleted) {
       _readyCompleter.complete();
+    }
+    if (droppedInflightSeq != null && !_disposed) {
+      try {
+        onFrameDropped?.call(droppedInflightSeq);
+      } catch (e) {
+        debugPrint('[FrameDecryptIsolate] onFrameDropped error on exit: $e');
+      }
     }
     final Uint8List? pendingPkt = _pendingPacket;
     final int? pendingSeq = _pendingSeq;
@@ -271,47 +286,56 @@ class FrameDecryptIsolate {
     }
 
     _isBusy = false;
+    _inflightSeq = null;
     final int nonceSeq = _inflightNonceSeq ?? 0;
     _inflightNonceSeq = null;
 
-    if (msg is (int, TransferableTypedData)) {
-      final int seq = msg.$1;
-      final Uint8List plaintext = msg.$2.materialize().asUint8List();
-      _lastVerifiedNonceSeq = nonceSeq;
-      if (!_disposed) {
-        onFrameDecrypted?.call(seq, plaintext);
-      }
-    } else if (msg is (int, String)) {
-      final int seq = msg.$1;
-      final String reason = msg.$2;
-      if (reason == 'jpeg') {
+    try {
+      if (msg is (int, TransferableTypedData)) {
+        final int seq = msg.$1;
+        final Uint8List plaintext = msg.$2.materialize().asUint8List();
         _lastVerifiedNonceSeq = nonceSeq;
+        if (!_disposed) {
+          onFrameDecrypted?.call(seq, plaintext);
+        }
+      } else if (msg is (int, String)) {
+        final int seq = msg.$1;
+        final String reason = msg.$2;
+        if (reason == 'jpeg') {
+          _lastVerifiedNonceSeq = nonceSeq;
+        }
+        if (!_disposed) {
+          onDecryptError?.call(seq, reason);
+        }
       }
-      if (!_disposed) {
-        onDecryptError?.call(seq, reason);
+    } catch (e) {
+      debugPrint('[FrameDecryptIsolate] Frame callback error: $e');
+    } finally {
+      if (!_disposed && _pendingPacket != null && _workerSendPort != null) {
+        final Uint8List nextPkt = _pendingPacket!;
+        final int nextSeq = _pendingSeq!;
+        final int nextNonceSeq = _pendingNonceSeq ?? 0;
+        _pendingPacket = null;
+        _pendingSeq = null;
+        _pendingNonceSeq = null;
+        _isBusy = true;
+        _inflightSeq = nextSeq;
+        _inflightNonceSeq = nextNonceSeq;
+        _dispatchToWorker(nextPkt, nextSeq);
       }
-    }
-
-    if (!_disposed && _pendingPacket != null && _workerSendPort != null) {
-      final Uint8List nextPkt = _pendingPacket!;
-      final int nextSeq = _pendingSeq!;
-      final int nextNonceSeq = _pendingNonceSeq ?? 0;
-      _pendingPacket = null;
-      _pendingSeq = null;
-      _pendingNonceSeq = null;
-      _isBusy = true;
-      _inflightNonceSeq = nextNonceSeq;
-      _dispatchToWorker(nextPkt, nextSeq);
     }
   }
 
   static int _extractNonceSeq(Uint8List rawWirePacket) {
     if (rawWirePacket.length < kHeaderSize + kNonceSize) return 0;
-    return ByteData.sublistView(
-      rawWirePacket,
-      kHeaderSize,
-      kHeaderSize + kNonceSize,
-    ).getUint64(4, Endian.big);
+    return (rawWirePacket[kHeaderSize + 4] << 56) |
+        (rawWirePacket[kHeaderSize + 5] << 48) |
+        (rawWirePacket[kHeaderSize + 6] << 40) |
+        (rawWirePacket[kHeaderSize + 7] << 32) |
+        (rawWirePacket[kHeaderSize + 8] << 24) |
+        (rawWirePacket[kHeaderSize + 9] << 16) |
+        (rawWirePacket[kHeaderSize + 10] << 8) |
+        rawWirePacket[kHeaderSize + 11];
   }
 
   void _dispatchToWorker(Uint8List rawWirePacket, int seq) {
@@ -357,6 +381,7 @@ class FrameDecryptIsolate {
     final int nonceSeq = _extractNonceSeq(rawWirePacket);
     if (!_isBusy) {
       _isBusy = true;
+      _inflightSeq = seq;
       _inflightNonceSeq = nonceSeq;
       _dispatchToWorker(rawWirePacket, seq);
       return;
@@ -383,6 +408,7 @@ class FrameDecryptIsolate {
     _pendingPacket = null;
     _pendingSeq = null;
     _pendingNonceSeq = null;
+    _inflightSeq = null;
     _inflightNonceSeq = null;
 
     final SendPort? port = _workerSendPort;

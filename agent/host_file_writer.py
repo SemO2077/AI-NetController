@@ -56,13 +56,17 @@ STATUS_ERR_IO = 0x13
 MAX_FILE_SIZE = 500 * 1024 * 1024  # 500 MB hard limit
 MAX_CONCURRENT_TRANSFERS = 8
 MIN_DISK_RESERVE_BYTES = 50 * 1024 * 1024  # Reserve 50 MB free disk buffer
+MAX_SPARSE_JUMP_BYTES = 4 * 1024 * 1024  # Prevent 1-byte sparse-file disk exhaustion amplification
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_RE_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_RE_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*]')
 _DANGEROUS_EXECUTABLES = {
     ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe",
-    ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp", ".scr", ".pif",
+    ".js", ".jse", ".wsf", ".wsh", ".ws", ".msi", ".msp", ".scr", ".pif",
     ".com", ".hta", ".cpl", ".dll", ".sys", ".lnk", ".scf", ".url", ".reg",
     ".py", ".pyw", ".sh", ".chm", ".iso", ".img", ".vhd", ".vhdx", ".inf",
-    ".appx", ".msix",
+    ".appx", ".msix", ".jar", ".jnlp", ".msc", ".sct", ".wsc",
+    ".application", ".gadget", ".settingcontent-ms", ".library-ms", ".searchconnector-ms",
 }
 
 
@@ -112,7 +116,7 @@ class ActiveTransfer:
         access_flag = os.O_WRONLY if truncate else os.O_RDWR
         flags = access_flag | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         if truncate:
-            flags |= os.O_TRUNC
+            flags |= os.O_EXCL | os.O_TRUNC
         fd = os.open(str(self.temp_path), flags, 0o600)
         try:
             self.file_handle = os.fdopen(fd, "wb" if truncate else "r+b")
@@ -162,6 +166,10 @@ class ActiveTransfer:
             raise ValueError(
                 f"Chunk offset {offset} + len {len(data)} exceeds declared bounds ({self.total_size} / {MAX_FILE_SIZE})"
             )
+        if offset > self.max_offset_written + MAX_SPARSE_JUMP_BYTES:
+            raise ValueError(
+                f"Chunk offset {offset} jumps too far ahead of received stream ({self.max_offset_written})"
+            )
         if not self.file_handle:
             self.open()
         self.file_handle.seek(offset)
@@ -199,13 +207,22 @@ class ActiveTransfer:
             logger.error("Aborted finalize: temp file became symlink/reparse point: %s", self.temp_path)
             return False
 
-        # Verify file size and SHA-256 over sequential bytes written to disk
+        # Verify file size, contiguous byte coverage, and SHA-256 over sequential bytes written to disk
         hasher = hashlib.sha256()
         try:
             actual_size = self.temp_path.stat().st_size
-            if actual_size != self.total_size:
-                self.last_error_message = f"Incomplete transfer: expected {self.total_size} bytes, got {actual_size}"
-                logger.error("Size mismatch for %s: expected %d bytes, got %d", self.filename, self.total_size, actual_size)
+            if actual_size != self.total_size or self.bytes_written != self.total_size:
+                self.last_error_message = (
+                    f"Incomplete transfer: expected {self.total_size} bytes, "
+                    f"got {actual_size} on disk ({self.bytes_written} received)"
+                )
+                logger.error(
+                    "Size/coverage mismatch for %s: expected %d bytes, got %d on disk (%d received)",
+                    self.filename,
+                    self.total_size,
+                    actual_size,
+                    self.bytes_written,
+                )
                 self._unlink_temp_safely()
                 return False
             with open(self.temp_path, "rb") as f:
@@ -242,11 +259,15 @@ class ActiveTransfer:
                     self.last_error_message = "Transfer aborted"
                     self._unlink_temp_safely()
                     return False
+                if _is_symlink_or_reparse(self.target_path.parent):
+                    raise OSError("Destination directory became a symlink or reparse point")
                 if self.target_path.exists() or _is_symlink_or_reparse(self.target_path):
                     stem = self.target_path.stem
                     ext = self.target_path.suffix
                     counter = 1
                     while self.target_path.exists() or _is_symlink_or_reparse(self.target_path):
+                        if counter > 10000:
+                            raise OSError("Exceeded maximum filename collision limit")
                         self.target_path = self.target_path.with_name(f"{stem} ({counter}){ext}")
                         counter += 1
                 self.temp_path.replace(self.target_path)
@@ -298,8 +319,8 @@ class HostFileWriter:
         """Strip directory paths, enforce 255-byte limit, and block path traversal."""
         normalized = filename.replace("\\", "/")
         clean_name = os.path.basename(normalized)
-        clean_name = re.sub(r'[\x00-\x1f\x7f]', '', clean_name)
-        clean_name = re.sub(r'[<>:"/\\|?*]', '_', clean_name).strip(" .")
+        clean_name = _RE_CTRL_CHARS.sub('', clean_name)
+        clean_name = _RE_UNSAFE_FILENAME_CHARS.sub('_', clean_name).strip(" .")
         # Cap sanitized filename to 255 UTF-8 bytes while preserving extension
         raw_utf8 = clean_name.encode("utf-8")
         if len(raw_utf8) > 255:
@@ -440,10 +461,16 @@ class HostFileWriter:
             return self._build_ack(transfer_id, STATUS_ERR_CHECKSUM, transfer.bytes_written, err_msg)
 
         elif sub_cmd == CMD_ABORT:
+            finalizing_match: list[ActiveTransfer] = []
             with self._lock:
                 transfer = self.active_transfers.pop(transfer_id, None)
+                for fin_t in self._finalizing_transfers:
+                    if fin_t.transfer_id == transfer_id:
+                        finalizing_match.append(fin_t)
             if transfer:
                 transfer.abort()
+            for fin_t in finalizing_match:
+                fin_t._aborted.set()
             return self._build_ack(transfer_id, STATUS_OK, 0, "Transfer aborted")
 
         return self._build_ack(transfer_id, STATUS_ERR_IO, 0, "Unknown sub-command")

@@ -18,7 +18,7 @@ import {
   Cpu,
 } from 'lucide-react';
 import { useUIStore } from '../../store/uiStore';
-import { HostDevice } from '../../types';
+import { ClientCommandMessage, HostDevice } from '../../types';
 import { QUICK_ACTIONS, getLocalizedPreset } from '../../constants/commandPresets';
 import { triggerHapticFeedback } from '../../services/hapticService';
 import { useTranslation } from '../../i18n/useTranslation';
@@ -27,7 +27,7 @@ interface CommandOmnibarProps {
   hosts: HostDevice[];
   selectedTarget: string;
   onSelectHost: (id: string) => void;
-  onSendCommand: (cmd: any) => void;
+  onSendCommand: (cmd: ClientCommandMessage) => void;
   onSendWolDirect: (device: HostDevice) => void;
   onRescanMdns: () => void;
 }
@@ -39,7 +39,7 @@ interface OmnibarSelectableItem {
   subtitle?: string;
   isOnline?: boolean;
   badge?: string;
-  icon: any;
+  icon: React.ComponentType<{ className?: string }>;
   iconBg?: string;
   onTrigger: () => void;
 }
@@ -237,6 +237,29 @@ export const CommandOmnibar: React.FC<CommandOmnibarProps> = ({
     }
 
     if (isAiMode) {
+      if (rawQuery) {
+        const targetLabel = selectedHostObj?.name || (isBg ? 'Всички PC' : 'Fleet');
+        items.push({
+          id: 'ai-companion-direct',
+          kind: 'query',
+          title: isBg
+            ? `Попитай AI Companion (${targetLabel})`
+            : `Ask AI Companion (${targetLabel})`,
+          subtitle: `"${rawQuery}"`,
+          badge: 'AI TAB',
+          icon: Sparkles,
+          iconBg: 'squircle-violet',
+          onTrigger: () =>
+            executeAction(() =>
+              useUIStore.getState().openAiCompanionWith({
+                targetHostIds: selectedHostObj ? [selectedHostObj.id] : undefined,
+                scope: selectedHostObj ? 'single' : 'all',
+                prompt: rawQuery,
+                autoSend: true,
+              })
+            ),
+        });
+      }
       QUICK_ACTIONS.map((p) => ({
         raw: p,
         loc: getLocalizedPreset(p, language, selectedHostObj?.os),

@@ -3,6 +3,13 @@ import { useUIStore } from '../../store/uiStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { buildHostWsUri, pairHostWithPin, saveAuthToken } from '../../services/securityService';
 import { generateMagicPacket } from '../../services/wolService';
+import {
+  HeartbeatMetrics,
+  HostDevice,
+  WolPacketPayload,
+  WolPacketTriggerSource,
+  WolSchedule,
+} from '../../types';
 
 const WolModal = React.lazy(() => import('./WolModal').then((m) => ({ default: m.WolModal })));
 const ScreenViewerModal = React.lazy(() =>
@@ -44,37 +51,43 @@ const OnboardingModal = React.lazy(() =>
 
 // Props passed from Root Hook state
 interface ModalManagerProps {
-  hosts: any[];
-  wolSchedules: any[];
-  onSendWolPacket: any;
-  onTriggerSchedule: any;
-  onUpdateSchedules: any;
-  onUpdateHostInstructions: any;
-  onAddHost?: (host: any) => void;
-  onEditHost?: (host: any, previousId?: string) => void;
+  hosts: HostDevice[];
+  wolSchedules: WolSchedule[];
+  onSendWolPacket: (
+    packet: WolPacketPayload,
+    deviceId: string,
+    source?: WolPacketTriggerSource,
+    customDeviceName?: string
+  ) => void;
+  onTriggerSchedule: (scheduleId: string) => void;
+  onUpdateSchedules: (schedules: WolSchedule[]) => void;
+  onUpdateHostInstructions: (hostId: string, type: 'persistent' | 'session', instructions: string[]) => void;
+  onAddHost?: (host: HostDevice) => void;
+  onEditHost?: (host: HostDevice, previousId?: string) => void;
   onDeleteHost?: (hostId: string) => void;
   wsUrl: string;
-  setWsUrl: any;
+  setWsUrl: (url: string) => void;
   isConnected: boolean;
   isConnecting?: boolean;
-  onConnectWs: any;
-  onDisconnectWs: any;
+  onConnectWs: (url?: string) => void;
+  onDisconnectWs: () => void;
   isCapturingScreen: boolean;
   onRequestScreenRefresh: (id: string, dimensions?: { width: number; height: number }, silent?: boolean) => void;
   availableDisplays?: Array<{ id: number; index?: number; label?: string; name?: string; width: number; height: number; primary?: boolean }>;
   activeDisplayIndex?: number;
   lastHostClipboard?: { text: string; updatedAt: number } | null;
   isVaultEncrypted?: boolean;
-  heartbeatMetrics: any;
-  heartbeatStatus?: any;
-  latency?: any;
+  heartbeatMetrics?: HeartbeatMetrics;
+  heartbeatStatus?: HeartbeatMetrics['status'];
+  latency?: number | null;
   quarantinedHosts?: string[];
   onToggleQuarantine?: (id: string) => void;
   circuitTrippedHosts?: string[];
   onResetCircuit?: (id: string) => void;
   onSelectTarget?: (targetId: string) => void;
-  onViewScreen?: (host: any) => void;
-  onSendInputOpcode?: (opcode: number, payload: Record<string, any> | string) => boolean;
+  onViewScreen?: (host: HostDevice) => void;
+  onSendInputOpcode?: (opcode: number, payload: Record<string, unknown> | string) => boolean;
+  onRescanMdns?: () => void;
   onToast?: (msg: string) => void;
 }
 
@@ -325,7 +338,45 @@ export const ModalManager: React.FC<ModalManagerProps> = (props) => {
         <OnboardingModal
           isOpen={activeModal === 'onboarding'}
           onClose={closeModal}
+          hosts={props.hosts}
+          isConnected={props.isConnected}
+          onRescanMdns={props.onRescanMdns}
           onOpenQuickSetup={() => useUIStore.getState().openModal('quickSetup')}
+          onOpenAiTab={() => useUIStore.getState().setActiveTab('chat')}
+          onAutoPairHost={async ({ ip, port, pin, hostname }) => {
+            const name = hostname?.trim() || `PC-${ip}`;
+            const wsUri = `ws://${ip}:${port || 8765}`;
+            const hostId = `host-${ip.replace(/[^a-zA-Z0-9]/g, '-')}`;
+            props.onAddHost?.({
+              id: hostId,
+              name,
+              ip,
+              port: port || 8765,
+              mac: '',
+              os: 'windows',
+              deviceType: 'pc',
+              isOnline: false,
+              lastSeen: 'Pairing...',
+              tags: ['Guided-Pair'],
+            });
+            props.setWsUrl?.(wsUri);
+            if (pin?.trim()) {
+              const tok = await pairHostWithPin(wsUri, pin.trim());
+              if (!tok) {
+                throw new Error(
+                  language === 'bg'
+                    ? `PIN сдвояването с ${name} се провали — проверете PIN кода и агента.`
+                    : `PIN pairing failed for ${name} — double-check the 6-digit PIN and Host Agent.`
+                );
+              }
+              props.onConnectWs?.(wsUri);
+              props.onToast?.(
+                language === 'bg' ? `✓ Сдвоен с ${name}` : `✓ Paired with ${name}`
+              );
+            } else {
+              props.onConnectWs?.(wsUri);
+            }
+          }}
         />
       )}
     </Suspense>

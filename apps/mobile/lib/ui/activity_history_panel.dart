@@ -214,6 +214,7 @@ class _ActivityHistoryPanelState extends ConsumerState<ActivityHistoryPanel> {
       }
 
       final prefs = ref.read(appPreferencesProvider);
+      final historyNotifier = ref.read(historyProvider.notifier);
       final Object? rawPort = entry.meta['port'];
       final int parsedPort = rawPort is num ? rawPort.toInt() : prefs.wolPort;
       final int port = NetworkValidators.isValidPort(parsedPort)
@@ -247,20 +248,18 @@ class _ActivityHistoryPanelState extends ConsumerState<ActivityHistoryPanel> {
             sendGratuitousArp: prefs.wolSendGratuitousArp,
           );
 
-      await ref
-          .read(historyProvider.notifier)
-          .recordWol(
-            mac: result.mac.isNotEmpty ? result.mac : mac,
-            hostName: entry.hostName,
-            hostIp: entry.hostIp,
-            success: result.success,
-            port: result.port,
-            broadcastIp: broadcastIp,
-            burstCount: result.burstCount,
-            latencyMs: result.latencyMs,
-            targets: result.targets,
-            error: result.error,
-          );
+      await historyNotifier.recordWol(
+        mac: result.mac.isNotEmpty ? result.mac : mac,
+        hostName: entry.hostName,
+        hostIp: entry.hostIp,
+        success: result.success,
+        port: result.port,
+        broadcastIp: broadcastIp,
+        burstCount: result.burstCount,
+        latencyMs: result.latencyMs,
+        targets: result.targets,
+        error: result.error,
+      );
 
       if (!mounted) return;
       _notify(
@@ -371,38 +370,46 @@ class _ActivityHistoryPanelState extends ConsumerState<ActivityHistoryPanel> {
     final entries = ref.watch(historyProvider);
 
     final int allCount = entries.length;
-    final int commandCount = entries
-        .where((e) => e.category == ActivityCategory.command)
-        .length;
-    final int connectionCount = entries
-        .where((e) => e.category == ActivityCategory.connection)
-        .length;
-    final int wolCount = entries
-        .where((e) => e.category == ActivityCategory.wol)
-        .length;
-    final int systemCount = entries
-        .where((e) => e.category == ActivityCategory.system)
-        .length;
-    final int failedCount = entries.where((e) => e.status == 'failed').length;
+    int commandCount = 0;
+    int connectionCount = 0;
+    int wolCount = 0;
+    int systemCount = 0;
+    int failedCount = 0;
 
     final String q = _query.trim().toLowerCase();
-    final List<ActivityHistoryEntry> filtered =
-        entries
-            .where((e) {
-              if (_selectedCategory != null && e.category != _selectedCategory) {
-                return false;
-              }
-              if (_failedOnly && e.status != 'failed') {
-                return false;
-              }
-              return _matchesQuery(e, q);
-            })
-            .toList(growable: false)
-          ..sort((a, b) => b.timestampMs.compareTo(a.timestampMs));
+    final List<ActivityHistoryEntry> filtered = <ActivityHistoryEntry>[];
+    for (final e in entries) {
+      switch (e.category) {
+        case ActivityCategory.command:
+          commandCount++;
+        case ActivityCategory.connection:
+          connectionCount++;
+        case ActivityCategory.wol:
+          wolCount++;
+        case ActivityCategory.system:
+          systemCount++;
+      }
+      if (e.status == 'failed') failedCount++;
 
-    final int scopedExportCount = _selectedCategory == null
-        ? allCount
-        : entries.where((e) => e.category == _selectedCategory).length;
+      if (_selectedCategory != null && e.category != _selectedCategory) {
+        continue;
+      }
+      if (_failedOnly && e.status != 'failed') {
+        continue;
+      }
+      if (_matchesQuery(e, q)) {
+        filtered.add(e);
+      }
+    }
+    filtered.sort((a, b) => b.timestampMs.compareTo(a.timestampMs));
+
+    final int scopedExportCount = switch (_selectedCategory) {
+      null => allCount,
+      ActivityCategory.command => commandCount,
+      ActivityCategory.connection => connectionCount,
+      ActivityCategory.wol => wolCount,
+      ActivityCategory.system => systemCount,
+    };
     final bool hasNarrowingFilter =
         _selectedCategory != null || _failedOnly || q.isNotEmpty;
 
@@ -605,6 +612,36 @@ class _ActivityHistoryPanelState extends ConsumerState<ActivityHistoryPanel> {
       ),
     );
 
+    if (widget.scrollable) {
+      if (filtered.isEmpty) {
+        return ListView(
+          physics: const BouncingScrollPhysics(),
+          children: [
+            headerAndControls,
+            const SizedBox(height: 12),
+            _buildEmptyState(context, hasTotalEntries: entries.isNotEmpty),
+          ],
+        );
+      }
+      return ListView.builder(
+        physics: const BouncingScrollPhysics(),
+        itemCount: filtered.length + 1,
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: headerAndControls,
+            );
+          }
+          final int itemIdx = index - 1;
+          return Padding(
+            padding: EdgeInsets.only(bottom: itemIdx == filtered.length - 1 ? 0 : 10),
+            child: _buildTimelineCard(context, filtered[itemIdx]),
+          );
+        },
+      );
+    }
+
     final Widget timelineBody = filtered.isEmpty
         ? _buildEmptyState(context, hasTotalEntries: entries.isNotEmpty)
         : Column(
@@ -617,17 +654,6 @@ class _ActivityHistoryPanelState extends ConsumerState<ActivityHistoryPanel> {
               ],
             ],
           );
-
-    if (widget.scrollable) {
-      return ListView(
-        physics: const BouncingScrollPhysics(),
-        children: [
-          headerAndControls,
-          const SizedBox(height: 12),
-          timelineBody,
-        ],
-      );
-    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

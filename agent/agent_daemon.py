@@ -19,6 +19,7 @@ Architectural Highlights:
 """
 
 import os
+import secrets
 import sys
 import time
 import atexit
@@ -365,6 +366,9 @@ class WoLDoctor:
         clean_mac = mac_address.replace(":", "").replace("-", "").strip()
         if len(clean_mac) != 12:
             raise ValueError(f"Invalid MAC address: {mac_address}")
+        port = int(port)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Invalid WoL UDP port: {port}")
 
         hw_addr = bytes.fromhex(clean_mac)
         magic_payload = b"\xff" * 6 + hw_addr * 16
@@ -517,31 +521,32 @@ def screen_capture_worker_process(
 
         ready_event.set()
 
-        synthetic_locked_frame = None
+        import io
+        import zlib
         try:
             from PIL import Image, ImageDraw
-            img = Image.new("RGB", (1280, 720), color=(10, 15, 29))
-            draw = ImageDraw.Draw(img)
-            draw.rectangle([0, 0, 1280, 8], fill=(0, 240, 255))
-            draw.text((450, 320), "[ WORKSTATION LOCKED ]", fill=(255, 75, 75))
-            draw.text((410, 360), "Desktop surface suspended by Windows Session 0 Lock", fill=(180, 200, 220))
-            import io
-            b = io.BytesIO()
-            img.save(b, format="JPEG", quality=75)
-            synthetic_locked_frame = b.getvalue()
-        except Exception:
-            synthetic_locked_frame = None
-
-        try:
-            from PIL import Image
         except ImportError:
             Image = None
+            ImageDraw = None
         try:
             import numpy as np
         except ImportError:
             np = None
-        import io
-        import zlib
+
+        synthetic_locked_frame = None
+        if Image is not None and ImageDraw is not None:
+            try:
+                img = Image.new("RGB", (1280, 720), color=(10, 15, 29))
+                draw = ImageDraw.Draw(img)
+                draw.rectangle([0, 0, 1280, 8], fill=(0, 240, 255))
+                draw.text((450, 320), "[ WORKSTATION LOCKED ]", fill=(255, 75, 75))
+                draw.text((410, 360), "Desktop surface suspended by Windows Session 0 Lock", fill=(180, 200, 220))
+                with io.BytesIO() as lock_buf:
+                    img.save(lock_buf, format="JPEG", quality=75)
+                    synthetic_locked_frame = lock_buf.getvalue()
+            except Exception:
+                synthetic_locked_frame = None
+
         reusable_bio = io.BytesIO()
         frame_seq = 0
         last_raw_hash = 0
@@ -561,18 +566,21 @@ def screen_capture_worker_process(
                 try:
                     mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
                     frame = sct.grab(mon)
-                    raw_mv = memoryview(frame.raw)
+                    raw_src = getattr(frame, "raw", None)
+                    if raw_src is None:
+                        raw_src = frame.bgra
+                    raw_mv = memoryview(raw_src)
                     curr_hash = zlib.adler32(raw_mv[::2048].tobytes())
                     if curr_hash != last_raw_hash or frame_seq == 0:
                         last_raw_hash = curr_hash
                         if jpeg and np is not None:
                             try:
-                                bgra_arr = np.frombuffer(frame.raw, dtype=np.uint8).reshape((frame.height, frame.width, 4))
+                                bgra_arr = np.frombuffer(raw_src, dtype=np.uint8).reshape((frame.height, frame.width, 4))
                                 data = jpeg.encode(bgra_arr, quality=65, pixel_format=3)
                             except Exception:
                                 data = None
                         if data is None and Image:
-                            img = Image.frombuffer("RGB", frame.size, frame.bgra, "raw", "BGRX", 0, 1)
+                            img = Image.frombuffer("RGB", frame.size, raw_src, "raw", "BGRX", 0, 1)
                             reusable_bio.seek(0)
                             reusable_bio.truncate(0)
                             img.save(reusable_bio, format="JPEG", quality=60)
@@ -603,6 +611,10 @@ def screen_capture_worker_process(
             rem = max(0.001, 0.033 - elapsed)
             stop_event.wait(rem)
     finally:
+        try:
+            reusable_bio.close()
+        except Exception:
+            pass
         if sct is not None:
             try:
                 sct.close()
@@ -632,7 +644,8 @@ class DaemonServer:
         self.psk = resolved_psk.encode("utf-8")
         self.running = False
 
-        # Shared Memory & Worker Process
+        # Shared Memory & Worker Process (per-instance unique SHM name <= 17 chars for POSIX/macOS 31-byte shm_open limit)
+        self._shm_name = f"cst_{os.getpid() & 0xFFFF:x}_{secrets.token_hex(4)}"
         self.shm: Optional[shared_memory.SharedMemory] = None
         self.worker_process: Optional[Process] = None
         self.stop_event = Event()
@@ -640,6 +653,7 @@ class DaemonServer:
         self.active_clients_event = Event()
         self._active_clients: set = set()
         self._client_tasks: set = set()
+        self._max_ipc_clients: int = 32
         self._server_sock: Optional[socket.socket] = None
         atexit.register(self._cleanup_shm)
 
@@ -719,14 +733,11 @@ class DaemonServer:
         # 2. Allocate Shared Memory & Spawn Frame Worker
         sock: Optional[socket.socket] = None
         try:
-            try:
-                self.shm = shared_memory.SharedMemory(name=SHM_NAME, create=True, size=SHM_BUFFER_SIZE)
-            except FileExistsError:
-                self.shm = shared_memory.SharedMemory(name=SHM_NAME, create=False)
+            self.shm = shared_memory.SharedMemory(name=self._shm_name, create=True, size=SHM_BUFFER_SIZE)
 
             self.worker_process = Process(
                 target=screen_capture_worker_process,
-                args=(SHM_NAME, self.stop_event, self.ready_event, self.active_clients_event),
+                args=(self._shm_name, self.stop_event, self.ready_event, self.active_clients_event),
                 name="CST_CaptureWorker"
             )
             self.worker_process.start()
@@ -741,6 +752,13 @@ class DaemonServer:
 
             while self.running:
                 client_sock, addr = await loop.sock_accept(sock)
+                if len(self._client_tasks) >= self._max_ipc_clients:
+                    logger.warning("Rejecting IPC peer %s: max concurrent clients (%d) reached.", addr, self._max_ipc_clients)
+                    try:
+                        client_sock.close()
+                    except Exception:
+                        pass
+                    continue
                 logger.info(f"Incoming connection established from {addr}")
                 task = asyncio.create_task(self._handle_client(client_sock, loop))
                 self._client_tasks.add(task)
@@ -775,7 +793,7 @@ class DaemonServer:
             challenge = vault.create_handshake_challenge()
             # 12-byte binary header: [0xC5, 0x71, 0x06, Flags=0, Seq=0, Length]
             header = _FRAME_HEADER_STRUCT.pack(0xC5, 0x71, 0x06, 0x00, 0, len(challenge))
-            await loop.sock_sendall(client_sock, header + challenge)
+            await asyncio.wait_for(loop.sock_sendall(client_sock, header + challenge), timeout=5.0)
 
             # 2. Receive Handshake Response (exact 12-byte header + payload)
             resp_header = await self._recv_exact(loop, client_sock, 12, timeout=3.0)
@@ -804,15 +822,19 @@ class DaemonServer:
                     seq1, frame_len = _SHM_SEQ_LEN_STRUCT.unpack_from(shm.buf, 0)
                     # Only read if seq1 is even (writer not active) and newer than last transmitted frame
                     if seq1 > 0 and (seq1 & 1) == 0 and seq1 != last_sent_frame_seq and 0 < frame_len < SHM_BUFFER_SIZE - 8:
-                        frame_bytes = bytes(shm.buf[8:8 + frame_len])
+                        mv = shm.buf[8:8 + frame_len]
+                        try:
+                            frame_bytes = bytes(mv)
+                        finally:
+                            mv.release()
                         seq2 = _SHM_SEQ_STRUCT.unpack_from(shm.buf, 0)[0]
                         if seq1 == seq2:
                             last_sent_frame_seq = seq1
                             next_seq = vault.tx_seq + 1
                             wire_len = len(frame_bytes) + 28  # 12B nonce + ciphertext + 16B tag
-                            hdr = _FRAME_HEADER_STRUCT.pack(0xC5, 0x71, 0x03, 0x02, next_seq, wire_len)
+                            hdr = _FRAME_HEADER_STRUCT.pack(0xC5, 0x71, 0x03, 0x02, next_seq & 0xFFFFFFFF, wire_len)
                             encrypted_payload, _ = vault.encrypt_frame(frame_bytes, aad=hdr, seq=next_seq)
-                            await loop.sock_sendall(client_sock, hdr + encrypted_payload)
+                            await asyncio.wait_for(loop.sock_sendall(client_sock, hdr + encrypted_payload), timeout=5.0)
 
         except (ConnectionResetError, BrokenPipeError, asyncio.TimeoutError, asyncio.CancelledError):
             logger.info("Client disconnected or timed out.")

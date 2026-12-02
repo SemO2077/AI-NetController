@@ -1,1 +1,2 @@
-export * from './GeminiChatbot';
+export * from './AiCompanionTab';
+export * from './AiCompanionDrawers';

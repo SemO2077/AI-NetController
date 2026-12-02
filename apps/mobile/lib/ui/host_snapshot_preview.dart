@@ -214,11 +214,20 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
 
     _frameSub = client.frameStream.listen((Uint8List bytes) {
       if (!mounted || bytes.isEmpty) return;
+      final DateTime now = DateTime.now();
+      // Throttle passive frameStream preview redraws when the same host is
+      // actively streaming at 60 FPS elsewhere (e.g. tablet split view).
+      if (_previewBytes != null &&
+          !_isRefreshing &&
+          _lastUpdatedAt != null &&
+          now.difference(_lastUpdatedAt!).inMilliseconds < 500) {
+        return;
+      }
       _refreshPulseTimer?.cancel();
       _refreshPulseTimer = null;
       setState(() {
         _previewBytes = bytes;
-        _lastUpdatedAt = DateTime.now();
+        _lastUpdatedAt = now;
         _isRefreshing = false;
       });
       _ageTickNotifier.value++;
@@ -283,10 +292,11 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
   }
 
   void _syncAgeTimer() {
-    _stopAgeTimer();
     if (!widget.isOnline || _lastUpdatedAt == null || !_isAppActive) {
+      _stopAgeTimer();
       return;
     }
+    if (_ageTimer != null && _ageTimer!.isActive) return;
     _ageTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted || _lastUpdatedAt == null) return;
       _ageTickNotifier.value++;

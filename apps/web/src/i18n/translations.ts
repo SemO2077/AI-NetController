@@ -180,18 +180,6 @@ export interface Translations {
   calc_co2_saved: string;
   calc_trees_equivalent: string;
 
-  // Gemini Chatbot
-  chat_welcome: string;
-  chat_fleet_role: string;
-  chat_security_role: string;
-  chat_shell_role: string;
-  chat_placeholder_fleet: string;
-  chat_placeholder_security: string;
-  chat_placeholder_shell: string;
-  chat_clear_confirm: string;
-  chat_stop_gen: string;
-  chat_reasoning: string;
-
   // System Update Modal
   update_title: string;
   update_subtitle: string;
@@ -262,7 +250,7 @@ export const translations: Record<Language, Translations> = {
     // Navigation
     nav_devices: 'Устройства',
     nav_console: 'Конзола',
-    nav_gemini_ai: 'Gemini AI',
+    nav_gemini_ai: 'AI',
     nav_settings: 'Настройки',
     nav_connected: 'Свързан',
     nav_lab: 'Лаборатория',
@@ -438,18 +426,6 @@ export const translations: Record<Language, Translations> = {
     calc_co2_saved: 'Спестен въглероден еквивалент',
     calc_trees_equivalent: 'еквивалент засадени дървета',
 
-    // Gemini Chatbot
-    chat_welcome: 'Здравейте. Аз съм Вашият AI NetController асистент с Gemini AI. Мога да управлявам флот от работни станции, да изпращам Wake-on-LAN пакети и да анализирам телеметрия.',
-    chat_fleet_role: 'Флот',
-    chat_security_role: 'Сигурност',
-    chat_shell_role: 'Shell',
-    chat_placeholder_fleet: 'Попитайте Флот Командира...',
-    chat_placeholder_security: 'Анализ на AI-NET/3.0 протокол...',
-    chat_placeholder_shell: 'Бърза shell команда...',
-    chat_clear_confirm: 'Разговорът е изчистен. С какво мога да съдействам?',
-    chat_stop_gen: 'Спри генерирането',
-    chat_reasoning: 'Gemini анализира...',
-
     // System Update Modal
     update_title: 'ЦЕНТЪР ЗА ОБНОВЯВАНИЯ И МОДЕЛИ',
     update_subtitle: 'Автоматична и ръчна проверка за нови версии на модели и хост демон',
@@ -518,7 +494,7 @@ export const translations: Record<Language, Translations> = {
     // Navigation
     nav_devices: 'Devices',
     nav_console: 'Console',
-    nav_gemini_ai: 'Gemini AI',
+    nav_gemini_ai: 'AI',
     nav_settings: 'Settings',
     nav_connected: 'Live',
     nav_lab: 'Lab',
@@ -693,18 +669,6 @@ export const translations: Record<Language, Translations> = {
     calc_electricity_rate: 'Electricity rate (price per kWh):',
     calc_co2_saved: 'Estimated CO₂ Saved',
     calc_trees_equivalent: 'equivalent mature trees planted',
-
-    // Gemini Chatbot
-    chat_welcome: 'Hello. I am your AI NetController fleet copilot powered by Gemini AI. I can orchestrate workstations, dispatch Wake-on-LAN packets, and inspect telemetry.',
-    chat_fleet_role: 'Fleet',
-    chat_security_role: 'Security',
-    chat_shell_role: 'Shell',
-    chat_placeholder_fleet: 'Ask Fleet Copilot...',
-    chat_placeholder_security: 'Analyze AI-NET/3.0 security...',
-    chat_placeholder_shell: 'Fast shell command...',
-    chat_clear_confirm: 'Conversation cleared. How can I help with the fleet?',
-    chat_stop_gen: 'Stop generation',
-    chat_reasoning: 'Gemini reasoning...',
 
     // System Update Modal
     update_title: 'UPDATE CENTER & AI MODELS',

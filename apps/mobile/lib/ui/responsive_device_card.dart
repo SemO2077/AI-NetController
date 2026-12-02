@@ -130,6 +130,7 @@ class ResponsiveDeviceCard extends StatefulWidget {
   final int wsPort;
   final bool viewOnlyMode;
   final VoidCallback? onOpenTerminal;
+  final VoidCallback? onAskAi;
   final VoidCallback? onSyncClipboard;
   final VoidCallback? onToggleMute;
   final VoidCallback? onLockPc;
@@ -169,6 +170,7 @@ class ResponsiveDeviceCard extends StatefulWidget {
     this.wsPort = 8765,
     this.viewOnlyMode = false,
     this.onOpenTerminal,
+    this.onAskAi,
     this.onSyncClipboard,
     this.onToggleMute,
     this.onLockPc,
@@ -844,6 +846,17 @@ class _ResponsiveDeviceCardState extends State<ResponsiveDeviceCard>
           label: 'Terminal',
           color: palette.secondary,
           onTap: widget.onOpenTerminal!,
+        ),
+      );
+    }
+    if (widget.onAskAi != null) {
+      pills.add(
+        _QuickActionPill(
+          key: ValueKey('device-card-quick-ai-${widget.id}'),
+          icon: Icons.auto_awesome_rounded,
+          label: 'Ask AI',
+          color: palette.primary,
+          onTap: widget.onAskAi!,
         ),
       );
     }

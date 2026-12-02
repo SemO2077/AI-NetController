@@ -169,7 +169,11 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
       'latencyMs',
       'details',
     ];
-    const escapeCsv = (val: unknown) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const escapeCsv = (val: unknown) => {
+      const str = String(val ?? '');
+      const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const rows = filteredEntries.map((e) =>
       [
         e.timestamp,
@@ -213,7 +217,7 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
             port: pkt.port || 9,
           }),
         });
-        const data = await res.json().catch(() => ({} as any));
+        const data = (await res.json().catch(() => ({}))) as { success?: boolean; error?: string };
         const rtt = Math.max(1, Math.round(performance.now() - start));
         const ok = Boolean(res.ok && data?.success);
         wolHistoryStore.addEntry({
@@ -234,7 +238,8 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
             : data?.error || `Грешка HTTP ${res.status} при изпращане на WoL пакет`,
         });
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : undefined;
       wolHistoryStore.addEntry({
         deviceId: entry.deviceId,
         deviceName: entry.deviceName,
@@ -244,8 +249,8 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
         bytesCount: 102,
         status: 'failed',
         source: 'manual',
-        details: err?.message || 'Wake-on-LAN retry failed',
-        detailsBg: err?.message || 'Неуспешен повторен опит за Wake-on-LAN',
+        details: message || 'Wake-on-LAN retry failed',
+        detailsBg: message || 'Неуспешен повторен опит за Wake-on-LAN',
       });
     } finally {
       scheduleTimer(() => setRetryingId((prev) => (prev === entry.id ? null : prev)), 700);

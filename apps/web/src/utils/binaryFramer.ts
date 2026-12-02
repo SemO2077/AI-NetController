@@ -31,6 +31,8 @@ export enum Opcode {
   OP_LLM_STREAM = 0x0B,
   OP_FILE_TRANSFER = 0x0C,
   OP_DISPLAY_ENUM = 0x0D,
+  OP_FRAME_ACK = 0x0E,
+  OP_AI_CONTROL = 0x0F,
   OP_FRAME_SYNC = 0xED,
   OP_ERR = 0xEE,
   OP_ERROR = 0xEE,
@@ -111,8 +113,8 @@ export function packControlFrameFast(opcode: Opcode, sequenceId: number, payload
 
 export function packFrame(opcode: Opcode, sequenceId: number, payload?: Uint8Array, flags = 0x00): ArrayBuffer {
   const payloadLen = payload ? payload.byteLength : 0;
-  if (payloadLen > 0xffffffff) {
-    throw new RangeError('Binary frame payload exceeds uint32 maximum length');
+  if (payloadLen > MAX_PAYLOAD_SIZE) {
+    throw new RangeError(`Binary frame payload (${payloadLen}B) exceeds ${MAX_PAYLOAD_SIZE}B ceiling`);
   }
   const safeSeq = sequenceId >>> 0;
   const totalLength = HEADER_SIZE + payloadLen;

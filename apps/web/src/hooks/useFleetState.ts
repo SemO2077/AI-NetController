@@ -49,6 +49,8 @@ export function useFleetState() {
   const [wolSchedules, setWolSchedules] = useState<WolSchedule[]>(() => loadWolSchedules());
   const wolSchedulesRef = useRef<WolSchedule[]>(wolSchedules);
   wolSchedulesRef.current = wolSchedules;
+  const lastTriggeredScheduleRef = useRef<Map<string, string>>(new Map());
+  const backendScheduleSyncOkRef = useRef<boolean>(false);
 
   // Hydrate WoL schedules from backend scheduler if running behind web control server
   useEffect(() => {
@@ -107,8 +109,9 @@ export function useFleetState() {
     };
   }, []);
 
-  const updateHostTelemetry = useCallback((data: any) => {
-    if (!data) return;
+  const updateHostTelemetry = useCallback((rawData: unknown) => {
+    if (!rawData || typeof rawData !== 'object') return;
+    const data = rawData as Record<string, unknown>;
     const now = Date.now();
     const cutoff = now - 30000;
     const nowLabel = new Date().toLocaleTimeString('en-GB', { hour12: false });
@@ -128,6 +131,10 @@ export function useFleetState() {
         : typeof data.diskUsage === 'string'
           ? data.diskUsage
           : undefined;
+    const reportedCpu =
+      typeof data.cpu_percent === 'number' && Number.isFinite(data.cpu_percent) ? data.cpu_percent : undefined;
+    const reportedRam =
+      typeof data.ram_percent === 'number' && Number.isFinite(data.ram_percent) ? data.ram_percent : undefined;
 
     setHosts((prev) => {
       let matchedAny = false;
@@ -135,9 +142,9 @@ export function useFleetState() {
         const matchesPort = !data.port || !h.port || Number(h.port) === Number(data.port);
         const matchesWsIp = Boolean(reportedIp && h.ip === reportedIp && matchesPort);
         const matchesLocalIp = Boolean(localIp && h.ip === localIp && matchesPort);
-        const matchesHostname = Boolean(data.hostname && h.id === data.hostname && matchesPort);
+        const matchesHostname = Boolean(typeof data.hostname === 'string' && h.id === data.hostname && matchesPort);
         const matchesTarget = Boolean(
-          data.targetId &&
+          typeof data.targetId === 'string' &&
             h.id === data.targetId &&
             (!reportedIp || h.ip === reportedIp || !localIp || h.ip === localIp)
         );
@@ -171,12 +178,12 @@ export function useFleetState() {
             os: normalizedOs ?? h.os,
             isOnline: true,
             lastSeen: nowLabel,
-            cpuUsage: data.cpu_percent ?? h.cpuUsage,
-            ramUsage: data.ram_percent ?? h.ramUsage,
+            cpuUsage: reportedCpu ?? h.cpuUsage,
+            ramUsage: reportedRam ?? h.ramUsage,
             diskUsage: reportedDisk ?? h.diskUsage,
             ping: newPing,
             latencyHistory: updatedHistory,
-            specStatus: data.cpu_percent !== undefined ? 'READY' : h.specStatus,
+            specStatus: reportedCpu !== undefined ? 'READY' : h.specStatus,
           };
         }
         return h;
@@ -507,9 +514,6 @@ export function useFleetState() {
     setHosts((prev) => prev.filter((h) => h.id !== hostId));
     logStore.addLog('SYSTEM_MDNS', hostId, 'warn', `Хост ${hostId} беше премахнат от флота.`);
   }, []);
-
-  const lastTriggeredScheduleRef = useRef<Map<string, string>>(new Map());
-  const backendScheduleSyncOkRef = useRef<boolean>(false);
 
   const updateSchedules = useCallback((s: WolSchedule[]) => {
     setWolSchedules(s);

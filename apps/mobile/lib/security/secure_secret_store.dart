@@ -78,7 +78,7 @@ class SecureSecretStore {
             vaultBoxName,
             encryptionCipher: HiveAesCipher(masterKey),
           );
-        } catch (_) {
+        } on HiveError {
           // Box key mismatch or corruption (e.g. keystore rotated after restore): recreate cleanly.
           try {
             await Hive.deleteBoxFromDisk(vaultBoxName);
@@ -109,6 +109,55 @@ class SecureSecretStore {
 
   static String _tokenKey(String hostId) => 'tok:$hostId';
   static String _certKey(String hostId) => 'fp:$hostId';
+  static String _aiKey(String providerId) => 'ai_key:${providerId.trim().toLowerCase()}';
+
+  Future<void> saveAiApiKey(String providerId, String apiKey) async {
+    final String clean = apiKey.trim();
+    final String key = _aiKey(providerId);
+    if (clean.isEmpty) {
+      _memoryFallback.remove(key);
+    } else {
+      _memoryFallback[key] = clean;
+    }
+    await init();
+    if (_vaultBox != null && _vaultBox!.isOpen) {
+      if (clean.isEmpty) {
+        await _vaultBox!.delete(key);
+      } else {
+        await _vaultBox!.put(key, clean);
+      }
+    }
+  }
+
+  String? getAiApiKey(String providerId) {
+    final String key = _aiKey(providerId);
+    final String? cached = _memoryFallback[key];
+    if (cached != null && cached.isNotEmpty) return cached;
+    final dynamic raw =
+        (_vaultBox != null && _vaultBox!.isOpen) ? _vaultBox!.get(key) : null;
+    if (raw is! String || raw.isEmpty) return null;
+    _memoryFallback[key] = raw;
+    return raw;
+  }
+
+  Future<void> deleteAiApiKey(String providerId) async {
+    await saveAiApiKey(providerId, '');
+  }
+
+  bool hasAiApiKey(String providerId) {
+    final v = getAiApiKey(providerId);
+    return v != null && v.isNotEmpty;
+  }
+
+  String getAiApiKeyHint(String providerId) {
+    final v = getAiApiKey(providerId) ?? '';
+    if (v.isEmpty) return '';
+    if (v.length <= 8) return '••••';
+    if (v.length <= 12) {
+      return '${v.substring(0, 2)}••••${v.substring(v.length - 2)}';
+    }
+    return '${v.substring(0, 4)}••••${v.substring(v.length - 4)}';
+  }
 
   Future<void> saveToken(String hostId, String token) async {
     final String clean = token.trim();
@@ -134,12 +183,11 @@ class SecureSecretStore {
     if (cached != null && cached.isNotEmpty && cached != legacySentinel) {
       return cached;
     }
-    final String? val = (_vaultBox != null && _vaultBox!.isOpen)
-        ? _vaultBox!.get(key) as String?
-        : null;
-    if (val == null || val.isEmpty || val == legacySentinel) return null;
-    _memoryFallback[key] = val;
-    return val;
+    final dynamic raw =
+        (_vaultBox != null && _vaultBox!.isOpen) ? _vaultBox!.get(key) : null;
+    if (raw is! String || raw.isEmpty || raw == legacySentinel) return null;
+    _memoryFallback[key] = raw;
+    return raw;
   }
 
   Future<void> saveCertFingerprint(String hostId, String? fingerprint) async {
@@ -164,12 +212,11 @@ class SecureSecretStore {
     final String key = _certKey(hostId);
     final String? cached = _memoryFallback[key];
     if (cached != null && cached.isNotEmpty) return cached;
-    final String? val = (_vaultBox != null && _vaultBox!.isOpen)
-        ? _vaultBox!.get(key) as String?
-        : null;
-    if (val == null || val.isEmpty) return null;
-    _memoryFallback[key] = val;
-    return val;
+    final dynamic raw =
+        (_vaultBox != null && _vaultBox!.isOpen) ? _vaultBox!.get(key) : null;
+    if (raw is! String || raw.isEmpty) return null;
+    _memoryFallback[key] = raw;
+    return raw;
   }
 
   Future<void> deleteHostSecrets(String hostId) async {
@@ -183,10 +230,11 @@ class SecureSecretStore {
   }
 
   Future<void> clearAll() async {
+    _memoryFallback.clear();
+    await init();
     if (_vaultBox != null && _vaultBox!.isOpen) {
       await _vaultBox!.clear();
     }
-    _memoryFallback.clear();
   }
 
   /// Migrates legacy plaintext `token` values out of unencrypted `ghost_devices`

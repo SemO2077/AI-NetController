@@ -283,7 +283,11 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
       return;
     }
     const headers = ['timestamp', 'category', 'severity', 'source', 'target', 'title', 'detail'];
-    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const esc = (v: unknown) => {
+      const str = String(v ?? '');
+      const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const rows = filteredItems.map((i) =>
       [i.timestamp, i.category, i.severity, i.sourceLabel, i.target, i.title, i.detail ?? '']
         .map(esc)

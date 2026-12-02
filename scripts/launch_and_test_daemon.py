@@ -38,10 +38,13 @@ import secrets
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
+import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+import webbrowser
+from typing import Any, Dict, List, Optional
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 AGENT_DIR = os.path.join(ROOT_DIR, "agent")
@@ -182,18 +185,21 @@ def provision_daemon_config_and_network(
 
     effective_port = int(cfg.get("port", 8765))
     effective_disc_port = int(cfg.get("discovery_port", discovery_port))
+    if not (1 <= effective_port <= 65535) or not (1 <= effective_disc_port <= 65535):
+        raise ValueError(f"Ports out of valid TCP/UDP range (1-65535): ws={effective_port}, discovery={effective_disc_port}")
     pairing_pin = str(cfg.get("pairing_pin", "")).strip()
     pairing_token = str(cfg.get("pairing_token", "")).strip()
-    use_tls = bool(cfg.get("use_tls", False))
+    use_tls = bool(cfg.get("require_tls", False))
 
     print(f"  [OK] Config File       : {daemon_config.get_config_path()}")
     print(f"  [OK] WebSocket Port    : TCP {effective_port} ({'wss://' if use_tls else 'ws://'})")
     print(f"  [OK] UDP Discovery     : UDP {effective_disc_port} (CST_DISCOVER_V1 enabled)")
     print(f"  [OK] 6-Digit Pair PIN  : {pairing_pin}")
-    print(f"  [OK] Shared Secret     : {pairing_token[:8]}...{pairing_token[-6:]} ({len(pairing_token)} chars, DPAPI/ACL protected)")
+    print(f"  [OK] Shared Secret     : <redacted> ({len(pairing_token)} chars, DPAPI/ACL protected)")
 
     try:
         cert_path, _key_path, fp = tls_manager.ensure_tls_certificate()
+        cfg["_tls_fingerprint"] = fp
         print(f"  [OK] ECDSA P-256 TLS   : {cert_path} (SHA-256 FP: {fp[:23]}...)")
     except Exception as e:
         print(f"  [INFO] TLS certificate check notice: {e}")
@@ -212,6 +218,7 @@ def provision_daemon_config_and_network(
                 ["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}"],
                 capture_output=True,
                 text=True,
+                timeout=15,
                 check=False,
             )
             if chk.returncode != 0:
@@ -231,6 +238,7 @@ def provision_daemon_config_and_network(
                     ],
                     capture_output=True,
                     text=True,
+                    timeout=15,
                     check=False,
                 )
                 if add.returncode == 0:
@@ -248,19 +256,30 @@ def provision_daemon_config_and_network(
     ]
     adb_bin = next((c for c in adb_candidates if c and os.path.isfile(c)), "")
     if adb_bin:
-        res = subprocess.run([adb_bin, "devices"], capture_output=True, text=True, check=False)
-        devices = [
-            line.split()[0]
-            for line in (res.stdout or "").splitlines()[1:]
-            if line.strip() and "\tdevice" in line
-        ]
-        if devices:
-            for serial in devices:
-                subprocess.run([adb_bin, "-s", serial, "reverse", f"tcp:{effective_port}", f"tcp:{effective_port}"], check=False)
-                subprocess.run([adb_bin, "-s", serial, "reverse", "tcp:3000", "tcp:3000"], check=False)
-            print(f"  [OK] ADB USB Bridge    : Configured reverse tcp:{effective_port} & tcp:3000 on {', '.join(devices)}")
-        else:
-            print("  [INFO] ADB USB Bridge  : No physical Android device attached via USB (LAN Wi-Fi discovery active).")
+        try:
+            res = subprocess.run([adb_bin, "devices"], capture_output=True, text=True, timeout=15, check=False)
+            devices = [
+                line.split()[0]
+                for line in (res.stdout or "").splitlines()[1:]
+                if line.strip() and "\tdevice" in line
+            ]
+            if devices:
+                for serial in devices:
+                    subprocess.run(
+                        [adb_bin, "-s", serial, "reverse", f"tcp:{effective_port}", f"tcp:{effective_port}"],
+                        timeout=15,
+                        check=False,
+                    )
+                    subprocess.run(
+                        [adb_bin, "-s", serial, "reverse", "tcp:3000", "tcp:3000"],
+                        timeout=15,
+                        check=False,
+                    )
+                print(f"  [OK] ADB USB Bridge    : Configured reverse tcp:{effective_port} & tcp:3000 on {', '.join(devices)}")
+            else:
+                print("  [INFO] ADB USB Bridge  : No physical Android device attached via USB (LAN Wi-Fi discovery active).")
+        except subprocess.TimeoutExpired:
+            print("  [WARN] ADB USB Bridge  : adb timed out; skipping USB reverse setup.")
 
     return cfg
 
@@ -336,7 +355,7 @@ async def verify_live_running_daemon(
        encrypted live JPEG keyframe reception & `OP_PING`/`OP_PONG`).
     """
     import websockets
-    from agent.agent import HEADER_SIZE, OP_AUTH, OP_DISPLAY_ENUM, OP_FRAME, OP_PING, pack_packet, unpack_packet
+    from agent.agent import HEADER_SIZE, OP_AUTH, OP_DISPLAY_ENUM, OP_PING, pack_packet, unpack_packet
     from crypto_vault import (
         CTX_CLIENT_TX,
         CTX_HOST_TX,
@@ -408,9 +427,15 @@ async def verify_live_running_daemon(
         cli_chal = secrets.token_bytes(16)
         await ws.send(pack_packet(OP_AUTH, b"INIT_ECDH_VAULT_M:" + cli_chal, seq=2))
         host_chal_pkt = unpack_packet(await asyncio.wait_for(ws.recv(), timeout=4.0))
-        if not host_chal_pkt or len(host_chal_pkt[5]) < 59:
-            raise RuntimeError("Invalid host ECDH vault response")
+        if not host_chal_pkt or len(host_chal_pkt[5]) != 91:
+            raise RuntimeError("Invalid host ECDH vault response (expected exact 91-byte mutual challenge)")
         chal_59 = host_chal_pkt[5][:59]
+        if chal_59[:11] != PROTOCOL_MAGIC:
+            raise RuntimeError(f"Invalid host ECDH protocol magic: {chal_59[:11]!r}")
+        host_proof = host_chal_pkt[5][59:91]
+        expected_proof = hmac.new(psk, b"CST_HOST_CHAL_M:" + cli_chal + chal_59, hashlib.sha256).digest()
+        if not hmac.compare_digest(host_proof, expected_proof):
+            raise RuntimeError("Host ECDH mutual authentication proof mismatch")
         host_pub = chal_59[11:43]
         host_n2 = chal_59[43:59]
 
@@ -427,6 +452,8 @@ async def verify_live_running_daemon(
             raise RuntimeError(f"ECDH AEAD vault upgrade failed: {ok_vault}")
 
         shared = FallbackCurve25519.compute_shared_secret(cli_priv, host_pub)
+        if len(shared) != 32 or not any(shared):
+            raise RuntimeError("Rejected all-zero RFC 7748 X25519 shared secret")
         salt = cli_n1 + host_n2
         cli_tx_key = hkdf_extract_and_expand(salt, shared, CTX_CLIENT_TX, 32)
         cli_rx_key = hkdf_extract_and_expand(salt, shared, CTX_HOST_TX, 32)
@@ -502,11 +529,21 @@ def _stop_existing_daemons() -> None:
         pass
 
 
+def _open_browser_when_ready(port: int = 3000, url: str = "http://localhost:3000/?setup=1") -> None:
+    """Wait in a background daemon thread for localhost:port to accept TCP, then open the browser."""
+    def _worker() -> None:
+        for _ in range(40):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+                    webbrowser.open(url)
+                    return
+            except OSError:
+                time.sleep(0.5)
+
+    threading.Thread(target=_worker, name="ainet-browser-open", daemon=True).start()
+
+
 def main() -> None:
-    import struct as _struct
-
-    globals()["struct"] = _struct
-
     parser = argparse.ArgumentParser(
         description="AI NetController — Launch Daemon & Execute All Necessary Tests"
     )
@@ -547,7 +584,8 @@ def main() -> None:
     disc_port = int(cfg.get("discovery_port", args.discovery_port))
     pairing_pin = str(cfg.get("pairing_pin", ""))
     pairing_token = str(cfg.get("pairing_token", ""))
-    use_tls = bool(cfg.get("use_tls", False))
+    use_tls = bool(cfg.get("require_tls", False))
+    tls_fp = str(cfg.get("_tls_fingerprint", "") or "")
 
     if not args.skip_unit_tests:
         run_verification_test_suites(
@@ -621,10 +659,18 @@ def main() -> None:
             f"DisplayEnum={probe['display_enum_ok']} [{probe['monitors_count']} monitor(s)])"
         )
 
+        import daemon_config
+
         lan_ips = _detect_lan_ipv4_addresses()
         primary_ip = lan_ips[0]
         scheme = "wss" if use_tls else "ws"
-        deep_link = f"ainet://pair?ip={primary_ip}&port={ws_port}&pin={pairing_pin}&tls={'1' if use_tls else '0'}"
+        deep_link = daemon_config.build_pairing_uri(
+            primary_ip,
+            ws_port,
+            pairing_pin,
+            tls=use_tls,
+            tls_fingerprint=tls_fp,
+        )
 
         _banner("AI NetController — Live Testing & Pairing Dashboard")
         print(f"  Daemon PID           : {daemon_proc.pid} ({'HEADLESS' if use_headless else 'DESKTOP GUI + TRAY'})")
@@ -643,23 +689,7 @@ def main() -> None:
 
         if not args.daemon_only and tools.get("npm"):
             print("\n[*] Starting Web & Phone Controller Server on http://localhost:3000 ...")
-            if IS_WIN:
-                subprocess.Popen(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-WindowStyle",
-                        "Hidden",
-                        "-Command",
-                        (
-                            "for($i=0;$i -lt 40;$i++){"
-                            "try{$c=New-Object System.Net.Sockets.TcpClient('127.0.0.1',3000);"
-                            "$c.Close();Start-Process 'http://localhost:3000/?setup=1';break}"
-                            "catch{Start-Sleep -Milliseconds 500}}"
-                        ),
-                    ],
-                    cwd=ROOT_DIR,
-                )
+            _open_browser_when_ready(port=3000, url="http://localhost:3000/?setup=1")
             subprocess.run([tools["npm"], "run", "dev"], cwd=ROOT_DIR, check=False)
         else:
             print("\n[*] Daemon is running. Press Ctrl+C to stop.")
@@ -667,13 +697,12 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n[*] Stopping AI NetController Daemon...")
     finally:
-        if args.verify_only or daemon_proc.poll() is None:
-            if args.verify_only:
-                daemon_proc.terminate()
-                try:
-                    daemon_proc.wait(timeout=4.0)
-                except subprocess.TimeoutExpired:
-                    daemon_proc.kill()
+        if daemon_proc.poll() is None:
+            daemon_proc.terminate()
+            try:
+                daemon_proc.wait(timeout=4.0)
+            except subprocess.TimeoutExpired:
+                daemon_proc.kill()
 
 
 if __name__ == "__main__":

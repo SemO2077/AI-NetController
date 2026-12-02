@@ -622,6 +622,7 @@ class _GyroMeshGradientPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
     final Rect rect = Offset.zero & size;
 
     // Theme-matched Liquid Glass base background

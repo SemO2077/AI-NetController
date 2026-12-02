@@ -8,33 +8,43 @@ export interface CodeSnippetEntry {
 
 export const CODE_SNIPPETS: CodeSnippetEntry[] = [
   {
-    filename: 'agent/build_exe.bat',
-    language: 'bat',
+    filename: 'scripts/ainet.py (Windows Host Agent Build)',
+    language: 'bash',
     category: 'backend',
-    description: 'Instant Windows Host Agent Builder (Warm-Cache PyInstaller --onedir + Standalone EXE, Zero UPX, Cached Authenticode Sign)',
-    code: `@echo off
-cd /d "%~dp0"
-"..\\.venv\\Scripts\\python.exe" "..\\scripts\\build_release_binaries.py" --exe-only %*
+    description: 'Instant Windows Host Agent Builder (Warm-Cache PyInstaller --onedir + Standalone EXE, Zero UPX, Pure-Python Authenticode Sign)',
+    code: `# Build Windows Host Agent EXE & portable ZIP (or run: npm run build:exe)
+python scripts/ainet.py build --exe
+
+# Sign or package MSIX directly via pure-Python packaging module
+python agent/packaging.py sign dist/AI_NetController_HostAgent/AI_NetController_HostAgent.exe
+python agent/packaging.py msix
 `,
   },
   {
-    filename: 'apps/mobile/build_apk.bat',
-    language: 'bat',
+    filename: 'scripts/ainet.py (Android APK Build)',
+    language: 'bash',
     category: 'crossplatform',
     description: 'Instant Flutter Split-ABI & Universal Release APK Builder (Auto JDK/SDK + Warm Gradle Cache)',
-    code: `@echo off
-cd /d "%~dp0"
-"..\\..\\.venv\\Scripts\\python.exe" "..\\..\\scripts\\build_android_app.py" %*
+    code: `# Build Flutter Release APKs (or run: npm run build:apk)
+python scripts/ainet.py build --apk
+
+# Build + install directly to connected Android device via ADB
+python scripts/ainet.py build --apk --install
 `,
   },
   {
-    filename: 'LAUNCH_AND_TEST.bat',
-    language: 'bat',
+    filename: 'scripts/ainet.py (Launch & Live E2E Test)',
+    language: 'bash',
     category: 'backend',
-    description: 'Unified Daemon Launcher, Firewall/TLS/ADB Provisioner & Live E2E Probe Suite',
-    code: `@echo off
-cd /d "%~dp0"
-".venv\\Scripts\\python.exe" "scripts\\launch_and_test_daemon.py" %*
+    description: 'Unified Cross-Platform Launcher, Firewall/TLS/ADB Provisioner & Live E2E Probe Suite',
+    code: `# Start Host Agent + Web Control Console (or run: npm run dev:all)
+python scripts/ainet.py start
+
+# Run Daemon + unit tests + live encrypted E2E probe (or run: npm run launch:test)
+python scripts/ainet.py test
+
+# Headless CI/CLI E2E verification (or run: npm run verify:daemon)
+python scripts/ainet.py verify
 `,
   },
   {
@@ -78,7 +88,8 @@ seq (uint32), length (uint32 <= 10 MiB), followed by payload bytes.
 
 Opcodes: 0x01 OP_PING, 0x02 OP_TELEMETRY, 0x03 OP_FRAME, 0x04 OP_SHELL, 0x05 OP_HITL,
 0x06 OP_AUTH, 0x07 OP_CLIP, 0x08 OP_INPUT, 0x09 OP_AUDIO, 0x0A OP_VIEWPORT_RESIZE,
-0x0B OP_LLM_STREAM, 0x0C OP_FILE_TRANSFER, 0x0D OP_DISPLAY_ENUM, 0xED OP_FRAME_SYNC, 0xEE OP_ERR.
+0x0B OP_LLM_STREAM, 0x0C OP_FILE_TRANSFER, 0x0D OP_DISPLAY_ENUM, 0x0E OP_FRAME_ACK,
+0x0F OP_AI_CONTROL, 0xED OP_FRAME_SYNC, 0xEE OP_ERR.
 `,
   },
 ];

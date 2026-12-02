@@ -1,8 +1,8 @@
 {
   "name": "ai-netcontroller",
   "private": true,
-  "version": "0.100.0",
-  "description": "AI NetController — Network Workstation Fleet Manager, Wake-on-LAN Orchestrator & Remote Diagnostics (Beta 0.100.00)",
+  "version": "0.110.0",
+  "description": "AI NetController — Network Workstation Fleet Manager, Wake-on-LAN Orchestrator & Remote Diagnostics (Beta 0.110.00)",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -18,17 +18,19 @@
   "type": "module",
   "scripts": {
     "dev": "tsx apps/web/server.ts",
-    "start": "node -e \"const { spawnSync } = require('child_process'); const res = spawnSync(process.execPath, [require.resolve('tsx/cli'), 'apps/web/server.ts'], { stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production' } }); process.exit(res.error ? 1 : (res.status ?? 1));\"",
+    "dev:all": "npm run ainet -- start",
+    "start": "node -e \"const { spawnSync } = require('node:child_process'); const res = spawnSync(process.execPath, [require.resolve('tsx/cli'), 'apps/web/server.ts'], { stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production' } }); process.exit(res.error ? 1 : (res.status ?? 1));\"",
+    "ainet": "node -e \"const fs = require('node:fs'), path = require('node:path'), { spawnSync } = require('node:child_process'); const venvPy = process.platform === 'win32' ? path.join('.venv', 'Scripts', 'python.exe') : path.join('.venv', 'bin', 'python'); const py = fs.existsSync(venvPy) ? venvPy : (process.platform === 'win32' ? 'python' : 'python3'); const res = spawnSync(py, ['scripts/ainet.py', ...process.argv.slice(1)], { stdio: 'inherit' }); process.exit(res.error ? 1 : (res.status ?? 1));\" --",
     "build": "vite build --config apps/web/vite.config.ts apps/web",
-    "build:exe": "node -e \"const fs = require('node:fs'); const path = require('node:path'); const { spawnSync } = require('child_process'); const venvPy = process.platform === 'win32' ? path.join('.venv', 'Scripts', 'python.exe') : path.join('.venv', 'bin', 'python'); const py = fs.existsSync(venvPy) ? venvPy : (process.platform === 'win32' ? 'python' : 'python3'); const res = spawnSync(py, ['scripts/build_release_binaries.py', '--exe-only'], { stdio: 'inherit' }); process.exit(res.error ? 1 : (res.status ?? 1));\"",
-    "build:apk": "node -e \"const fs = require('node:fs'); const path = require('node:path'); const { spawnSync } = require('child_process'); const venvPy = process.platform === 'win32' ? path.join('.venv', 'Scripts', 'python.exe') : path.join('.venv', 'bin', 'python'); const py = fs.existsSync(venvPy) ? venvPy : (process.platform === 'win32' ? 'python' : 'python3'); const res = spawnSync(py, ['scripts/build_android_app.py'], { stdio: 'inherit' }); process.exit(res.error ? 1 : (res.status ?? 1));\"",
-    "build:releases": "node -e \"const fs = require('node:fs'); const path = require('node:path'); const { spawnSync } = require('child_process'); const venvPy = process.platform === 'win32' ? path.join('.venv', 'Scripts', 'python.exe') : path.join('.venv', 'bin', 'python'); const py = fs.existsSync(venvPy) ? venvPy : (process.platform === 'win32' ? 'python' : 'python3'); const res = spawnSync(py, ['scripts/build_release_binaries.py'], { stdio: 'inherit' }); process.exit(res.error ? 1 : (res.status ?? 1));\"",
-    "launch:test": "node -e \"const fs = require('node:fs'); const path = require('node:path'); const { spawnSync } = require('child_process'); const venvPy = process.platform === 'win32' ? path.join('.venv', 'Scripts', 'python.exe') : path.join('.venv', 'bin', 'python'); const py = fs.existsSync(venvPy) ? venvPy : (process.platform === 'win32' ? 'python' : 'python3'); const res = spawnSync(py, ['scripts/launch_and_test_daemon.py'], { stdio: 'inherit' }); process.exit(res.error ? 1 : (res.status ?? 1));\"",
-    "verify:daemon": "node -e \"const fs = require('node:fs'); const path = require('node:path'); const { spawnSync } = require('child_process'); const venvPy = process.platform === 'win32' ? path.join('.venv', 'Scripts', 'python.exe') : path.join('.venv', 'bin', 'python'); const py = fs.existsSync(venvPy) ? venvPy : (process.platform === 'win32' ? 'python' : 'python3'); const res = spawnSync(py, ['scripts/launch_and_test_daemon.py', '--verify-only'], { stdio: 'inherit' }); process.exit(res.error ? 1 : (res.status ?? 1));\"",
+    "build:exe": "npm run ainet -- build --exe",
+    "build:apk": "npm run ainet -- build --apk",
+    "build:releases": "npm run ainet -- build --all",
+    "launch:test": "npm run ainet -- test",
+    "verify:daemon": "npm run ainet -- verify",
     "preview": "vite preview --config apps/web/vite.config.ts apps/web",
     "clean": "node -e \"require('node:fs').rmSync('apps/web/dist', { recursive: true, force: true })\"",
     "lint": "tsc --noEmit -p apps/web/tsconfig.json",
-    "test": "tsx apps/web/src/tests/verifyPillars.ts && tsx apps/web/src/tests/stressTest.ts && tsx apps/web/src/tests/verifyCryptoAndSecurity.ts"
+    "test": "tsx apps/web/src/tests/verifyPillars.ts && tsx apps/web/src/tests/stressTest.ts && tsx apps/web/src/tests/verifyCryptoAndSecurity.ts && tsx apps/web/src/tests/verifyAiCompanion.ts"
   },
   "dependencies": {
     "@google/genai": "^3.3.0",
@@ -55,8 +57,6 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
-    "autoprefixer": "^10.6.2",
-    "esbuild": "^0.28.2",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"

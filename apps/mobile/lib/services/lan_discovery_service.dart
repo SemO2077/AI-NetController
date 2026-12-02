@@ -56,12 +56,11 @@ class LanDiscoveryService {
   static const int defaultUdpPort = 8766;
   static const int _maxPayloadBytes = 4096;
   static const int _maxFieldLength = 128;
+  static final RegExp _ctrlCharRe = RegExp(r'[\x00-\x1F\x7F]');
 
   static String _sanitizeText(Object? raw, {required String fallback}) {
     if (raw is! String) return fallback;
-    final cleaned = raw
-        .replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '')
-        .trim();
+    final cleaned = raw.replaceAll(_ctrlCharRe, '').trim();
     if (cleaned.isEmpty) return fallback;
     if (cleaned.length <= _maxFieldLength) return cleaned;
     return cleaned.substring(0, _maxFieldLength);

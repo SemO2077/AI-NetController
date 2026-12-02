@@ -15,6 +15,7 @@ import secrets
 import hashlib
 import ctypes
 import threading
+import time
 from typing import Tuple, Optional, Union, Any
 
 # Try hardware-accelerated cryptography primitives; fallback to pure-Python
@@ -55,10 +56,19 @@ def scrub_memory(buf: Union[bytearray, memoryview, bytes, ctypes.Array]):
     cold-boot, memory-dump, and heap-inspection attacks.
     """
     if isinstance(buf, bytearray):
-        for i in range(len(buf)):
-            buf[i] = 0
+        n = len(buf)
+        if n > 0:
+            try:
+                ctypes.memset(ctypes.addressof((ctypes.c_char * n).from_buffer(buf)), 0, n)
+            except Exception:
+                buf[:] = bytes(n)
     elif isinstance(buf, memoryview) and not buf.readonly:
-        buf[:len(buf)] = b'\x00' * len(buf)
+        n = buf.nbytes
+        if n > 0:
+            try:
+                ctypes.memset(ctypes.addressof((ctypes.c_char * n).from_buffer(buf)), 0, n)
+            except Exception:
+                buf[:len(buf)] = b'\x00' * len(buf)
     elif isinstance(buf, ctypes.Array):
         ctypes.memset(ctypes.addressof(buf), 0, ctypes.sizeof(buf))
 
@@ -83,7 +93,7 @@ class SlidingWindowReplayProtector:
 
     def check(self, seq: int) -> bool:
         """Validates sequence without updating window state (prevents DoS before MAC auth)."""
-        if seq <= 0:
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0 or seq > _MAX_U64:
             return False
         if not self.initialized:
             return True
@@ -106,7 +116,7 @@ class SlidingWindowReplayProtector:
         Returns True if sequence is fresh and valid; False if replay/too old.
         Rejects seq <= 0 as invalid (sequence numbers must be positive).
         """
-        if seq <= 0:
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0 or seq > _MAX_U64:
             return False
 
         if not self.initialized:
@@ -211,44 +221,83 @@ class FallbackCurve25519:
 
     @staticmethod
     def compute_shared_secret(priv: bytes, peer_pub: bytes) -> bytes:
-        k = _clamp_scalar(priv)
-        u = int.from_bytes(peer_pub, 'little')
+        if not isinstance(priv, (bytes, bytearray)) or len(priv) != KEY_SIZE:
+            raise ValueError("X25519 private key must be exactly 32 bytes.")
+        if not isinstance(peer_pub, (bytes, bytearray)) or len(peer_pub) != KEY_SIZE:
+            raise ValueError("X25519 peer public key must be exactly 32 bytes.")
+        k = _clamp_scalar(bytes(priv))
+        u = int.from_bytes(bytes(peer_pub), 'little')
         shared_int = _x25519_eval(k, u)
         return shared_int.to_bytes(32, 'little')
 
 # ------------------------------------------------------------------------------
 # Pure-Python RFC 8439 ChaCha20-Poly1305 Engine
 # ------------------------------------------------------------------------------
-def _rotl32(v: int, c: int) -> int:
-    return ((v << c) & 0xFFFFFFFF) | (v >> (32 - c))
+_STRUCT_8I = struct.Struct("<8I")
+_STRUCT_3I = struct.Struct("<3I")
+_STRUCT_16I = struct.Struct("<16I")
 
-def _chacha_quarter_round(x: list, a: int, b: int, c: int, d: int):
-    x[a] = (x[a] + x[b]) & 0xFFFFFFFF; x[d] = _rotl32(x[d] ^ x[a], 16)
-    x[c] = (x[c] + x[d]) & 0xFFFFFFFF; x[b] = _rotl32(x[b] ^ x[c], 12)
-    x[a] = (x[a] + x[b]) & 0xFFFFFFFF; x[d] = _rotl32(x[d] ^ x[a], 8)
-    x[c] = (x[c] + x[d]) & 0xFFFFFFFF; x[b] = _rotl32(x[b] ^ x[c], 7)
 
 def _chacha20_block(key: bytes, counter: int, nonce: bytes) -> bytes:
-    constants = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
-    k = list(struct.unpack("<8I", key))
-    n = list(struct.unpack("<3I", nonce))
-    state = constants + k + [counter] + n
-    working = list(state)
+    s0, s1, s2, s3 = 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574
+    s4, s5, s6, s7, s8, s9, s10, s11 = _STRUCT_8I.unpack(key)
+    s12 = counter & 0xFFFFFFFF
+    s13, s14, s15 = _STRUCT_3I.unpack(nonce)
+
+    x0, x1, x2, x3 = s0, s1, s2, s3
+    x4, x5, x6, x7 = s4, s5, s6, s7
+    x8, x9, x10, x11 = s8, s9, s10, s11
+    x12, x13, x14, x15 = s12, s13, s14, s15
+
     for _ in range(10):
-        # Column round
-        _chacha_quarter_round(working, 0, 4, 8, 12)
-        _chacha_quarter_round(working, 1, 5, 9, 13)
-        _chacha_quarter_round(working, 2, 6, 10, 14)
-        _chacha_quarter_round(working, 3, 7, 11, 15)
-        # Diagonal round
-        _chacha_quarter_round(working, 0, 5, 10, 15)
-        _chacha_quarter_round(working, 1, 6, 11, 12)
-        _chacha_quarter_round(working, 2, 7, 8, 13)
-        _chacha_quarter_round(working, 3, 4, 9, 14)
-    out = bytearray(64)
-    for i in range(16):
-        struct.pack_into("<I", out, i * 4, (working[i] + state[i]) & 0xFFFFFFFF)
-    return bytes(out)
+        # Column rounds
+        x0 = (x0 + x4) & 0xFFFFFFFF; d = x12 ^ x0; x12 = ((d << 16) & 0xFFFFFFFF) | (d >> 16)
+        x8 = (x8 + x12) & 0xFFFFFFFF; b = x4 ^ x8; x4 = ((b << 12) & 0xFFFFFFFF) | (b >> 20)
+        x0 = (x0 + x4) & 0xFFFFFFFF; d = x12 ^ x0; x12 = ((d << 8) & 0xFFFFFFFF) | (d >> 24)
+        x8 = (x8 + x12) & 0xFFFFFFFF; b = x4 ^ x8; x4 = ((b << 7) & 0xFFFFFFFF) | (b >> 25)
+
+        x1 = (x1 + x5) & 0xFFFFFFFF; d = x13 ^ x1; x13 = ((d << 16) & 0xFFFFFFFF) | (d >> 16)
+        x9 = (x9 + x13) & 0xFFFFFFFF; b = x5 ^ x9; x5 = ((b << 12) & 0xFFFFFFFF) | (b >> 20)
+        x1 = (x1 + x5) & 0xFFFFFFFF; d = x13 ^ x1; x13 = ((d << 8) & 0xFFFFFFFF) | (d >> 24)
+        x9 = (x9 + x13) & 0xFFFFFFFF; b = x5 ^ x9; x5 = ((b << 7) & 0xFFFFFFFF) | (b >> 25)
+
+        x2 = (x2 + x6) & 0xFFFFFFFF; d = x14 ^ x2; x14 = ((d << 16) & 0xFFFFFFFF) | (d >> 16)
+        x10 = (x10 + x14) & 0xFFFFFFFF; b = x6 ^ x10; x6 = ((b << 12) & 0xFFFFFFFF) | (b >> 20)
+        x2 = (x2 + x6) & 0xFFFFFFFF; d = x14 ^ x2; x14 = ((d << 8) & 0xFFFFFFFF) | (d >> 24)
+        x10 = (x10 + x14) & 0xFFFFFFFF; b = x6 ^ x10; x6 = ((b << 7) & 0xFFFFFFFF) | (b >> 25)
+
+        x3 = (x3 + x7) & 0xFFFFFFFF; d = x15 ^ x3; x15 = ((d << 16) & 0xFFFFFFFF) | (d >> 16)
+        x11 = (x11 + x15) & 0xFFFFFFFF; b = x7 ^ x11; x7 = ((b << 12) & 0xFFFFFFFF) | (b >> 20)
+        x3 = (x3 + x7) & 0xFFFFFFFF; d = x15 ^ x3; x15 = ((d << 8) & 0xFFFFFFFF) | (d >> 24)
+        x11 = (x11 + x15) & 0xFFFFFFFF; b = x7 ^ x11; x7 = ((b << 7) & 0xFFFFFFFF) | (b >> 25)
+
+        # Diagonal rounds
+        x0 = (x0 + x5) & 0xFFFFFFFF; d = x15 ^ x0; x15 = ((d << 16) & 0xFFFFFFFF) | (d >> 16)
+        x10 = (x10 + x15) & 0xFFFFFFFF; b = x5 ^ x10; x5 = ((b << 12) & 0xFFFFFFFF) | (b >> 20)
+        x0 = (x0 + x5) & 0xFFFFFFFF; d = x15 ^ x0; x15 = ((d << 8) & 0xFFFFFFFF) | (d >> 24)
+        x10 = (x10 + x15) & 0xFFFFFFFF; b = x5 ^ x10; x5 = ((b << 7) & 0xFFFFFFFF) | (b >> 25)
+
+        x1 = (x1 + x6) & 0xFFFFFFFF; d = x12 ^ x1; x12 = ((d << 16) & 0xFFFFFFFF) | (d >> 16)
+        x11 = (x11 + x12) & 0xFFFFFFFF; b = x6 ^ x11; x6 = ((b << 12) & 0xFFFFFFFF) | (b >> 20)
+        x1 = (x1 + x6) & 0xFFFFFFFF; d = x12 ^ x1; x12 = ((d << 8) & 0xFFFFFFFF) | (d >> 24)
+        x11 = (x11 + x12) & 0xFFFFFFFF; b = x6 ^ x11; x6 = ((b << 7) & 0xFFFFFFFF) | (b >> 25)
+
+        x2 = (x2 + x7) & 0xFFFFFFFF; d = x13 ^ x2; x13 = ((d << 16) & 0xFFFFFFFF) | (d >> 16)
+        x8 = (x8 + x13) & 0xFFFFFFFF; b = x7 ^ x8; x7 = ((b << 12) & 0xFFFFFFFF) | (b >> 20)
+        x2 = (x2 + x7) & 0xFFFFFFFF; d = x13 ^ x2; x13 = ((d << 8) & 0xFFFFFFFF) | (d >> 24)
+        x8 = (x8 + x13) & 0xFFFFFFFF; b = x7 ^ x8; x7 = ((b << 7) & 0xFFFFFFFF) | (b >> 25)
+
+        x3 = (x3 + x4) & 0xFFFFFFFF; d = x14 ^ x3; x14 = ((d << 16) & 0xFFFFFFFF) | (d >> 16)
+        x9 = (x9 + x14) & 0xFFFFFFFF; b = x4 ^ x9; x4 = ((b << 12) & 0xFFFFFFFF) | (b >> 20)
+        x3 = (x3 + x4) & 0xFFFFFFFF; d = x14 ^ x3; x14 = ((d << 8) & 0xFFFFFFFF) | (d >> 24)
+        x9 = (x9 + x14) & 0xFFFFFFFF; b = x4 ^ x9; x4 = ((b << 7) & 0xFFFFFFFF) | (b >> 25)
+
+    return _STRUCT_16I.pack(
+        (x0 + s0) & 0xFFFFFFFF, (x1 + s1) & 0xFFFFFFFF, (x2 + s2) & 0xFFFFFFFF, (x3 + s3) & 0xFFFFFFFF,
+        (x4 + s4) & 0xFFFFFFFF, (x5 + s5) & 0xFFFFFFFF, (x6 + s6) & 0xFFFFFFFF, (x7 + s7) & 0xFFFFFFFF,
+        (x8 + s8) & 0xFFFFFFFF, (x9 + s9) & 0xFFFFFFFF, (x10 + s10) & 0xFFFFFFFF, (x11 + s11) & 0xFFFFFFFF,
+        (x12 + s12) & 0xFFFFFFFF, (x13 + s13) & 0xFFFFFFFF, (x14 + s14) & 0xFFFFFFFF, (x15 + s15) & 0xFFFFFFFF,
+    )
 
 def _chacha20_stream(key: bytes, nonce: bytes, initial_counter: int, length: int) -> bytes:
     blocks = []
@@ -288,6 +337,10 @@ class FallbackChaCha20Poly1305:
 
     @staticmethod
     def encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes = b"") -> bytes:
+        if len(key) != KEY_SIZE:
+            raise ValueError(f"ChaCha20-Poly1305 key must be {KEY_SIZE} bytes.")
+        if len(nonce) != NONCE_SIZE:
+            raise ValueError(f"ChaCha20-Poly1305 nonce must be {NONCE_SIZE} bytes.")
         poly_key_block = _chacha20_block(key, 0, nonce)
         poly_key = poly_key_block[:32]
         stream = _chacha20_stream(key, nonce, 1, len(plaintext))
@@ -307,7 +360,7 @@ class FallbackChaCha20Poly1305:
 
     @staticmethod
     def decrypt(key: bytes, nonce: bytes, ciphertext_and_tag: bytes, aad: bytes = b"") -> Optional[bytes]:
-        if len(ciphertext_and_tag) < 16:
+        if len(key) != KEY_SIZE or len(nonce) != NONCE_SIZE or len(ciphertext_and_tag) < 16:
             return None
         ciphertext = ciphertext_and_tag[:-16]
         expected_tag = ciphertext_and_tag[-16:]
@@ -355,10 +408,13 @@ class HostCryptoVault:
     Host-side authenticated zero-trust session engine.
     Manages twin directional keys (TX/RX) and sliding anti-replay window.
     """
+    _HANDSHAKE_TTL_SEC = 120.0
+
     def __init__(self, psk_secret: bytes):
         if not psk_secret or len(psk_secret) == 0:
             raise ValueError("Pre-shared key (PSK) must not be empty.")
         self._lock = threading.RLock()
+        self._created_mono = time.monotonic()
         self.psk: Optional[bytearray] = bytearray(psk_secret)
         self.k_send: Optional[bytearray] = None
         self.k_recv: Optional[bytearray] = None
@@ -405,8 +461,11 @@ class HostCryptoVault:
         with self._lock:
             if self._closed or self.is_established or not self.psk:
                 return False
-            if len(client_payload) != 80:
+            if (time.monotonic() - self._created_mono) > self._HANDSHAKE_TTL_SEC:
                 return False
+            if not isinstance(client_payload, (bytes, bytearray)) or len(client_payload) != 80:
+                return False
+            client_payload = bytes(client_payload)
 
             client_pub = client_payload[:32]
             client_n1 = client_payload[32:48]

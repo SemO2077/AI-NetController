@@ -34,7 +34,7 @@ class NetworkValidators {
   static String? normalizeMac(String raw) {
     final hex = raw.replaceAll(_hexOnlyRe, '').toUpperCase();
     if (hex.length != 12) return null;
-    if (hex == '000000000000') return null;
+    if (hex == '000000000000' || hex == 'FFFFFFFFFFFF') return null;
     final parts = <String>[];
     for (int i = 0; i < 12; i += 2) {
       parts.add(hex.substring(i, i + 2));
@@ -43,8 +43,10 @@ class NetworkValidators {
   }
 
   static Uint8List? parseMacBytes(String raw) {
-    final hex = raw.replaceAll(_hexOnlyRe, '');
-    if (hex.length != 12 || hex == '000000000000') return null;
+    final hex = raw.replaceAll(_hexOnlyRe, '').toUpperCase();
+    if (hex.length != 12 || hex == '000000000000' || hex == 'FFFFFFFFFFFF') {
+      return null;
+    }
     final bytes = Uint8List(6);
     for (int i = 0; i < 6; i++) {
       bytes[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
@@ -74,7 +76,7 @@ class NetworkValidators {
   }
 
   static final RegExp _encodedCmdRegex = RegExp(
-    r'-(?:enc(?:odedcommand)?|ec|e)\s+([a-z0-9+/=]{8,})',
+    r'-(?:enc(?:odedcommand)?|ec|e)(?:\s+|=)([a-z0-9+/=]{8,})',
     caseSensitive: false,
   );
 
@@ -88,11 +90,17 @@ class NetworkValidators {
       reason: 'Bulk Windows file or directory deletion detected',
     ),
     (
-      pattern: RegExp(r'\b(format|mkfs|diskpart|dd\s+if=|fdisk|bcdedit)\b'),
-      reason: 'Disk partitioning or formatting utility detected',
+      pattern: RegExp(r'\b(remove-item|ri)\b.*(-recurse|-r\b|-force|-fo\b)'),
+      reason: 'Recursive PowerShell deletion detected',
     ),
     (
-      pattern: RegExp(r'\b(shutdown|reboot|poweroff|halt|init\s+0)\b'),
+      pattern: RegExp(
+        r'\b(format|mkfs|diskpart|dd\s+if=|fdisk|bcdedit|vssadmin\s+delete\s+shadows|wmic\s+shadowcopy\s+delete|wbadmin\s+delete)\b',
+      ),
+      reason: 'Disk partitioning, formatting, or shadow-copy destruction detected',
+    ),
+    (
+      pattern: RegExp(r'\b(shutdown|reboot|poweroff|halt|init\s+0|restart-computer|stop-computer)\b'),
       reason: 'Host shutdown or reboot command detected',
     ),
     (
@@ -100,11 +108,15 @@ class NetworkValidators {
       reason: 'Forced process termination command detected',
     ),
     (
-      pattern: RegExp(r'\b(reg\s+delete|net\s+user|netsh\s+advfirewall|iptables\s+-f|ufw\s+disable)\b'),
-      reason: 'Security policy or account modification detected',
+      pattern: RegExp(
+        r'(?:\b(?:reg\s+delete|net\s+user|net\s+localgroup\s+administrators|sc\s+delete|netsh\s+advfirewall|iptables\s+-f|ufw\s+disable)\b|\bchmod\s+(?:-[a-z]*r[a-z]*\s+)?777\s+/)',
+      ),
+      reason: 'Security policy, service, or account modification detected',
     ),
     (
-      pattern: RegExp(r'(powershell.*-enc|iex\s*\(|invoke-expression|curl.*\|\s*(sh|bash))'),
+      pattern: RegExp(
+        r'(powershell.*-(?:enc(?:odedcommand)?|ec|e)(?:\s+|=)|iex\s*\(|invoke-expression|(?:curl|wget).*\|\s*(?:sh|bash)|(?:irm|invoke-restmethod|invoke-webrequest|iwr).*\|\s*iex|certutil.*-urlcache)',
+      ),
       reason: 'Encoded or piped remote code execution pattern detected',
     ),
   ];

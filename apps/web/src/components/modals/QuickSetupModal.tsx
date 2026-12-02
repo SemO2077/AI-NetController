@@ -24,6 +24,14 @@ import { triggerHapticFeedback } from '../../services/hapticService';
 import { buildHostWsUri } from '../../services/securityService';
 import { copyToClipboard } from '../../utils/clipboard';
 import { SPRING_BUBBLY, SPRING_POP, MODAL_BUBBLE_VARIANTS } from '../../utils/springPhysics';
+import { useUIStore } from '../../store/uiStore';
+import {
+  APP_VERSION_TAG,
+  WIN_EXE_FILENAME,
+  WIN_EXE_URL,
+  APK_ARM64_URL,
+  APK_ARM64_FILENAME,
+} from '../../constants/version';
 
 interface SetupInfo {
   hostname: string;
@@ -328,17 +336,30 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                triggerHapticFeedback('light');
-                onClose();
-              }}
-              className="w-10 h-10 min-w-[40px] min-h-[40px] rounded-full liquid-control-pill flex items-center justify-center ink-secondary hover:ink-primary transition cursor-pointer shrink-0"
-              aria-label={isBg ? 'Затвори' : 'Close'}
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHapticFeedback('light');
+                  useUIStore.getState().openModal('onboarding');
+                }}
+                className="min-h-[36px] px-3 py-1.5 rounded-full liquid-control-pill text-xs font-display font-bold text-[var(--theme-accent)] flex items-center gap-1.5 transition cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{isBg ? 'Водач / Тур' : 'Guided Tour'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHapticFeedback('light');
+                  onClose();
+                }}
+                className="w-10 h-10 min-w-[40px] min-h-[40px] rounded-full liquid-control-pill flex items-center justify-center ink-secondary hover:ink-primary transition cursor-pointer shrink-0"
+                aria-label={isBg ? 'Затвори' : 'Close'}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           {/* Interactive 3-Step Readiness Stepper + View Filter Bar */}
@@ -522,62 +543,61 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                       </span>
                     </div>
 
-                    {/* Option A: Auto-Setup Launcher (.BAT) */}
-                    <div className="p-3.5 rounded-2xl liquid-terminal-entry border border-[var(--theme-accent)]/30 space-y-2.5">
+                    {/* Option A: Standalone Windows .EXE (Easiest for new users) */}
+                    <div className="p-3.5 rounded-2xl liquid-terminal-entry border border-[var(--theme-accent)]/35 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-display font-bold ink-primary">
                           {isBg
-                            ? 'Вариант А (Препоръчан): Авто-стартер (.BAT)'
-                            : 'Option A (Recommended): Auto-Setup (.BAT)'}
+                            ? 'Вариант А (Препоръчан): Самостоятелен Windows .EXE'
+                            : 'Option A (Recommended): Standalone Windows .EXE'}
                         </span>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 shrink-0">
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
+                          {APP_VERSION_TAG}
+                        </span>
+                      </div>
+                      <p className="text-[11px] ink-secondary leading-snug">
+                        {isBg
+                          ? 'Не изисква инсталиран Python. Двоен клик на компютъра и въведете 6-цифрения PIN.'
+                          : 'Zero Python required. Double-click on your Windows 10/11 PC and use its 6-digit PIN or QR.'}
+                      </p>
+                      <a
+                        href={setupInfo?.exeDownloadUrl || WIN_EXE_URL}
+                        download={WIN_EXE_FILENAME}
+                        onClick={() => triggerHapticFeedback('medium')}
+                        className="inline-flex min-h-[40px] px-4 py-2 rounded-full liquid-hero-btn preserve-white font-display font-bold text-xs items-center gap-2 transition cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>{WIN_EXE_FILENAME}</span>
+                      </a>
+                    </div>
+
+                    {/* Option B: Auto-Setup Launcher (.BAT) */}
+                    <div className="p-3.5 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-display font-bold ink-primary">
+                          {isBg
+                            ? 'Вариант Б: Авто-стартер от изходен код (.BAT)'
+                            : 'Option B: Source Auto-Setup (.BAT)'}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
                           Auto-Firewall
                         </span>
                       </div>
                       <p className="text-[11px] ink-secondary leading-snug">
                         {isBg
                           ? 'Проверява зависимостите, отваря порт 8765 в Windows Firewall и пуска PC демона + уеб сървъра.'
-                          : 'Checks dependencies, opens Windows Firewall port 8765, and starts the PC Daemon GUI + Web Server.'}
+                          : 'Checks Python dependencies, opens Windows Firewall port 8765, and starts the PC Daemon GUI + Web Server.'}
                       </p>
                       <a
                         href="/api/setup/windows-launcher"
                         download="AI_NetController_PC_Setup.bat"
                         onClick={() => triggerHapticFeedback('medium')}
-                        className="inline-flex min-h-[40px] px-4 py-2 rounded-full liquid-hero-btn preserve-white font-display font-bold text-xs items-center gap-2 transition cursor-pointer"
-                      >
-                        <Download className="w-4 h-4" />
-                        <span>
-                          {isBg ? 'Изтегли PC Setup Launcher (.BAT)' : 'Download PC Setup Launcher (.BAT)'}
-                        </span>
-                      </a>
-                    </div>
-
-                    {/* Option B: Standalone Windows .EXE */}
-                    <div className="p-3.5 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] space-y-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-display font-bold ink-primary">
-                          {isBg
-                            ? 'Вариант Б: Самостоятелен Windows .EXE'
-                            : 'Option B: Standalone Windows .EXE'}
-                        </span>
-                        <span className="text-[10px] font-mono ink-muted">v0.100.0</span>
-                      </div>
-                      <p className="text-[11px] ink-secondary leading-snug">
-                        {isBg
-                          ? 'Готов компилиран изпълним файл за Windows 10/11 (AV-Safe без UPX компресия).'
-                          : 'Pre-compiled Windows 10/11 binary built with AV-Safe directory mode (no UPX packer).'}
-                      </p>
-                      <a
-                        href={
-                          setupInfo?.exeDownloadUrl ||
-                          '/releases/v0.100.0/AI_NetController_HostAgent_v0.100.0_win64.exe'
-                        }
-                        download="AI_NetController_HostAgent_v0.100.0_win64.exe"
-                        onClick={() => triggerHapticFeedback('medium')}
                         className="inline-flex min-h-[40px] px-4 py-2 rounded-full liquid-control-pill ink-primary font-display font-semibold text-xs items-center gap-2 transition cursor-pointer"
                       >
                         <Download className="w-4 h-4 text-emerald-500" />
-                        <span>AI_NetController_HostAgent_v0.100.0_win64.exe</span>
+                        <span>
+                          {isBg ? 'Изтегли PC Setup Launcher (.BAT)' : 'Download PC Setup Launcher (.BAT)'}
+                        </span>
                       </a>
                     </div>
 
@@ -588,12 +608,12 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                           {isBg ? 'Или стартирайте от папката на проекта:' : 'Or run inside the project folder:'}
                         </div>
                         <code className="text-xs font-mono font-semibold text-[var(--theme-accent)] truncate block mt-0.5">
-                          START_HERE_WINDOWS.bat
+                          python scripts/ainet.py start
                         </code>
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleCopy('START_HERE_WINDOWS.bat', 'cmd')}
+                        onClick={() => handleCopy('python scripts/ainet.py start', 'cmd')}
                         className="min-h-[36px] px-3 rounded-full liquid-control-pill text-xs font-display font-semibold ink-primary flex items-center gap-1.5 cursor-pointer shrink-0"
                       >
                         {copiedField === 'cmd' ? (
@@ -792,11 +812,8 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                       </button>
 
                       <a
-                        href={
-                          setupInfo?.apkDownloadUrl ||
-                          '/releases/v0.100.0/AI_NetController_v0.100.0_arm64-v8a.apk'
-                        }
-                        download="AI_NetController_v0.100.0_arm64-v8a.apk"
+                        href={setupInfo?.apkDownloadUrl || APK_ARM64_URL}
+                        download={APK_ARM64_FILENAME}
                         onClick={() => triggerHapticFeedback('medium')}
                         className="min-h-[42px] px-3.5 py-2 rounded-full liquid-control-pill ink-primary font-display font-semibold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
                       >

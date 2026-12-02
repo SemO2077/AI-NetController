@@ -66,7 +66,7 @@ class TestInstallerAndBranding(unittest.TestCase):
         self.assertEqual(APP_NAME, "AI NetController")
         self.assertIn("AI NetController", APP_DESCRIPTION)
         self.assertEqual(APP_PUBLISHER, "AI NetController")
-        self.assertEqual(APP_VERSION, "0.100.0")
+        self.assertEqual(APP_VERSION, "0.110.0")
 
     def test_03_installer_path_security_checks(self):
         """Verify installer rejects illegal paths, traversal, null bytes, and critical Windows dirs."""
@@ -233,6 +233,25 @@ class TestInstallerAndBranding(unittest.TestCase):
                 self.assertFalse(cfg["file_transfer_enabled"])
                 self.assertFalse(cfg["audio_control_enabled"])
                 self.assertFalse(cfg["ollama_bridge_enabled"])
+
+    def test_05_release_0110_app_id_and_pairing_uri(self):
+        """Verify 0.110.0 AppUserModelID constant and pairing URI builder without GUI display."""
+        icon_src_path = os.path.join(_AGENT_DIR, "icon_assets.py")
+        with open(icon_src_path, "r", encoding="utf-8") as fh:
+            icon_src = fh.read()
+        self.assertIn("AINetController.HostAgent.Daemon.0.110", icon_src)
+        self.assertNotIn("AINetController.HostAgent.Daemon.0.100", icon_src)
+
+        from daemon_config import build_pairing_uri
+        uri = build_pairing_uri(
+            host_ip="192.168.1.42",
+            port=8765,
+            pin="123456",
+        )
+        self.assertTrue(uri.startswith("ainet://pair?"))
+        self.assertIn("host=192.168.1.42", uri)
+        self.assertIn("port=8765", uri)
+        self.assertIn("pin=123456", uri)
 
 
 if __name__ == "__main__":

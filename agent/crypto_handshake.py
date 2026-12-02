@@ -307,6 +307,10 @@ def _chacha20_crypt(key: bytes, nonce: bytes, data: bytes, initial_counter: int 
     return (int.from_bytes(data, "little") ^ int.from_bytes(stream, "little")).to_bytes(n, "little")
 
 def pure_chacha20_poly1305_encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes = b"") -> bytes:
+    if len(key) != KEY_SIZE:
+        raise ValueError(f"ChaCha20-Poly1305 key must be {KEY_SIZE} bytes")
+    if len(nonce) != NONCE_SIZE:
+        raise ValueError(f"ChaCha20-Poly1305 nonce must be {NONCE_SIZE} bytes")
     otk = _chacha20_block(key, 0, nonce)[:32]
     ciphertext = _chacha20_crypt(key, nonce, plaintext, initial_counter=1)
 
@@ -317,6 +321,10 @@ def pure_chacha20_poly1305_encrypt(key: bytes, nonce: bytes, plaintext: bytes, a
     return ciphertext + tag
 
 def pure_chacha20_poly1305_decrypt(key: bytes, nonce: bytes, ciphertext_and_tag: bytes, aad: bytes = b"") -> bytes:
+    if len(key) != KEY_SIZE:
+        raise ValueError(f"ChaCha20-Poly1305 key must be {KEY_SIZE} bytes")
+    if len(nonce) != NONCE_SIZE:
+        raise ValueError(f"ChaCha20-Poly1305 nonce must be {NONCE_SIZE} bytes")
     if len(ciphertext_and_tag) < TAG_SIZE:
         raise ValueError("Ciphertext too short for Poly1305 tag")
     ciphertext = ciphertext_and_tag[:-TAG_SIZE]
@@ -400,10 +408,10 @@ class HostCryptoSession:
         if HAS_CRYPTOGRAPHY_LIB:
             self._private_key_obj = x25519.X25519PrivateKey.generate()
             self._public_bytes = self._private_key_obj.public_key().public_bytes_raw()
-            self._private_bytes = None
+            self._private_bytes: Optional[bytearray] = None
         else:
-            self._private_bytes = PurePythonX25519.generate_private_key()
-            self._public_bytes = PurePythonX25519.public_key_from_private(self._private_bytes)
+            self._private_bytes = bytearray(PurePythonX25519.generate_private_key())
+            self._public_bytes = PurePythonX25519.public_key_from_private(bytes(self._private_bytes))
             self._private_key_obj = None
 
         self.salt = secrets.token_bytes(SALT_SIZE)
@@ -452,32 +460,40 @@ class HostCryptoSession:
                 return False
 
             # Compute ECDH Shared Secret
+            shared_secret: Optional[bytearray] = None
             try:
                 if HAS_CRYPTOGRAPHY_LIB and self._private_key_obj:
                     peer_pub_obj = x25519.X25519PublicKey.from_public_bytes(client_pubkey)
-                    shared_secret = self._private_key_obj.exchange(peer_pub_obj)
+                    shared_secret = bytearray(self._private_key_obj.exchange(peer_pub_obj))
                 elif self._private_bytes:
-                    shared_secret = PurePythonX25519.compute_shared_secret(self._private_bytes, client_pubkey)
+                    shared_secret = bytearray(PurePythonX25519.compute_shared_secret(bytes(self._private_bytes), client_pubkey))
                 else:
                     return False
             except Exception:
                 return False
 
-            # RFC 7748 low-order point check: reject all-zero shared secret
-            if hmac.compare_digest(shared_secret, b"\x00" * 32):
-                return False
+            try:
+                # RFC 7748 low-order point check: reject all-zero shared secret
+                if hmac.compare_digest(bytes(shared_secret), b"\x00" * 32):
+                    return False
 
-            # Derive directional TX/RX keys so host packets cannot be reflected back as client packets
-            self.session_key = derive_session_key(shared_secret, self.salt, INFO_STRING)
-            self.tx_key = derive_session_key(shared_secret, self.salt, INFO_STRING + b"-host-tx")
-            self.rx_key = derive_session_key(shared_secret, self.salt, INFO_STRING + b"-client-tx")
-            self.cipher = AuthenticatedCipher(self.session_key)
-            self._tx_cipher = AuthenticatedCipher(self.tx_key)
-            self._rx_cipher = AuthenticatedCipher(self.rx_key)
-            self._private_key_obj = None
-            self._private_bytes = None
-            self.is_established = True
-            return True
+                # Derive directional TX/RX keys so host packets cannot be reflected back as client packets
+                ss_bytes = bytes(shared_secret)
+                self.session_key = derive_session_key(ss_bytes, self.salt, INFO_STRING)
+                self.tx_key = derive_session_key(ss_bytes, self.salt, INFO_STRING + b"-host-tx")
+                self.rx_key = derive_session_key(ss_bytes, self.salt, INFO_STRING + b"-client-tx")
+                self.cipher = AuthenticatedCipher(self.session_key)
+                self._tx_cipher = AuthenticatedCipher(self.tx_key)
+                self._rx_cipher = AuthenticatedCipher(self.rx_key)
+                self._private_key_obj = None
+                if self._private_bytes is not None:
+                    self._private_bytes[:] = bytes(len(self._private_bytes))
+                    self._private_bytes = None
+                self.is_established = True
+                return True
+            finally:
+                if shared_secret is not None:
+                    shared_secret[:] = bytes(len(shared_secret))
 
     def generate_tx_nonce(self) -> bytes:
         """
@@ -537,4 +553,6 @@ class HostCryptoSession:
             self._tx_cipher = None
             self._rx_cipher = None
             self._private_key_obj = None
-            self._private_bytes = None
+            if self._private_bytes is not None:
+                self._private_bytes[:] = bytes(len(self._private_bytes))
+                self._private_bytes = None

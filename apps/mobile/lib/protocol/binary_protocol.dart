@@ -28,6 +28,8 @@ class BinaryOpcode {
       0x0D; // 13: Multi-Monitor Display Enumeration & Context Switching
   static const int frameAck =
       0x0E; // 14: Client Frame Decode ACK (Backpressure Credit)
+  static const int aiControl =
+      0x0F; // 15: Structured AI Companion Control, App Discovery & Memory Sync
   static const int llmStream = 0x0B; // 11: Local LLM Chunk Stream (matches agent.py OP_LLM_STREAM)
   static const int fileTransfer =
       0x0C; // 12: Chunked Zero-Trust File Transfer (Opcode 0x0C)
@@ -83,20 +85,23 @@ ProtocolHeader? parseHeader(Uint8List rawBytes, {int offset = 0}) {
     return null;
   }
 
-  final ByteData byteData = ByteData.sublistView(
-    rawBytes,
-    offset,
-    offset + kHeaderSize,
-  );
-  final int payloadLength = byteData.getUint32(8, Endian.big);
+  final int payloadLength = (rawBytes[offset + 8] << 24) |
+      (rawBytes[offset + 9] << 16) |
+      (rawBytes[offset + 10] << 8) |
+      rawBytes[offset + 11];
   if (payloadLength > kMaxPayloadSize) {
     return null;
   }
 
+  final int seq = (rawBytes[offset + 4] << 24) |
+      (rawBytes[offset + 5] << 16) |
+      (rawBytes[offset + 6] << 8) |
+      rawBytes[offset + 7];
+
   return (
-    opcode: byteData.getUint8(2),
-    flags: byteData.getUint8(3),
-    seq: byteData.getUint32(4, Endian.big),
+    opcode: rawBytes[offset + 2],
+    flags: rawBytes[offset + 3],
+    seq: seq,
     payloadLength: payloadLength,
   );
 }
@@ -110,17 +115,21 @@ void writeHeader(
   int seq = 0,
   int offset = 0,
 }) {
-  final ByteData byteData = ByteData.sublistView(
-    buffer,
-    offset,
-    offset + kHeaderSize,
-  );
-  byteData.setUint8(0, kMagicByte0);
-  byteData.setUint8(1, kMagicByte1);
-  byteData.setUint8(2, opcode);
-  byteData.setUint8(3, flags);
-  byteData.setUint32(4, seq, Endian.big);
-  byteData.setUint32(8, payloadLength, Endian.big);
+  if (offset < 0 || buffer.length - offset < kHeaderSize) {
+    throw RangeError.range(offset, 0, buffer.length - kHeaderSize, 'offset');
+  }
+  buffer[offset] = kMagicByte0;
+  buffer[offset + 1] = kMagicByte1;
+  buffer[offset + 2] = opcode & 0xFF;
+  buffer[offset + 3] = flags & 0xFF;
+  buffer[offset + 4] = (seq >>> 24) & 0xFF;
+  buffer[offset + 5] = (seq >>> 16) & 0xFF;
+  buffer[offset + 6] = (seq >>> 8) & 0xFF;
+  buffer[offset + 7] = seq & 0xFF;
+  buffer[offset + 8] = (payloadLength >>> 24) & 0xFF;
+  buffer[offset + 9] = (payloadLength >>> 16) & 0xFF;
+  buffer[offset + 10] = (payloadLength >>> 8) & 0xFF;
+  buffer[offset + 11] = payloadLength & 0xFF;
 }
 
 /// Packs an opcode and payload into the standard 12-byte framed binary packet.
@@ -189,14 +198,19 @@ class TelemetryData {
   }) : timestamp = timestamp ?? DateTime.now();
 
   factory TelemetryData.fromJson(Map<String, dynamic> json) {
+    double? finiteDouble(dynamic raw) =>
+        (raw is num && raw.isFinite) ? raw.toDouble() : null;
+    final dynamic hostRaw = json['hostname'];
+    final dynamic osRaw = json['os'];
+    final dynamic statusRaw = json['status'];
     return TelemetryData(
-      hostname: json['hostname'] as String? ?? 'Host PC',
-      cpuPercent: (json['cpu_percent'] as num?)?.toDouble() ?? 0.0,
-      ramPercent: (json['ram_percent'] as num?)?.toDouble() ?? 0.0,
-      ramUsedGb: (json['ram_used_gb'] as num?)?.toDouble(),
-      ramTotalGb: (json['ram_total_gb'] as num?)?.toDouble(),
-      os: json['os'] as String? ?? 'Windows',
-      status: json['status'] as String? ?? 'ready',
+      hostname: hostRaw is String ? hostRaw : 'Host PC',
+      cpuPercent: finiteDouble(json['cpu_percent']) ?? 0.0,
+      ramPercent: finiteDouble(json['ram_percent']) ?? 0.0,
+      ramUsedGb: finiteDouble(json['ram_used_gb']),
+      ramTotalGb: finiteDouble(json['ram_total_gb']),
+      os: osRaw is String ? osRaw : 'Windows',
+      status: statusRaw is String ? statusRaw : 'ready',
       viewOnlyMode: json['view_only_mode'] == true,
     );
   }
@@ -219,11 +233,15 @@ class HitlApprovalEvent {
   });
 
   factory HitlApprovalEvent.fromJson(Map<String, dynamic> json) {
+    final dynamic idRaw = json['approval_id'];
+    final dynamic cmdRaw = json['command'];
+    final dynamic reasonRaw = json['reason'];
+    final dynamic tsRaw = json['timestamp'];
     return HitlApprovalEvent(
-      approvalId: json['approval_id'] as String? ?? '',
-      command: json['command'] as String? ?? '',
-      reason: json['reason'] as String? ?? 'Requires operator approval',
-      timestamp: (json['timestamp'] as num?)?.toDouble() ?? 0.0,
+      approvalId: idRaw is String ? idRaw : '',
+      command: cmdRaw is String ? cmdRaw : '',
+      reason: reasonRaw is String ? reasonRaw : 'Requires operator approval',
+      timestamp: (tsRaw is num && tsRaw.isFinite) ? tsRaw.toDouble() : 0.0,
     );
   }
 }
@@ -247,12 +265,17 @@ class ShellResult {
   });
 
   factory ShellResult.fromJson(Map<String, dynamic> json) {
+    final dynamic idRaw = json['command_id'];
+    final dynamic statusRaw = json['status'];
+    final dynamic exitRaw = json['exit_code'];
+    final dynamic outRaw = json['output'];
+    final dynamic cmdRaw = json['command'];
     return ShellResult(
-      commandId: json['command_id'] as String?,
-      status: json['status'] as String? ?? 'unknown',
-      exitCode: (json['exit_code'] as num?)?.toInt() ?? 0,
-      output: json['output'] as String? ?? '',
-      command: json['command'] as String? ?? '',
+      commandId: idRaw is String ? idRaw : null,
+      status: statusRaw is String ? statusRaw : 'unknown',
+      exitCode: (exitRaw is num && exitRaw.isFinite) ? exitRaw.toInt() : 0,
+      output: outRaw is String ? outRaw : '',
+      command: cmdRaw is String ? cmdRaw : '',
     );
   }
 }

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import QRCode from 'qrcode';
+import { APP_VERSION, WIN_EXE_URL, WIN_EXE_FILENAME } from '../../constants/version';
 import {
   Monitor,
   ShieldCheck,
@@ -124,7 +125,7 @@ interface PcDaemonGuiModalProps {
 }
 
 const INITIAL_DAEMON_STATE: DaemonStateSnapshot = {
-  version: '0.100.0',
+  version: APP_VERSION,
   protocol: 'AI-NET/3.0',
   hostname: 'LOCAL-HOST',
   osName: 'Windows / Linux Host',
@@ -224,6 +225,8 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
 
   const daemonFetchAbortRef = useRef<AbortController | null>(null);
   const daemonFetchInFlightRef = useRef(false);
+  const isEditingPortRef = useRef(isEditingPort);
+  isEditingPortRef.current = isEditingPort;
 
   const fetchDaemonState = useCallback(async () => {
     if (daemonFetchInFlightRef.current) return;
@@ -243,7 +246,7 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
           ...data.daemon,
           pairingToken: data.daemon.pairingToken || prev.pairingToken || '',
         }));
-        if (!isEditingPort) {
+        if (!isEditingPortRef.current) {
           setPortInput(String(data.daemon.port));
         }
       } else {
@@ -257,7 +260,7 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
     } finally {
       daemonFetchInFlightRef.current = false;
     }
-  }, [isEditingPort]);
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -480,8 +483,8 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
       passed: Boolean(daemon.avIntegrity?.authenticodeReady),
       title: isBg ? 'SHA-256 Authenticode Подпис' : 'SHA-256 Authenticode Signed',
       desc: isBg
-        ? 'Включен sign_binary.ps1 и Defender верификация'
-        : 'Includes sign_binary.ps1 & Defender verification',
+        ? 'Включен agent/packaging.py sign и Defender верификация'
+        : 'Includes agent/packaging.py sign & Defender verification',
     },
     {
       key: 'sandbox',
@@ -572,8 +575,8 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
 
           <div className="flex items-center gap-2 shrink-0">
             <a
-              href="/releases/v0.100.0/AI_NetController_HostAgent_v0.100.0_win64.exe"
-              download="AI_NetController_HostAgent_v0.100.0_win64.exe"
+              href={WIN_EXE_URL}
+              download={WIN_EXE_FILENAME}
               onClick={() => triggerHapticFeedback('medium')}
               className="min-h-[38px] px-3.5 py-1.5 rounded-full liquid-hero-btn preserve-white font-display text-xs font-bold flex items-center gap-1.5 transition"
             >

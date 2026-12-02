@@ -134,6 +134,8 @@ class HostConnectionClient {
       StreamController<List<Map<String, dynamic>>>.broadcast();
   final StreamController<Map<String, dynamic>> _hitlRawCtrl =
       StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<Map<String, dynamic>> _aiControlCtrl =
+      StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<HostConnectionSnapshot> _stateCtrl =
       StreamController<HostConnectionSnapshot>.broadcast();
 
@@ -203,6 +205,7 @@ class HostConnectionClient {
   Stream<List<Map<String, dynamic>>> get displayEnumStream =>
       _displayEnumCtrl.stream;
   Stream<Map<String, dynamic>> get hitlChallengeStream => _hitlRawCtrl.stream;
+  Stream<Map<String, dynamic>> get aiControlStream => _aiControlCtrl.stream;
   Stream<HostConnectionSnapshot> get stateStream => _stateCtrl.stream;
 
   void _setError(String? message) {
@@ -419,7 +422,10 @@ class HostConnectionClient {
     Duration timeout = const Duration(seconds: 6),
   }) async {
     final String cleanPin = pin.trim();
-    if (cleanPin.isEmpty) return null;
+    final String cleanIp = ip.trim();
+    if (cleanPin.isEmpty || cleanIp.isEmpty || port < 1 || port > 65535) {
+      return null;
+    }
 
     WebSocket? ws;
     StreamSubscription? sub;
@@ -437,7 +443,7 @@ class HostConnectionClient {
     Uint8List? aad;
 
     try {
-      final uri = Uri(scheme: useTls ? 'wss' : 'ws', host: ip, port: port);
+      final uri = Uri(scheme: useTls ? 'wss' : 'ws', host: cleanIp, port: port);
       ws = await openRawWebSocket(
         uri,
         expectedCertFingerprint: expectedCertFingerprint,
@@ -464,27 +470,30 @@ class HostConnectionClient {
                 return;
               }
               final Uint8List shared = X25519.scalarMult(cliPriv, srvPub);
-              int nonZero = 0;
-              for (int i = 0; i < shared.length; i++) {
-                nonZero |= shared[i];
-              }
-              if (nonZero == 0) {
-                zeroize(shared);
-                completer.complete(null);
-                return;
-              }
-              zeroize(cliPriv);
-
               final Uint8List salt = Uint8List(32);
-              salt.setRange(0, 16, cliNonce);
-              salt.setRange(16, 32, srvNonce);
-              pairKey = hkdfExpandAndExtract(
-                salt,
-                shared,
-                Uint8List.fromList(utf8.encode('CST_PAIR_WRAP_V1')),
-                kKeySize,
-              );
-              zeroize(shared);
+              try {
+                int nonZero = 0;
+                for (int i = 0; i < shared.length; i++) {
+                  nonZero |= shared[i];
+                }
+                if (nonZero == 0) {
+                  completer.complete(null);
+                  return;
+                }
+                zeroize(cliPriv);
+
+                salt.setRange(0, 16, cliNonce);
+                salt.setRange(16, 32, srvNonce);
+                pairKey = hkdfExpandAndExtract(
+                  salt,
+                  shared,
+                  Uint8List.fromList(utf8.encode('CST_PAIR_WRAP_V1')),
+                  kKeySize,
+                );
+              } finally {
+                zeroize(shared);
+                zeroize(salt);
+              }
 
               final List<int> prefix = utf8.encode('CST_PAIR_V1');
               final Uint8List aadBuf = Uint8List(
@@ -510,13 +519,17 @@ class HostConnectionClient {
               final Uint8List plain = Uint8List.fromList(
                 utf8.encode(jsonEncode({'pin': cleanPin, 'device': deviceName})),
               );
-              final Uint8List ctAndTag = ChaCha20Poly1305.encrypt(
-                pairKey!,
-                clientNonce,
-                plain,
-                aad: aad,
-              );
-              zeroize(plain);
+              final Uint8List ctAndTag;
+              try {
+                ctAndTag = ChaCha20Poly1305.encrypt(
+                  pairKey!,
+                  clientNonce,
+                  plain,
+                  aad: aad,
+                );
+              } finally {
+                zeroize(plain);
+              }
               final Uint8List wrapped = Uint8List(kNonceSize + ctAndTag.length);
               wrapped.setRange(0, kNonceSize, clientNonce);
               wrapped.setRange(kNonceSize, wrapped.length, ctAndTag);
@@ -539,9 +552,7 @@ class HostConnectionClient {
               }
               // Expected host reply nonce: struct.pack(">IQ", 0, 1)
               final Uint8List expectedNonce = Uint8List(kNonceSize);
-              ByteData.sublistView(expectedNonce)
-                ..setUint32(0, 0, Endian.big)
-                ..setUint64(4, 1, Endian.big);
+              expectedNonce[11] = 1;
               final Uint8List gotNonce = Uint8List.sublistView(rawCt, 0, kNonceSize);
               if (!constantTimeEquals(gotNonce, expectedNonce)) {
                 completer.complete(null);
@@ -557,8 +568,12 @@ class HostConnectionClient {
                 completer.complete(null);
                 return;
               }
-              final dynamic resMap = jsonDecode(utf8.decode(plain));
-              zeroize(plain);
+              final dynamic resMap;
+              try {
+                resMap = jsonDecode(utf8.decode(plain));
+              } finally {
+                zeroize(plain);
+              }
               if (resMap is Map<String, dynamic> &&
                   resMap['pairingToken'] is String) {
                 final tok = (resMap['pairingToken'] as String).trim();
@@ -598,7 +613,9 @@ class HostConnectionClient {
       return null;
     } finally {
       zeroize(cliPriv);
+      zeroize(cliNonce);
       if (pairKey != null) zeroize(pairKey!);
+      if (aad != null) zeroize(aad!);
       await sub?.cancel();
       try {
         await ws?.close();
@@ -850,19 +867,33 @@ class HostConnectionClient {
             _phase = HostConnectionPhase.authenticating;
             _emitState();
           }
-          final hmacSha256 = crypto_pkg.Hmac(crypto_pkg.sha256, utf8.encode(secret));
-          final digest = hmacSha256.convert(packet.payload);
+          final Uint8List secretBytes = utf8.encode(secret);
+          final List<int> digestBytes;
+          try {
+            final hmacSha256 = crypto_pkg.Hmac(crypto_pkg.sha256, secretBytes);
+            digestBytes = hmacSha256.convert(packet.payload).bytes;
+          } finally {
+            zeroize(secretBytes);
+          }
           _channel?.sink.add(packPacket(
             BinaryOpcode.auth,
-            digest.bytes,
+            digestBytes,
             seq: _nextControlSeq(),
           ));
         } else if (_isAuthenticated &&
             (packet.flags & ProtocolFlags.compressed) != 0 &&
             (packet.payload.length == 91 || packet.payload.length == 59)) {
-          final Uint8List? hsResp = packet.payload.length == 91
-              ? _crypto?.processMutualHostChallenge(packet.payload)
-              : _crypto?.processHostChallenge(packet.payload);
+          // Enforce strict mutual host-authenticated ECDH (91B); reject 59B unauthenticated downgrade.
+          if (packet.payload.length != 91) {
+            _authRejected = true;
+            _handleDisconnect(
+              'Host mutual cryptographic proof missing (downgrade rejected)!',
+              connectCompleter,
+            );
+            return;
+          }
+          final Uint8List? hsResp =
+              _crypto?.processMutualHostChallenge(packet.payload);
           if (hsResp == null) {
             _authRejected = true;
             _handleDisconnect(
@@ -933,13 +964,18 @@ class HostConnectionClient {
         _recordAeadError(connectCompleter);
         return;
       }
-      final ByteData nonceBd = ByteData.sublistView(
-        raw,
-        kHeaderSize,
-        kHeaderSize + kNonceSize,
-      );
-      final int epoch = nonceBd.getUint32(0, Endian.big);
-      final int nonceSeq = nonceBd.getUint64(4, Endian.big);
+      final int epoch = (raw[kHeaderSize] << 24) |
+          (raw[kHeaderSize + 1] << 16) |
+          (raw[kHeaderSize + 2] << 8) |
+          raw[kHeaderSize + 3];
+      final int nonceSeq = (raw[kHeaderSize + 4] << 56) |
+          (raw[kHeaderSize + 5] << 48) |
+          (raw[kHeaderSize + 6] << 40) |
+          (raw[kHeaderSize + 7] << 32) |
+          (raw[kHeaderSize + 8] << 24) |
+          (raw[kHeaderSize + 9] << 16) |
+          (raw[kHeaderSize + 10] << 8) |
+          raw[kHeaderSize + 11];
       if (epoch != 0 || !(_crypto?.canAcceptInboundSeq(nonceSeq) ?? false)) {
         _recordAeadError(connectCompleter);
         return;
@@ -1051,6 +1087,15 @@ class HostConnectionClient {
             payload: dispatchPayload,
           ));
         }
+        break;
+      case BinaryOpcode.aiControl:
+        try {
+          final decoded =
+              jsonDecode(utf8.decode(dispatchPayload, allowMalformed: true));
+          if (decoded is Map<String, dynamic> && !_aiControlCtrl.isClosed) {
+            _aiControlCtrl.add(decoded);
+          }
+        } catch (_) {}
         break;
       case BinaryOpcode.error:
         final err = utf8.decode(dispatchPayload, allowMalformed: true).trim();
@@ -1223,12 +1268,15 @@ class HostConnectionClient {
 
   /// Encodes a 6-byte `!BHHB` absolute cursor move payload (`type = 4`).
   static Uint8List encodeAbsoluteMouseMove(double nx, double ny) {
+    final int x = _encodeNormalizedCoord(nx);
+    final int y = _encodeNormalizedCoord(ny);
     final Uint8List buf = Uint8List(6);
-    final ByteData bd = ByteData.sublistView(buf);
-    bd.setUint8(0, 4);
-    bd.setUint16(1, _encodeNormalizedCoord(nx), Endian.big);
-    bd.setUint16(3, _encodeNormalizedCoord(ny), Endian.big);
-    bd.setUint8(5, 0);
+    buf[0] = 4;
+    buf[1] = (x >> 8) & 0xFF;
+    buf[2] = x & 0xFF;
+    buf[3] = (y >> 8) & 0xFF;
+    buf[4] = y & 0xFF;
+    buf[5] = 0;
     return buf;
   }
 
@@ -1239,12 +1287,15 @@ class HostConnectionClient {
     double ny, {
     int buttonCode = 1,
   }) {
+    final int x = _encodeNormalizedCoord(nx);
+    final int y = _encodeNormalizedCoord(ny);
     final Uint8List buf = Uint8List(6);
-    final ByteData bd = ByteData.sublistView(buf);
-    bd.setUint8(0, 5);
-    bd.setUint16(1, _encodeNormalizedCoord(nx), Endian.big);
-    bd.setUint16(3, _encodeNormalizedCoord(ny), Endian.big);
-    bd.setUint8(5, buttonCode.clamp(1, 4));
+    buf[0] = 5;
+    buf[1] = (x >> 8) & 0xFF;
+    buf[2] = x & 0xFF;
+    buf[3] = (y >> 8) & 0xFF;
+    buf[4] = y & 0xFF;
+    buf[5] = buttonCode.clamp(1, 4);
     return buf;
   }
 
@@ -1255,23 +1306,29 @@ class HostConnectionClient {
     double ny, {
     required int actionCode,
   }) {
+    final int x = _encodeNormalizedCoord(nx);
+    final int y = _encodeNormalizedCoord(ny);
     final Uint8List buf = Uint8List(6);
-    final ByteData bd = ByteData.sublistView(buf);
-    bd.setUint8(0, 6);
-    bd.setUint16(1, _encodeNormalizedCoord(nx), Endian.big);
-    bd.setUint16(3, _encodeNormalizedCoord(ny), Endian.big);
-    bd.setUint8(5, actionCode.clamp(1, 6));
+    buf[0] = 6;
+    buf[1] = (x >> 8) & 0xFF;
+    buf[2] = x & 0xFF;
+    buf[3] = (y >> 8) & 0xFF;
+    buf[4] = y & 0xFF;
+    buf[5] = actionCode.clamp(1, 6);
     return buf;
   }
 
   /// Encodes a 6-byte `!BhhB` 2D scroll payload (`type = 7`).
   static Uint8List encodeScroll2D(int dx, int dy) {
+    final int cdx = dx.clamp(-5000, 5000);
+    final int cdy = dy.clamp(-5000, 5000);
     final Uint8List buf = Uint8List(6);
-    final ByteData bd = ByteData.sublistView(buf);
-    bd.setUint8(0, 7);
-    bd.setInt16(1, dx.clamp(-5000, 5000), Endian.big);
-    bd.setInt16(3, dy.clamp(-5000, 5000), Endian.big);
-    bd.setUint8(5, 0);
+    buf[0] = 7;
+    buf[1] = (cdx >> 8) & 0xFF;
+    buf[2] = cdx & 0xFF;
+    buf[3] = (cdy >> 8) & 0xFF;
+    buf[4] = cdy & 0xFF;
+    buf[5] = 0;
     return buf;
   }
 
@@ -1306,7 +1363,10 @@ class HostConnectionClient {
   /// big-endian uint32 [frameSeq] to replenish host backpressure credit.
   bool sendFrameAck(int frameSeq) {
     final Uint8List buf = Uint8List(4);
-    ByteData.sublistView(buf).setUint32(0, frameSeq & 0xFFFFFFFF, Endian.big);
+    buf[0] = (frameSeq >>> 24) & 0xFF;
+    buf[1] = (frameSeq >>> 16) & 0xFF;
+    buf[2] = (frameSeq >>> 8) & 0xFF;
+    buf[3] = frameSeq & 0xFF;
     return sendEncrypted(BinaryOpcode.frameAck, buf);
   }
 
@@ -1411,6 +1471,273 @@ class HostConnectionClient {
     );
   }
 
+  /// Sends a structured `OP_AI_CONTROL` (`0x0F`) JSON RPC request over the encrypted
+  /// AEAD vault and awaits the correlated `req_id` response.
+  Future<Map<String, dynamic>> sendAiControlRequest(
+    Map<String, dynamic> payload, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    await ensureConnected(timeout: const Duration(seconds: 7));
+    final String reqId =
+        'ai-${DateTime.now().microsecondsSinceEpoch}-${_rnd.nextInt(9999)}';
+    final Completer<Map<String, dynamic>> completer =
+        Completer<Map<String, dynamic>>();
+    final sub = aiControlStream.listen(
+      (msg) {
+        if (!completer.isCompleted && (msg['req_id'] ?? '') == reqId) {
+          completer.complete(msg);
+        }
+      },
+      onDone: () {
+        if (!completer.isCompleted) {
+          completer.complete(<String, dynamic>{
+            'ok': false,
+            'error': 'Connection closed while awaiting OP_AI_CONTROL response.',
+          });
+        }
+      },
+    );
+    final stateSub = stateStream.listen((snap) {
+      if (!snap.isConnected && !snap.isConnecting && !completer.isCompleted) {
+        completer.complete(<String, dynamic>{
+          'ok': false,
+          'error': snap.errorMessage ??
+              'Connection lost while awaiting OP_AI_CONTROL response from $hostIp:$port.',
+        });
+      }
+    });
+    try {
+      final body = <String, dynamic>{...payload, 'req_id': reqId};
+      final sent = sendEncrypted(
+        BinaryOpcode.aiControl,
+        Uint8List.fromList(utf8.encode(jsonEncode(body))),
+      );
+      if (!sent) {
+        return <String, dynamic>{
+          'ok': false,
+          'error': 'Unable to transmit OP_AI_CONTROL frame.',
+        };
+      }
+      return await completer.future.timeout(
+        timeout,
+        onTimeout: () => <String, dynamic>{
+          'ok': false,
+          'error': 'Timed out awaiting OP_AI_CONTROL response from $hostIp:$port.',
+        },
+      );
+    } finally {
+      await sub.cancel();
+      await stateSub.cancel();
+    }
+  }
+
+  Future<Map<String, dynamic>> discoverApps({
+    String? category,
+    bool forceRefresh = false,
+  }) =>
+      sendAiControlRequest(<String, dynamic>{
+        'action': 'discover_apps',
+        if (category != null && category.isNotEmpty) 'category': category,
+        'force_refresh': forceRefresh,
+      });
+
+  Future<Map<String, dynamic>> launchApp({
+    String? category,
+    String? appId,
+    String? appName,
+    String? url,
+    bool remember = false,
+  }) =>
+      sendAiControlRequest(<String, dynamic>{
+        'action': 'launch_app',
+        if (category != null && category.isNotEmpty) 'category': category,
+        if (appId != null && appId.isNotEmpty) 'app_id': appId,
+        if (appName != null && appName.isNotEmpty) 'app_name': appName,
+        if (url != null && url.isNotEmpty) 'url': url,
+        'remember': remember,
+      });
+
+  Future<Map<String, dynamic>> getHostMemory({bool includeApps = true}) =>
+      sendAiControlRequest(<String, dynamic>{
+        'action': 'memory_get',
+        'include_apps': includeApps,
+      });
+
+  Future<Map<String, dynamic>> updateHostMemory(Map<String, dynamic> patch) =>
+      sendAiControlRequest(<String, dynamic>{
+        'action': 'memory_update',
+        ...patch,
+      });
+
+  Future<Map<String, dynamic>> captureVisionSnapshot({
+    int maxWidth = 1280,
+    int maxHeight = 720,
+    int quality = 70,
+  }) =>
+      sendAiControlRequest(
+        <String, dynamic>{
+          'action': 'capture_snapshot',
+          'max_width': maxWidth,
+          'max_height': maxHeight,
+          'quality': quality,
+        },
+        timeout: const Duration(seconds: 12),
+      );
+
+  Future<Map<String, dynamic>> getHealthSnapshot() =>
+      sendAiControlRequest(<String, dynamic>{'action': 'health_snapshot'});
+
+  Future<Map<String, dynamic>> readHostClipboard() =>
+      sendAiControlRequest(<String, dynamic>{'action': 'clipboard_read'});
+
+  Future<Map<String, dynamic>> writeHostClipboard(String text) =>
+      sendAiControlRequest(<String, dynamic>{
+        'action': 'clipboard_write',
+        'text': text,
+      });
+
+  /// Discovers local Ollama / LM Studio models running on this PC via `OP_LLM_STREAM` (`0x0B`).
+  Future<List<Map<String, dynamic>>> listHostRelayModels({
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    await ensureConnected(timeout: const Duration(seconds: 6));
+    final String reqId =
+        'llmlist-${DateTime.now().microsecondsSinceEpoch}-${_rnd.nextInt(9999)}';
+    final Completer<List<Map<String, dynamic>>> completer =
+        Completer<List<Map<String, dynamic>>>();
+    final sub = llmTokenStream.listen(
+      (chunk) {
+        if (completer.isCompleted || !chunk.startsWith('{')) return;
+        try {
+          final decoded = jsonDecode(chunk);
+          if (decoded is Map<String, dynamic> && decoded['req_id'] == reqId) {
+            if (decoded['models'] is List) {
+              completer.complete(
+                (decoded['models'] as List)
+                    .whereType<Map>()
+                    .map((m) => Map<String, dynamic>.from(m))
+                    .toList(growable: false),
+              );
+            } else {
+              completer.complete(const <Map<String, dynamic>>[]);
+            }
+          }
+        } catch (_) {}
+      },
+      onDone: () {
+        if (!completer.isCompleted) {
+          completer.complete(const <Map<String, dynamic>>[]);
+        }
+      },
+    );
+    final stateSub = stateStream.listen((snap) {
+      if (!snap.isConnected && !snap.isConnecting && !completer.isCompleted) {
+        completer.complete(const <Map<String, dynamic>>[]);
+      }
+    });
+    try {
+      final sent = sendEncrypted(
+        BinaryOpcode.llmStream,
+        Uint8List.fromList(
+          utf8.encode(jsonEncode({'action': 'list_models', 'req_id': reqId})),
+        ),
+      );
+      if (!sent) return const <Map<String, dynamic>>[];
+      return await completer.future.timeout(
+        timeout,
+        onTimeout: () => const <Map<String, dynamic>>[],
+      );
+    } finally {
+      await sub.cancel();
+      await stateSub.cancel();
+    }
+  }
+
+  static const int _maxRelayResponseChars = 512 * 1024; // 512 KB text cap
+
+  /// Sends a multi-turn chat request to Ollama/LM Studio on this PC over encrypted `OP_LLM_STREAM` (`0x0B`).
+  Future<String> chatOverHostRelay({
+    required String model,
+    required List<Map<String, dynamic>> messages,
+    String backend = 'ollama',
+    Duration timeout = const Duration(seconds: 55),
+  }) async {
+    await ensureConnected(timeout: const Duration(seconds: 7));
+    final String reqId =
+        'llmchat-${DateTime.now().microsecondsSinceEpoch}-${_rnd.nextInt(9999)}';
+    final StringBuffer buffer = StringBuffer();
+    final Completer<String> completer = Completer<String>();
+    final sub = llmTokenStream.listen(
+      (chunk) {
+        if (completer.isCompleted) return;
+        if (chunk.startsWith('{')) {
+          try {
+            final decoded = jsonDecode(chunk);
+            if (decoded is Map<String, dynamic>) {
+              final cid = decoded['req_id']?.toString() ?? '';
+              if (cid.isNotEmpty && cid != reqId) return;
+              if (decoded['error'] != null) {
+                completer.completeError(StateError(decoded['error'].toString()));
+                return;
+              }
+              if (decoded['token'] is String) {
+                final String tok = decoded['token'] as String;
+                if (buffer.length + tok.length <= _maxRelayResponseChars) {
+                  buffer.write(tok);
+                }
+              }
+              if (decoded['done'] == true) {
+                completer.complete(buffer.toString());
+              }
+              return;
+            }
+          } catch (_) {}
+        }
+        if (buffer.length + chunk.length <= _maxRelayResponseChars) {
+          buffer.write(chunk);
+        }
+      },
+      onDone: () {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            StateError('Connection closed during Host AI Relay chat.'),
+          );
+        }
+      },
+    );
+    final stateSub = stateStream.listen((snap) {
+      if (!snap.isConnected && !snap.isConnecting && !completer.isCompleted) {
+        completer.completeError(
+          StateError(
+            snap.errorMessage ??
+                'Connection lost during Host AI Relay chat ($hostIp:$port).',
+          ),
+        );
+      }
+    });
+    try {
+      final sent = sendEncrypted(
+        BinaryOpcode.llmStream,
+        Uint8List.fromList(
+          utf8.encode(jsonEncode({
+            'action': 'chat',
+            'req_id': reqId,
+            'model': model,
+            'backend': backend,
+            'messages': messages,
+          })),
+        ),
+      );
+      if (!sent) {
+        throw StateError('Failed to send encrypted OP_LLM_STREAM relay chat');
+      }
+      return await completer.future.timeout(timeout);
+    } finally {
+      await sub.cancel();
+      await stateSub.cancel();
+    }
+  }
+
   /// Signs a host HITL challenge with biometric approval + pairing secret HMAC-SHA256.
   Future<bool> respondToHitlChallenge(Map<String, dynamic> challenge) async {
     final String approvalId = (challenge['approval_id'] ?? '').toString();
@@ -1438,12 +1765,14 @@ class HostConnectionClient {
         );
       }
 
-      final hmac = crypto_pkg.Hmac(
-        crypto_pkg.sha256,
-        utf8.encode(sharedSecret.trim()),
-      );
-      final String sig =
-          hmac.convert(utf8.encode('$approvalId:$nonce:$command')).toString();
+      final Uint8List secretBytes = utf8.encode(sharedSecret.trim());
+      final String sig;
+      try {
+        final hmac = crypto_pkg.Hmac(crypto_pkg.sha256, secretBytes);
+        sig = hmac.convert(utf8.encode('$approvalId:$nonce:$command')).toString();
+      } finally {
+        zeroize(secretBytes);
+      }
 
       return sendEncrypted(
         BinaryOpcode.hitl,
@@ -1542,7 +1871,8 @@ class HostConnectionClient {
       BinaryOpcode.ping,
       Uint8List(0),
     );
-    final int seq = ByteData.sublistView(pkt).getUint32(4, Endian.big);
+    final int seq =
+        (pkt[4] << 24) | (pkt[5] << 16) | (pkt[6] << 8) | pkt[7];
     if (_pendingPings.length >= 4) {
       _pendingPings.remove(_pendingPings.keys.first)?.stop();
     }
@@ -1719,6 +2049,7 @@ class HostConnectionClient {
     unawaited(_llmCtrl.close());
     unawaited(_displayEnumCtrl.close());
     unawaited(_hitlRawCtrl.close());
+    unawaited(_aiControlCtrl.close());
     unawaited(_stateCtrl.close());
   }
 }
@@ -1728,10 +2059,29 @@ class HostConnectionPool {
   static final HostConnectionPool instance = HostConnectionPool._();
   HostConnectionPool._();
 
+  static const int _maxPoolEntries = 32;
+
   final Map<String, HostConnectionClient> _clients =
       <String, HostConnectionClient>{};
 
-  static String _key(String ip, int port) => '$ip:$port';
+  static String _key(String ip, int port) => '${ip.trim()}:$port';
+
+  void _evictIdleIfNeeded() {
+    if (_clients.length < _maxPoolEntries) return;
+    final idleKeys = <String>[];
+    _clients.forEach((key, client) {
+      if (client._disposed ||
+          (client._retainCount <= 0 &&
+              !client._isConnected &&
+              !client._isConnecting)) {
+        idleKeys.add(key);
+      }
+    });
+    for (final k in idleKeys) {
+      _clients.remove(k)?.dispose();
+      if (_clients.length < _maxPoolEntries) break;
+    }
+  }
 
   HostConnectionClient acquire({
     required String hostIp,
@@ -1740,7 +2090,8 @@ class HostConnectionPool {
     bool useTls = false,
     String? certFingerprint,
   }) {
-    final String k = _key(hostIp, port);
+    final String cleanIp = hostIp.trim();
+    final String k = _key(cleanIp, port);
     final String normFp = HostConnectionClient._normalizeFp(certFingerprint ?? '');
     final HostConnectionClient? existing = _clients[k];
     if (existing != null &&
@@ -1751,8 +2102,10 @@ class HostConnectionPool {
       return existing;
     }
     existing?.dispose();
+    _clients.remove(k);
+    _evictIdleIfNeeded();
     final created = HostConnectionClient(
-      hostIp: hostIp,
+      hostIp: cleanIp,
       port: port,
       sharedSecret: sharedSecret,
       useTls: useTls,
@@ -1763,12 +2116,13 @@ class HostConnectionPool {
   }
 
   void invalidate(String hostIp, {int? port}) {
+    final String cleanIp = hostIp.trim();
     if (port != null) {
-      final k = _key(hostIp, port);
+      final k = _key(cleanIp, port);
       _clients.remove(k)?.dispose();
       return;
     }
-    final prefix = '$hostIp:';
+    final prefix = '$cleanIp:';
     final keysToRemove =
         _clients.keys.where((k) => k.startsWith(prefix)).toList(growable: false);
     for (final k in keysToRemove) {

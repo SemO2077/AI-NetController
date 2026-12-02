@@ -20,6 +20,7 @@ export 'wol_hub_panel.dart'
 enum SettingsDeckHub { streaming, touch, wol, history, security, network }
 
 class _SearchableSettingEntry {
+  static final RegExp _wsRe = RegExp(r'\s+');
   final String id;
   final String category;
   final String title;
@@ -44,7 +45,7 @@ class _SearchableSettingEntry {
 
   bool matches(String queryLower) {
     final tokens = queryLower
-        .split(RegExp(r'\s+'))
+        .split(_wsRe)
         .where((t) => t.isNotEmpty)
         .toList(growable: false);
     if (tokens.isEmpty) return true;
@@ -237,6 +238,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
     final int burstCount =
         (rawBurst is num ? rawBurst.toInt() : prefs.wolBurstCount).clamp(1, 5);
 
+    final historyNotifier = ref.read(historyProvider.notifier);
     final String safeIp = NetworkValidators.isValidIpv4(entry.hostIp)
         ? entry.hostIp.trim()
         : '';
@@ -267,20 +269,18 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
       );
     }
 
-    await ref
-        .read(historyProvider.notifier)
-        .recordWol(
-          mac: result.mac.isNotEmpty ? result.mac : mac,
-          hostName: entry.hostName,
-          hostIp: entry.hostIp,
-          success: result.success,
-          port: result.port,
-          broadcastIp: broadcastIp,
-          burstCount: result.burstCount,
-          latencyMs: result.latencyMs,
-          targets: result.targets,
-          error: result.error,
-        );
+    await historyNotifier.recordWol(
+      mac: result.mac.isNotEmpty ? result.mac : mac,
+      hostName: entry.hostName,
+      hostIp: entry.hostIp,
+      success: result.success,
+      port: result.port,
+      broadcastIp: broadcastIp,
+      burstCount: result.burstCount,
+      latencyMs: result.latencyMs,
+      targets: result.targets,
+      error: result.error,
+    );
 
     if (!mounted) return;
     _notify(
@@ -2525,7 +2525,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
       title: 'AI NetController Mobile',
       subtitle: 'Impeller Hardware Engine • AI-NET/3.0-SECURE Protocol',
       trailing: Text(
-        'v0.85.0-alpha',
+        'v0.110.0-beta',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(

@@ -385,6 +385,15 @@ class _TouchFeedbackPainter extends CustomPainter {
   final Color accentColor;
   final Color dragColor;
 
+  final Paint _fillPaint = Paint()..style = PaintingStyle.fill;
+  final Paint _strokePaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..isAntiAlias = true;
+  final Paint _arcPaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeCap = StrokeCap.round
+    ..isAntiAlias = true;
+
   _TouchFeedbackPainter({
     required this.controller,
     required Listenable repaint,
@@ -440,38 +449,35 @@ class _TouchFeedbackPainter extends CustomPainter {
 
     if (isDragging) {
       // Soft radial drag-active glow
-      final Paint glowPaint = Paint()
+      _fillPaint
+        ..color = Colors.white
         ..shader = RadialGradient(
           colors: [
             ringColor.withValues(alpha: 0.34 * opacity),
             ringColor.withValues(alpha: 0.0),
           ],
-        ).createShader(Rect.fromCircle(center: pos, radius: outerRadius * 1.45))
-        ..style = PaintingStyle.fill;
-      canvas.drawCircle(pos, outerRadius * 1.45, glowPaint);
+        ).createShader(Rect.fromCircle(center: pos, radius: outerRadius * 1.45));
+      canvas.drawCircle(pos, outerRadius * 1.45, _fillPaint);
+      _fillPaint.shader = null;
     }
 
     // Crisp outer target ring
-    final Paint ringPaint = Paint()
+    _strokePaint
       ..color = ringColor.withValues(alpha: (isDragging ? 0.92 : 0.78) * opacity)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = isDragging ? 2.4 : 1.8
-      ..isAntiAlias = true;
-    canvas.drawCircle(pos, outerRadius, ringPaint);
+      ..strokeWidth = isDragging ? 2.4 : 1.8;
+    canvas.drawCircle(pos, outerRadius, _strokePaint);
 
     // Subtle inner contrast ring for visibility over both light & dark PC windows
-    final Paint contrastPaint = Paint()
+    _strokePaint
       ..color = Colors.white.withValues(alpha: 0.75 * opacity)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.0
-      ..isAntiAlias = true;
-    canvas.drawCircle(pos, outerRadius - 2.2, contrastPaint);
+      ..strokeWidth = 1.0;
+    canvas.drawCircle(pos, outerRadius - 2.2, _strokePaint);
 
     // Precision center reticle dot
-    final Paint dotPaint = Paint()
-      ..color = ringColor.withValues(alpha: 0.95 * opacity)
-      ..style = PaintingStyle.fill;
-    canvas.drawCircle(pos, isDragging ? 4.0 : 2.8, dotPaint);
+    _fillPaint
+      ..shader = null
+      ..color = ringColor.withValues(alpha: 0.95 * opacity);
+    canvas.drawCircle(pos, isDragging ? 4.0 : 2.8, _fillPaint);
   }
 
   void _paintLongPressRing(Canvas canvas, Offset pos, double progress) {
@@ -479,34 +485,29 @@ class _TouchFeedbackPainter extends CustomPainter {
     const double radius = 28.0;
 
     // Subtle backdrop track
-    final Paint trackPaint = Paint()
+    _strokePaint
       ..color = Colors.black.withValues(alpha: 0.32)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 4.0
-      ..isAntiAlias = true;
-    canvas.drawCircle(pos, radius, trackPaint);
+      ..strokeWidth = 4.0;
+    canvas.drawCircle(pos, radius, _strokePaint);
 
     // Filling radial right-click arc
-    final Paint arcPaint = Paint()
+    _arcPaint
       ..color = accentColor.withValues(alpha: 0.95)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.4
-      ..strokeCap = StrokeCap.round
-      ..isAntiAlias = true;
+      ..strokeWidth = 3.4;
 
     canvas.drawArc(
       Rect.fromCircle(center: pos, radius: radius),
       -math.pi / 2.0,
       math.pi * 2.0 * eased,
       false,
-      arcPaint,
+      _arcPaint,
     );
 
     // Inner charging pulse
-    final Paint innerPaint = Paint()
-      ..color = accentColor.withValues(alpha: 0.22 * eased)
-      ..style = PaintingStyle.fill;
-    canvas.drawCircle(pos, 6.0 + (12.0 * eased), innerPaint);
+    _fillPaint
+      ..shader = null
+      ..color = accentColor.withValues(alpha: 0.22 * eased);
+    canvas.drawCircle(pos, 6.0 + (12.0 * eased), _fillPaint);
   }
 
   void _paintRipple(Canvas canvas, _TouchRipple ripple, double t) {
@@ -530,25 +531,21 @@ class _TouchFeedbackPainter extends CustomPainter {
 
     final double radius = 6.0 + (maxRadius - 6.0) * eased;
 
-    final Paint fillPaint = Paint()
-      ..color = baseColor.withValues(alpha: 0.20 * alpha)
-      ..style = PaintingStyle.fill;
-    canvas.drawCircle(ripple.position, radius, fillPaint);
+    _fillPaint
+      ..shader = null
+      ..color = baseColor.withValues(alpha: 0.20 * alpha);
+    canvas.drawCircle(ripple.position, radius, _fillPaint);
 
     // Subtle dark outer contrast halo keeps ripples sharp on bright white PC windows
-    final Paint contrastHalo = Paint()
+    _strokePaint
       ..color = Colors.black.withValues(alpha: 0.28 * alpha)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.2 * (1.0 - 0.35 * t)
-      ..isAntiAlias = true;
-    canvas.drawCircle(ripple.position, radius, contrastHalo);
+      ..strokeWidth = 3.2 * (1.0 - 0.35 * t);
+    canvas.drawCircle(ripple.position, radius, _strokePaint);
 
-    final Paint strokePaint = Paint()
+    _strokePaint
       ..color = baseColor.withValues(alpha: 0.92 * alpha)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.2 * (1.0 - 0.35 * t)
-      ..isAntiAlias = true;
-    canvas.drawCircle(ripple.position, radius, strokePaint);
+      ..strokeWidth = 2.2 * (1.0 - 0.35 * t);
+    canvas.drawCircle(ripple.position, radius, _strokePaint);
 
     // Secondary staggered outer ring for double-tap & right-click clarity
     if (ripple.style == TouchRippleStyle.doubleTap ||
@@ -558,12 +555,10 @@ class _TouchFeedbackPainter extends CustomPainter {
         final double eased2 = Curves.easeOutCubic.transform(t2);
         final double alpha2 = (1.0 - t2).clamp(0.0, 1.0);
         final double radius2 = 8.0 + ((maxRadius + 10.0) - 8.0) * eased2;
-        final Paint ring2 = Paint()
+        _strokePaint
           ..color = Colors.white.withValues(alpha: 0.72 * alpha2)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.6
-          ..isAntiAlias = true;
-        canvas.drawCircle(ripple.position, radius2, ring2);
+          ..strokeWidth = 1.6;
+        canvas.drawCircle(ripple.position, radius2, _strokePaint);
       }
     }
   }

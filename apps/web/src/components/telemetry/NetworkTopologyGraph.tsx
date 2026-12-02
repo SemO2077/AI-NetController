@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import React, { useEffect, useId, useRef, useState, useMemo, useCallback } from 'react';
 import {
   select,
   zoom,
@@ -90,6 +90,12 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
   className = '',
 }) => {
   const { language } = useTranslation();
+  const svgIdPrefix = useId().replace(/:/g, '');
+  const glowFilterId = `${svgIdPrefix}-neon-glow`;
+  const gradGatewayId = `${svgIdPrefix}-grad-gateway`;
+  const gradOnlineId = `${svgIdPrefix}-grad-online`;
+  const gradWarningId = `${svgIdPrefix}-grad-warning`;
+  const gradSleepingId = `${svgIdPrefix}-grad-sleeping`;
   const themeMode = useUIStore((s) => s.themeMode);
   const isLight = themeMode === 'light';
   const containerRef = useRef<HTMLDivElement>(null);
@@ -197,7 +203,7 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
 
     const svg = select(svgRef.current);
 
-    svg.selectAll('.node-latency-badge').text((d: any) => {
+    svg.selectAll<SVGTextElement, TopologyNode>('.node-latency-badge').text((d) => {
       if (d.isController) return `${d.ping ?? 0}ms • ${d.ip}`;
       const host = hosts.find((h) => h.id === d.id);
       if (!host || !host.isOnline) return `OFFLINE • ${d.ip}`;
@@ -205,9 +211,9 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
     });
 
     svg
-      .selectAll('.node-outer-ring')
-      .attr('stroke-width', (d: any) => (d.id === selectedHostId ? 3.5 : 1.75))
-      .attr('stroke', (d: any) => {
+      .selectAll<SVGCircleElement, TopologyNode>('.node-outer-ring')
+      .attr('stroke-width', (d) => (d.id === selectedHostId ? 3.5 : 1.75))
+      .attr('stroke', (d) => {
         if (d.isController) return '#38bdf8';
         const host = hosts.find((h) => h.id === d.id);
         if (quarantinedHosts.includes(d.id) || circuitTrippedHosts.includes(d.id)) return '#f43f5e';
@@ -259,7 +265,7 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
 
     // Glow filter for healthy nodes
     const glowFilter = defs.append('filter')
-      .attr('id', 'neon-glow')
+      .attr('id', glowFilterId)
       .attr('x', '-50%')
       .attr('y', '-50%')
       .attr('width', '200%')
@@ -273,25 +279,25 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
 
     // Gateway node gradient
     const gatewayGrad = defs.append('radialGradient')
-      .attr('id', 'grad-gateway');
+      .attr('id', gradGatewayId);
     gatewayGrad.append('stop').attr('offset', '0%').attr('stop-color', '#38bdf8');
     gatewayGrad.append('stop').attr('offset', '100%').attr('stop-color', '#0284c7');
 
     // Online node gradient
     const onlineGrad = defs.append('radialGradient')
-      .attr('id', 'grad-online');
+      .attr('id', gradOnlineId);
     onlineGrad.append('stop').attr('offset', '0%').attr('stop-color', isLight ? '#a855f7' : '#38bdf8');
     onlineGrad.append('stop').attr('offset', '100%').attr('stop-color', isLight ? '#6366f1' : '#0891b2');
 
     // Warning node gradient
     const warningGrad = defs.append('radialGradient')
-      .attr('id', 'grad-warning');
+      .attr('id', gradWarningId);
     warningGrad.append('stop').attr('offset', '0%').attr('stop-color', '#fbbf24');
     warningGrad.append('stop').attr('offset', '100%').attr('stop-color', '#d97706');
 
     // Sleeping node gradient
     const sleepingGrad = defs.append('radialGradient')
-      .attr('id', 'grad-sleeping');
+      .attr('id', gradSleepingId);
     sleepingGrad.append('stop').attr('offset', '0%').attr('stop-color', isLight ? '#cbd5e1' : '#475569');
     sleepingGrad.append('stop').attr('offset', '100%').attr('stop-color', isLight ? '#94a3b8' : '#1e293b');
 
@@ -312,8 +318,8 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
     const nodesCopy: TopologyNode[] = graphData.nodes.map((d) => ({ ...d }));
     const linksCopy: TopologyLink[] = graphData.links.map((d) => ({
       ...d,
-      source: typeof d.source === 'object' && d.source !== null ? (d.source as any).id : d.source,
-      target: typeof d.target === 'object' && d.target !== null ? (d.target as any).id : d.target,
+      source: typeof d.source === 'object' && d.source !== null ? d.source.id : d.source,
+      target: typeof d.target === 'object' && d.target !== null ? d.target.id : d.target,
     }));
 
     // Create Aspect-Ratio Adaptive D3 Force Simulation
@@ -328,7 +334,7 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
           .distance((d) => (d.linkType === 'uplink' ? forceCfg.uplinkDistance : forceCfg.meshDistance))
           .strength(0.65)
       )
-      .force('charge', forceManyBody().strength((d: any) => (d.isController ? forceCfg.chargeStrength * 1.7 : forceCfg.chargeStrength)))
+      .force('charge', forceManyBody<TopologyNode>().strength((d) => (d.isController ? forceCfg.chargeStrength * 1.7 : forceCfg.chargeStrength)))
       .force('center', forceCenter(width / 2, height / 2))
       .force('collision', forceCollide<TopologyNode>().radius((d) => (d.isController ? forceCfg.gatewayRadius : forceCfg.nodeRadius)))
       .alphaDecay(0.028);
@@ -364,7 +370,7 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
       .join('circle')
       .attr('r', 3)
       .attr('fill', isLight ? '#7c3aed' : '#38bdf8')
-      .attr('filter', 'url(#neon-glow)');
+      .attr('filter', `url(#${glowFilterId})`);
 
     const pulseNodes = pulses.nodes();
     const pulseData = pulses.data();
@@ -382,10 +388,10 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
             // 144Hz Framerate-Independent animation with zero per-frame D3 selection allocation
             const pulseProgress = (elapsed * 0.00048) % 1;
             for (let i = 0; i < pulseNodes.length; i++) {
-              const d = pulseData[i] as any;
-              const src = d?.source;
-              const tgt = d?.target;
-              if (src && tgt && src.x !== undefined && tgt.x !== undefined) {
+              const d = pulseData[i];
+              const src = typeof d?.source === 'object' ? d.source : null;
+              const tgt = typeof d?.target === 'object' ? d.target : null;
+              if (src && tgt && src.x !== undefined && src.y !== undefined && tgt.x !== undefined && tgt.y !== undefined) {
                 const el = pulseNodes[i];
                 el.setAttribute('cx', String(src.x + (tgt.x - src.x) * pulseProgress));
                 el.setAttribute('cy', String(src.y + (tgt.y - src.y) * pulseProgress));
@@ -434,7 +440,7 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
       })
       .attr('stroke-width', (d) => (d.id === selectedHostId ? 3.5 : 1.75))
       .attr('stroke-dasharray', (d) => (!d.isOnline ? '3,3' : 'none'))
-      .attr('filter', (d) => (d.isOnline ? 'url(#neon-glow)' : 'none'))
+      .attr('filter', (d) => (d.isOnline ? `url(#${glowFilterId})` : 'none'))
       .attr('opacity', 0.92);
 
     // Core Solid Circle
@@ -442,9 +448,9 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
       .append('circle')
       .attr('r', (d) => (d.isController ? 20 : 15))
       .attr('fill', (d) => {
-        if (d.isController) return 'url(#grad-gateway)';
-        if (!d.isOnline) return 'url(#grad-sleeping)';
-        return (d.ping ?? 10) <= 25 ? 'url(#grad-online)' : 'url(#grad-warning)';
+        if (d.isController) return `url(#${gradGatewayId})`;
+        if (!d.isOnline) return `url(#${gradSleepingId})`;
+        return (d.ping ?? 10) <= 25 ? `url(#${gradOnlineId})` : `url(#${gradWarningId})`;
       })
       .attr('stroke', '#ffffff')
       .attr('stroke-width', 1.75)
@@ -523,10 +529,10 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
     // Simulation Tick Updates
     simulation.on('tick', () => {
       link
-        .attr('x1', (d: any) => d.source.x)
-        .attr('y1', (d: any) => d.source.y)
-        .attr('x2', (d: any) => d.target.x)
-        .attr('y2', (d: any) => d.target.y);
+        .attr('x1', (d) => (typeof d.source === 'object' ? d.source.x ?? 0 : 0))
+        .attr('y1', (d) => (typeof d.source === 'object' ? d.source.y ?? 0 : 0))
+        .attr('x2', (d) => (typeof d.target === 'object' ? d.target.x ?? 0 : 0))
+        .attr('y2', (d) => (typeof d.target === 'object' ? d.target.y ?? 0 : 0));
 
       node.attr('transform', (d) => `translate(${d.x || 0},${d.y || 0})`);
     });
@@ -561,7 +567,7 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       resizeObserver.disconnect();
     };
-  }, [graphData, isLight]);
+  }, [graphData, isLight, glowFilterId, gradGatewayId, gradOnlineId, gradWarningId, gradSleepingId]);
 
   // Pause / Resume Physics
   const togglePauseSimulation = () => {

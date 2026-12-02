@@ -411,7 +411,9 @@ class AdaptiveScaffold extends StatelessWidget {
                         pressedScale: 0.91,
                         child: ConstrainedBox(
                           constraints: BoxConstraints(
-                            minWidth: isUltraCompact ? 38 : 46,
+                            minWidth: isUltraCompact
+                                ? (navItems.length >= 4 ? 30 : 38)
+                                : 44,
                             minHeight: isShort ? 38 : 44,
                           ),
                           child: AnimatedContainer(
@@ -419,8 +421,8 @@ class AdaptiveScaffold extends StatelessWidget {
                             curve: Curves.easeOutCubic,
                             padding: EdgeInsets.symmetric(
                               horizontal: isSelected
-                                  ? (isUltraCompact ? 11 : 16)
-                                  : (isUltraCompact ? 9 : 13),
+                                  ? (isUltraCompact ? 7 : 13)
+                                  : (isUltraCompact ? 5 : 10),
                               vertical: isShort ? 5 : 8,
                             ),
                             decoration: BoxDecoration(
@@ -446,51 +448,53 @@ class AdaptiveScaffold extends StatelessWidget {
                                     ]
                                   : null,
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                AnimatedScale(
-                                  scale: isSelected ? 1.10 : 1.0,
-                                  duration: dur,
-                                  curve: Curves.easeOutBack,
-                                  child: Icon(
-                                    isSelected
-                                        ? (item.activeIcon ?? item.icon)
-                                        : item.icon,
-                                    size: isUltraCompact ? 17 : 19,
-                                    color: isSelected
-                                        ? activeFg
-                                        : palette.textSecondary,
-                                  ),
-                                ),
-                                if (item.badgeCount != null &&
-                                    item.badgeCount! > 0) ...[
-                                  const SizedBox(width: 4),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 5.5, vertical: 1),
-                                    decoration: BoxDecoration(
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.center,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  AnimatedScale(
+                                    scale: isSelected ? 1.10 : 1.0,
+                                    duration: dur,
+                                    curve: Curves.easeOutBack,
+                                    child: Icon(
+                                      isSelected
+                                          ? (item.activeIcon ?? item.icon)
+                                          : item.icon,
+                                      size: isUltraCompact ? 17 : 19,
                                       color: isSelected
-                                          ? activeFg.withValues(alpha: 0.22)
-                                          : palette.success
-                                              .withValues(alpha: 0.18),
-                                      borderRadius: BorderRadius.circular(10),
+                                          ? activeFg
+                                          : palette.textSecondary,
                                     ),
-                                    child: Text(
-                                      '${item.badgeCount}',
-                                      style: TextStyle(
-                                        fontSize: 9.5,
-                                        fontWeight: FontWeight.w800,
+                                  ),
+                                  if (item.badgeCount != null &&
+                                      item.badgeCount! > 0) ...[
+                                    const SizedBox(width: 4),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 5.5, vertical: 1),
+                                      decoration: BoxDecoration(
                                         color: isSelected
-                                            ? activeFg
-                                            : palette.success,
+                                            ? activeFg.withValues(alpha: 0.22)
+                                            : palette.success
+                                                .withValues(alpha: 0.18),
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Text(
+                                        '${item.badgeCount}',
+                                        style: TextStyle(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: isSelected
+                                              ? activeFg
+                                              : palette.success,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                ],
-                                Flexible(
-                                  child: AnimatedSize(
+                                  ],
+                                  AnimatedSize(
                                     duration: dur,
                                     curve: Curves.easeOutCubic,
                                     child: isSelected
@@ -512,8 +516,8 @@ class AdaptiveScaffold extends StatelessWidget {
                                           )
                                         : const SizedBox.shrink(),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -575,6 +579,12 @@ class AdaptiveScaffold extends StatelessWidget {
   // -------------------------------------------------------------------
   Widget _buildExpandedSplitView(BuildContext context) {
     final palette = context.palette;
+    final double clampedFraction =
+        expandedMasterWidthFraction.isFinite
+            ? expandedMasterWidthFraction.clamp(0.2, 0.8)
+            : 0.35;
+    final int masterFlex = (clampedFraction * 100).round();
+    final int detailFlex = 100 - masterFlex;
     final String? activeTabSubtitle =
         (selectedIndex >= 0 && selectedIndex < navItems.length)
             ? navItems[selectedIndex].label.toUpperCase()
@@ -586,7 +596,7 @@ class AdaptiveScaffold extends StatelessWidget {
         if (selectedIndex == 0) ...[
           // Master Fleet List Pane (Default 35% of remaining space)
           Expanded(
-            flex: (expandedMasterWidthFraction * 100).round(),
+            flex: masterFlex,
             child: Column(
               children: [
                 _buildAppBar(context, subtitle: 'FLEET DIRECTORY'),
@@ -597,7 +607,7 @@ class AdaptiveScaffold extends StatelessWidget {
           VerticalDivider(width: 1, color: palette.dividerColor),
           // Detail Console / Stream / Telemetry Pane (Default 65% of remaining space)
           Expanded(
-            flex: ((1.0 - expandedMasterWidthFraction) * 100).round(),
+            flex: detailFlex,
             child: Container(
               decoration: BoxDecoration(
                 gradient: LinearGradient(

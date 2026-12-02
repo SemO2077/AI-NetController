@@ -12,6 +12,8 @@ import 'package:hive_flutter/hive_flutter.dart';
 import 'security/biometric_security_gate.dart';
 import 'security/network_validators.dart';
 import 'security/secure_secret_store.dart';
+import 'services/ai_companion_controller.dart';
+import 'services/ai_companion_models.dart';
 import 'services/app_preferences.dart';
 import 'services/file_transfer_engine.dart';
 import 'services/history_store.dart';
@@ -20,6 +22,7 @@ import 'services/lan_discovery_service.dart';
 import 'services/os_integrations_manager.dart';
 import 'theme/fluid_theme.dart';
 import 'ui/adaptive_layout_builder.dart';
+import 'ui/ai_companion_tab.dart';
 import 'ui/connection_diagnostics_sheet.dart';
 import 'ui/fullscreen_stream_page.dart';
 import 'ui/host_snapshot_preview.dart';
@@ -56,15 +59,19 @@ void _migrateLegacySecretsIfNeeded() {
     return;
   }
   final legacyBox = Hive.box(_kGhostDevicesBox);
-  final vaultBox = Hive.box(kVaultSecretsBoxName);
-  final keysToMigrate = legacyBox.keys
-      .where((k) {
-        final keyStr = k.toString();
-        return keyStr == _kGlobalSecretKey ||
-            keyStr.startsWith(_kHostSecretPrefix);
-      })
-      .toList(growable: false);
+  if (legacyBox.isEmpty) return;
 
+  // Fast zero-allocation scan: skip migration entirely when no legacy secret keys exist.
+  List<dynamic>? keysToMigrate;
+  for (final k in legacyBox.keys) {
+    final keyStr = k.toString();
+    if (keyStr == _kGlobalSecretKey || keyStr.startsWith(_kHostSecretPrefix)) {
+      (keysToMigrate ??= <dynamic>[]).add(k);
+    }
+  }
+  if (keysToMigrate == null) return;
+
+  final vaultBox = Hive.box(kVaultSecretsBoxName);
   for (final key in keysToMigrate) {
     final val = legacyBox.get(key);
     if (val is String) {
@@ -503,6 +510,7 @@ class FleetNotifier extends StateNotifier<List<HostState>> {
         (sharedSecret != null && sharedSecret.trim().isNotEmpty)
             ? sharedSecret.trim()
             : null;
+    String nextSecret = existing.sharedSecret;
     if (existing.ip != nextIp) {
       HostConnectionPool.instance.invalidate(existing.ip);
       deleteHostPairingSecret(existing.ip);
@@ -514,16 +522,20 @@ class FleetNotifier extends StateNotifier<List<HostState>> {
           certFingerprint: nextFp,
         );
       }
-    }
-
-    String nextSecret = existing.sharedSecret;
-    if (providedSecret != null) {
-      nextSecret = providedSecret;
-      if (existing.ip == nextIp) {
-        saveHostPairingSecret(nextIp, nextSecret, certFingerprint: nextFp);
+      // Preserve migratedSecret in memory immediately without racing async Keystore sealing.
+      nextSecret = migratedSecret.isNotEmpty
+          ? migratedSecret
+          : loadHostPairingSecret(nextIp);
+      if (nextFp.isEmpty) {
+        nextFp = loadHostCertFingerprint(nextIp);
       }
+    } else if (providedSecret != null) {
+      nextSecret = providedSecret;
+      saveHostPairingSecret(nextIp, nextSecret, certFingerprint: nextFp);
     } else {
-      nextSecret = loadHostPairingSecret(nextIp);
+      nextSecret = existing.sharedSecret.isNotEmpty
+          ? existing.sharedSecret
+          : loadHostPairingSecret(nextIp);
       if (nextFp.isEmpty) {
         nextFp = loadHostCertFingerprint(nextIp);
       }
@@ -757,13 +769,24 @@ class FleetNotifier extends StateNotifier<List<HostState>> {
     final viewOnlyRaw = data['view_only_mode'];
     final osRaw = data['os'];
 
-    final cpuVal = cpuRaw is num ? cpuRaw.round().clamp(0, 100) : null;
-    final ramVal = ramRaw is num ? ramRaw.round().clamp(0, 100) : null;
-    final diskVal = diskRaw is num ? diskRaw.round().clamp(0, 100) : null;
-    final coresVal = coresRaw is num ? coresRaw.toInt() : null;
-    final ramUsedVal = ramUsedRaw is num ? ramUsedRaw.toDouble() : null;
-    final ramTotalVal = ramTotalRaw is num ? ramTotalRaw.toDouble() : null;
-    final uptimeVal = uptimeRaw is num ? uptimeRaw.toInt() : null;
+    final cpuVal = (cpuRaw is num && cpuRaw.isFinite)
+        ? cpuRaw.round().clamp(0, 100)
+        : null;
+    final ramVal = (ramRaw is num && ramRaw.isFinite)
+        ? ramRaw.round().clamp(0, 100)
+        : null;
+    final diskVal = (diskRaw is num && diskRaw.isFinite)
+        ? diskRaw.round().clamp(0, 100)
+        : null;
+    final coresVal =
+        (coresRaw is num && coresRaw.isFinite) ? coresRaw.toInt() : null;
+    final ramUsedVal =
+        (ramUsedRaw is num && ramUsedRaw.isFinite) ? ramUsedRaw.toDouble() : null;
+    final ramTotalVal = (ramTotalRaw is num && ramTotalRaw.isFinite)
+        ? ramTotalRaw.toDouble()
+        : null;
+    final uptimeVal =
+        (uptimeRaw is num && uptimeRaw.isFinite) ? uptimeRaw.toInt() : null;
     final viewOnlyVal = viewOnlyRaw is bool ? viewOnlyRaw : null;
     final osVal =
         osRaw is String && osRaw.trim().isNotEmpty ? osRaw.trim() : null;
@@ -895,19 +918,23 @@ class CommandLogItem {
 // =====================================================================
 // ROOT APPLICATION ENTRY WITH PERSISTENCE & CLAMPED ACCESSIBILITY SCALER
 // =====================================================================
+final RegExp _kSixDigitPinRegex = RegExp(r'^\d{6}$');
+
 Future<void> _openHiveBoxSafely(String boxName) async {
   try {
     if (!Hive.isBoxOpen(boxName)) {
       await Hive.openBox(boxName);
     }
-  } catch (e) {
-    debugPrint('Hive box "$boxName" open failed ($e); recreating cleanly.');
+  } on HiveError catch (e) {
+    debugPrint('Hive box "$boxName" corrupted ($e); recreating cleanly.');
     try {
       await Hive.deleteBoxFromDisk(boxName);
       await Hive.openBox(boxName);
     } catch (inner) {
       debugPrint('Hive box "$boxName" recovery failed: $inner');
     }
+  } catch (e) {
+    debugPrint('Hive box "$boxName" open failed (preserving disk data): $e');
   }
 }
 
@@ -1062,10 +1089,11 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       }
       final String ip = (params['host'] ?? params['pair_ip'] ?? '').trim();
       if (!NetworkValidators.isValidIpOrHost(ip)) return false;
-      final int port = int.tryParse(
-            (params['port'] ?? params['pair_port'] ?? '8765').trim(),
-          ) ??
-          8765;
+      final int? parsedPort = int.tryParse(
+        (params['port'] ?? params['pair_port'] ?? '8765').trim(),
+      );
+      if (!NetworkValidators.isValidPort(parsedPort)) return false;
+      final int port = parsedPort!;
       final String pin = (params['pin'] ?? params['pair_pin'] ?? '').trim();
       final String token =
           (params['token'] ?? params['pair_token'] ?? '').trim();
@@ -1077,7 +1105,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       final bool useTls = proto == 'wss' || certFp.isNotEmpty;
 
       String resolvedSecret = token;
-      if (RegExp(r'^\d{6}$').hasMatch(pin)) {
+      if (_kSixDigitPinRegex.hasMatch(pin)) {
         final exchanged = await _pairWithHostPin(
           ip,
           pin,
@@ -1543,10 +1571,19 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           timeout: const Duration(milliseconds: 1100),
         );
         if (!mounted) return;
-        for (final host in udpHosts) {
-          if (!NetworkValidators.isValidIpOrHost(host.ip)) continue;
-          if (!discoveredIps.add(host.ip)) continue;
-          final measuredMs = await _measureTcpLatency(host.ip, host.wsPort);
+        final validUdpHosts = [
+          for (final host in udpHosts)
+            if (NetworkValidators.isValidIpOrHost(host.ip) &&
+                discoveredIps.add(host.ip))
+              host,
+        ];
+        final latencies = await Future.wait(
+          validUdpHosts.map((h) => _measureTcpLatency(h.ip, h.wsPort)),
+        );
+        if (!mounted) return;
+        for (int i = 0; i < validUdpHosts.length; i++) {
+          final host = validUdpHosts[i];
+          final measuredMs = latencies[i];
           final safeName = NetworkValidators.sanitizeLabel(
             host.hostname.trim().isNotEmpty
                 ? host.hostname
@@ -1773,12 +1810,29 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           scrollSensitivity: prefs.scrollSensitivity,
           naturalScroll: prefs.naturalScroll,
           pinchZoomEnabled: prefs.pinchZoomEnabled,
-          onQualityPresetChanged: (preset) => ref
-              .read(appPreferencesProvider.notifier)
-              .setStreamQualityPreset(preset),
-          onTelemetry: (data) => ref
-              .read(fleetProvider.notifier)
-              .updateTelemetryByIp(host.ip, data),
+          onQualityPresetChanged: (preset) {
+            if (!mounted) return;
+            ref
+                .read(appPreferencesProvider.notifier)
+                .setStreamQualityPreset(preset);
+          },
+          onTelemetry: (data) {
+            if (!mounted) return;
+            ref
+                .read(fleetProvider.notifier)
+                .updateTelemetryByIp(host.ip, data);
+          },
+          onAskAiAboutScreen: (frameBytes) {
+            if (!mounted) return;
+            Navigator.of(context).maybePop();
+            _openAiForHost(
+              host,
+              draftPrompt:
+                  'Analyze what is currently on @${host.name}\'s screen and help me with it.',
+              frameBytes: frameBytes,
+              attachVision: frameBytes == null || frameBytes.isEmpty,
+            );
+          },
         ),
       ),
     );
@@ -1830,7 +1884,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
               existing?.certFingerprint.trim().isNotEmpty == true
                   ? existing!.certFingerprint.trim()
                   : loadHostCertFingerprint(ip);
-          if (RegExp(r'^\d{6}$').hasMatch(secret)) {
+          if (_kSixDigitPinRegex.hasMatch(secret)) {
             final exchanged = await _pairWithHostPin(
               ip,
               secret,
@@ -2165,10 +2219,14 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       final fileLen = await targetFile.length();
       if (!mounted) return;
       final engine = FileTransferEngine();
+      final safeFileName = targetFile.uri.pathSegments
+              .where((s) => s.isNotEmpty)
+              .lastOrNull ??
+          'file.bin';
       final progressNotifier = ValueNotifier<TransferProgress>(
         TransferProgress(
           transferId: 0,
-          filename: targetFile.uri.pathSegments.last,
+          filename: safeFileName,
           totalBytes: fileLen,
           bytesSent: 0,
           speedBytesPerSec: 0,
@@ -2842,6 +2900,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                 ),
           );
         }
+        const int maxOllamaStreamChars = 256 * 1024;
         final buf = StringBuffer();
         final done = Completer<void>();
         Timer? idleTimer;
@@ -2854,32 +2913,57 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
 
         bool hadError = false;
         String? ollamaErrorMsg;
-        final sub = client.llmTokenStream.listen((token) {
-          if (token.trimLeft().startsWith('{')) {
-            try {
-              final parsed = jsonDecode(token);
-              if (parsed is Map) {
-                if (parsed['done'] == true) {
-                  if (!done.isCompleted) done.complete();
-                  return;
+        final sub = client.llmTokenStream.listen(
+          (token) {
+            if (token.trimLeft().startsWith('{')) {
+              try {
+                final parsed = jsonDecode(token);
+                if (parsed is Map) {
+                  if (parsed['done'] == true) {
+                    if (!done.isCompleted) done.complete();
+                    return;
+                  }
+                  if (parsed['error'] != null) {
+                    hadError = true;
+                    ollamaErrorMsg = parsed['error'].toString();
+                    final prefix =
+                        buf.isEmpty ? '' : '[Ollama Stream]\n${buf.toString()}\n\n';
+                    updateLatestStatus(
+                      '${prefix}Ollama Error: $ollamaErrorMsg',
+                      isError: true,
+                    );
+                    if (!done.isCompleted) done.complete();
+                    return;
+                  }
                 }
-                if (parsed['error'] != null) {
-                  hadError = true;
-                  ollamaErrorMsg = parsed['error'].toString();
-                  final prefix = buf.isEmpty ? '' : '[Ollama Stream]\n${buf.toString()}\n\n';
-                  updateLatestStatus(
-                    '${prefix}Ollama Error: $ollamaErrorMsg',
-                    isError: true,
-                  );
-                  if (!done.isCompleted) done.complete();
-                  return;
-                }
-              }
-            } catch (_) {}
+              } catch (_) {}
+            }
+            if (buf.length < maxOllamaStreamChars) {
+              final int remaining = maxOllamaStreamChars - buf.length;
+              buf.write(
+                token.length <= remaining ? token : token.substring(0, remaining),
+              );
+            }
+            updateLatestStatus('[Ollama Stream]\n${buf.toString()}');
+            resetIdle(const Duration(seconds: 3));
+          },
+          onDone: () {
+            if (!done.isCompleted) done.complete();
+          },
+        );
+        final stateSub = client.stateStream.listen((snap) {
+          if (!snap.isVaultEstablished && !done.isCompleted) {
+            hadError = true;
+            ollamaErrorMsg ??=
+                snap.errorMessage ?? 'Host disconnected during Ollama stream.';
+            final prefix =
+                buf.isEmpty ? '' : '[Ollama Stream]\n${buf.toString()}\n\n';
+            updateLatestStatus(
+              '$prefix$ollamaErrorMsg',
+              isError: true,
+            );
+            done.complete();
           }
-          buf.write(token);
-          updateLatestStatus('[Ollama Stream]\n${buf.toString()}');
-          resetIdle(const Duration(seconds: 3));
         });
 
         try {
@@ -2930,6 +3014,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           }
         } finally {
           idleTimer?.cancel();
+          await stateSub.cancel();
           await sub.cancel();
         }
         return;
@@ -3044,6 +3129,11 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
         activeIcon: Icons.terminal_rounded,
       ),
       const AdaptiveNavItem(
+        label: 'AI',
+        icon: Icons.auto_awesome_outlined,
+        activeIcon: Icons.auto_awesome_rounded,
+      ),
+      const AdaptiveNavItem(
         label: 'Settings',
         icon: Icons.tune_rounded,
         activeIcon: Icons.tune_rounded,
@@ -3099,25 +3189,91 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           icon: Icon(Icons.explore_outlined, color: primary, size: 20),
           onPressed: () => AdaptiveOnboardingSheet.show(
             context,
+            hostCount: hosts.length,
+            hasAiConfigured: AiProviderId.values.any(
+              (p) => p.requiresApiKey && appSecretStore.hasAiApiKey(p.wireKey),
+            ),
+            onScanWifi: _scanForPcs,
+            onAddHost: () => _showHostEditorDialog(),
+            onOpenAiTab: () => setState(() => _currentTabIndex = 2),
             onCompleted: () => ref
                 .read(appPreferencesProvider.notifier)
                 .setOnboardingCompleted(true),
           ),
         ),
       ],
-      compactBody: _buildBodyForIndex(
-        tier: ScreenTier.compact,
-        hosts: hosts,
-        selectedHost: selectedHost,
+      compactBody: Builder(
+        builder: (_) => _buildBodyForIndex(
+          tier: ScreenTier.compact,
+          hosts: hosts,
+          selectedHost: selectedHost,
+        ),
       ),
-      mediumBody: _buildBodyForIndex(
-        tier: ScreenTier.medium,
-        hosts: hosts,
-        selectedHost: selectedHost,
+      mediumBody: Builder(
+        builder: (_) => _buildBodyForIndex(
+          tier: ScreenTier.medium,
+          hosts: hosts,
+          selectedHost: selectedHost,
+        ),
       ),
-      expandedMasterPane: _buildMasterFleetPane(hosts, selectedHostId),
-      expandedDetailPane: _buildDetailConsolePane(selectedHost),
+      expandedMasterPane: Builder(
+        builder: (_) => _buildMasterFleetPane(hosts, selectedHostId),
+      ),
+      expandedDetailPane: Builder(
+        builder: (_) => _buildDetailConsolePane(selectedHost),
+      ),
     );
+  }
+
+  List<AiTargetHost> _toAiTargetHosts(List<HostState> hosts) {
+    final preferTls = ref.read(appPreferencesProvider).preferTls;
+    return hosts.map((h) {
+      final fp = h.certFingerprint.trim().isNotEmpty
+          ? h.certFingerprint.trim()
+          : loadHostCertFingerprint(h.ip);
+      return AiTargetHost(
+        id: h.id,
+        name: h.name,
+        ip: h.ip,
+        wsPort: h.wsPort,
+        mac: h.mac,
+        isOnline: h.isOnline,
+        cpuUsage: h.cpuUsage,
+        ramUsage: h.ramUsage,
+        diskUsage: h.diskUsage,
+        osName: h.osName,
+        sharedSecret: _resolveSecretForHost(h),
+        useTls: h.useTls || preferTls,
+        certFingerprint: fp,
+      );
+    }).toList(growable: false);
+  }
+
+  void _openAiForHost(
+    HostState host, {
+    String? draftPrompt,
+    Uint8List? frameBytes,
+    bool attachVision = false,
+  }) {
+    _hapticTap();
+    ref.read(selectedHostIdProvider.notifier).state = host.id;
+    VisionAttachment? img;
+    if (frameBytes != null && frameBytes.isNotEmpty) {
+      img = VisionAttachment(
+        hostId: host.id,
+        hostName: host.name,
+        mime: 'image/jpeg',
+        base64: base64Encode(frameBytes),
+      );
+    }
+    ref.read(aiCompanionProvider.notifier).stageContextLaunch(
+          targetHostIds: <String>[host.id],
+          scope: TargetScopeMode.single,
+          draftPrompt: draftPrompt,
+          image: img,
+          attachVision: attachVision,
+        );
+    setState(() => _currentTabIndex = 2);
   }
 
   Widget _buildBodyForIndex({
@@ -3133,6 +3289,8 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       case 1:
         return _buildTerminalCommandsTab(selectedHost, hosts: hosts);
       case 2:
+        return AiCompanionTab(hosts: _toAiTargetHosts(hosts));
+      case 3:
         return _buildSettingsTab(hosts);
       default:
         return _buildCompactListFleet(hosts);
@@ -3210,6 +3368,10 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       appPreferencesProvider.select((p) => p.hasCompletedOnboarding),
     );
     if (hasCompletedOnboarding) return const SizedBox.shrink();
+    final hosts = ref.watch(fleetProvider);
+    final bool hasAiConfigured = AiProviderId.values.any(
+      (p) => p.requiresApiKey && appSecretStore.hasAiApiKey(p.wireKey),
+    );
     final palette = context.palette;
     final primary = palette.primary;
     return Container(
@@ -3248,7 +3410,9 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'New to AI NetController?',
+                  hosts.isEmpty
+                      ? 'Getting Started (1/2: Add Your First PC)'
+                      : 'Getting Started (Next: Try the AI Companion)',
                   style: TextStyle(
                     color: palette.textPrimary,
                     fontWeight: FontWeight.bold,
@@ -3264,11 +3428,17 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                 ),
                 onPressed: () => AdaptiveOnboardingSheet.show(
                   context,
+                  hostCount: hosts.length,
+                  hasAiConfigured: hasAiConfigured,
+                  onScanWifi: _scanForPcs,
+                  onAddHost: () => _showHostEditorDialog(),
+                  onOpenAiTab: () => setState(() => _currentTabIndex = 2),
                   onCompleted: () => ref
                       .read(appPreferencesProvider.notifier)
                       .setOnboardingCompleted(true),
                 ),
-                child: Text('Tour', style: TextStyle(color: primary, fontSize: 12)),
+                child: Text('Guided Tour',
+                    style: TextStyle(color: primary, fontSize: 12)),
               ),
               IconButton(
                 visualDensity: VisualDensity.compact,
@@ -3288,7 +3458,9 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           ),
           const SizedBox(height: 2),
           Text(
-            'Gestures, Wake-on-LAN & PIN pairing tips.',
+            hosts.isEmpty
+                ? 'Start PC Host Agent (.EXE), tap Scan Wi-Fi or open the 5-step Guided Tour.'
+                : '${hosts.length} PC paired • Control live screen or switch to the AI tab.',
             style: TextStyle(
               color: palette.textSecondary,
               fontSize: 11,
@@ -3751,21 +3923,23 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           ),
           const SizedBox(height: 14),
           Text(
-            'No Workstations Found',
+            'Add Your First PC in 3 Easy Steps',
             style: TextStyle(
               color: palette.textPrimary,
               fontSize: 15,
               fontWeight: FontWeight.bold,
             ),
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 8),
           Text(
-            'Scan your Wi-Fi network to detect active PCs running the AI NetController host daemon, or manually register an IP address.',
+            '1. Run the Host Agent .EXE on your Windows PC\n'
+            '2. Tap Scan Wi-Fi or Paste Pairing Link\n'
+            '3. Stream the screen, type, or ask AI to control it.',
             textAlign: TextAlign.center,
             style: TextStyle(
               color: palette.textSecondary,
               fontSize: 12,
-              height: 1.4,
+              height: 1.45,
             ),
           ),
           const SizedBox(height: 18),
@@ -3777,9 +3951,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
               ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: primary,
-                  foregroundColor: palette.isDaylight
-                      ? Colors.white
-                      : const Color(0xFF090B1D),
+                  foregroundColor: palette.onPrimary,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(14),
                   ),
@@ -3794,9 +3966,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                         height: 16,
                         child: CircularProgressIndicator(
                           strokeWidth: 2,
-                          color: palette.isDaylight
-                              ? Colors.white
-                              : const Color(0xFF090B1D),
+                          color: palette.onPrimary,
                         ),
                       )
                     : const Icon(Icons.radar_rounded, size: 18),
@@ -3811,6 +3981,37 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
               ),
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
+                  foregroundColor: primary,
+                  side: BorderSide(color: primary.withValues(alpha: 0.45)),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                ),
+                icon: const Icon(Icons.explore_outlined, size: 18),
+                label:
+                    const Text('Guided Setup', style: TextStyle(fontSize: 12)),
+                onPressed: () => AdaptiveOnboardingSheet.show(
+                  context,
+                  hostCount: 0,
+                  hasAiConfigured: AiProviderId.values.any(
+                    (p) =>
+                        p.requiresApiKey &&
+                        appSecretStore.hasAiApiKey(p.wireKey),
+                  ),
+                  onScanWifi: _scanForPcs,
+                  onAddHost: () => _showHostEditorDialog(),
+                  onOpenAiTab: () => setState(() => _currentTabIndex = 2),
+                  onCompleted: () => ref
+                      .read(appPreferencesProvider.notifier)
+                      .setOnboardingCompleted(true),
+                ),
+              ),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
                   foregroundColor: palette.textPrimary,
                   side: BorderSide(color: palette.dividerColor, width: 1.2),
                   shape: RoundedRectangleBorder(
@@ -3822,7 +4023,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                   ),
                 ),
                 icon: const Icon(Icons.add_rounded, size: 18),
-                label: const Text('Manual Add', style: TextStyle(fontSize: 12)),
+                label: const Text('Add Manually', style: TextStyle(fontSize: 12)),
                 onPressed: () => _showHostEditorDialog(),
               ),
             ],
@@ -4104,6 +4305,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
         ref.read(selectedHostIdProvider.notifier).state = host.id;
         setState(() => _currentTabIndex = 1);
       },
+      onAskAi: () => _openAiForHost(host),
       onSyncClipboard: () => _showHostClipboardActions(host),
       onToggleMute: () => _sendQuickAudioAction(
         host,
@@ -4789,6 +4991,47 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                                         minWidth: 28,
                                         minHeight: 28,
                                       ),
+                                      tooltip: entry.isError
+                                          ? 'Ask AI to fix error'
+                                          : 'Ask AI about output',
+                                      icon: Icon(
+                                        Icons.auto_awesome_rounded,
+                                        size: 14,
+                                        color: entry.isError
+                                            ? palette.accent
+                                            : palette.secondary,
+                                      ),
+                                      onPressed: () {
+                                        final allHosts = ref.read(fleetProvider);
+                                        HostState? target = host;
+                                        if (target == null && allHosts.isNotEmpty) {
+                                          target = allHosts.firstWhere(
+                                            (h) => h.name == entry.hostName,
+                                            orElse: () => allHosts.first,
+                                          );
+                                        }
+                                        final snippet = entry.status.length > 600
+                                            ? '${entry.status.substring(0, 600)}...'
+                                            : entry.status;
+                                        final prompt = entry.isError
+                                            ? 'This command failed on @${entry.hostName}: `${entry.command}`\nOutput:\n$snippet\nExplain the cause and suggest or run a fix.'
+                                            : 'Explain this command output from @${entry.hostName}: `${entry.command}`\nOutput:\n$snippet';
+                                        if (target != null) {
+                                          _openAiForHost(target, draftPrompt: prompt);
+                                        } else {
+                                          ref
+                                              .read(aiCompanionProvider.notifier)
+                                              .stageContextLaunch(draftPrompt: prompt);
+                                          setState(() => _currentTabIndex = 2);
+                                        }
+                                      },
+                                    ),
+                                    IconButton(
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 28,
+                                        minHeight: 28,
+                                      ),
                                       tooltip: 'Copy output',
                                       icon: Icon(
                                         Icons.copy_rounded,
@@ -5050,6 +5293,13 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       onConfirmPurgeAllSecrets: _confirmPurgeAllSecrets,
       onOpenOnboardingGuide: () => AdaptiveOnboardingSheet.show(
         context,
+        hostCount: hosts.length,
+        hasAiConfigured: AiProviderId.values.any(
+          (p) => p.requiresApiKey && appSecretStore.hasAiApiKey(p.wireKey),
+        ),
+        onScanWifi: _scanForPcs,
+        onAddHost: () => _showHostEditorDialog(),
+        onOpenAiTab: () => setState(() => _currentTabIndex = 2),
         onCompleted: () =>
             ref.read(appPreferencesProvider.notifier).setOnboardingCompleted(true),
       ),
@@ -5189,62 +5439,85 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (existing == null)
+              Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: primary.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: primary.withValues(alpha: 0.30)),
+                ),
+                child: TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                  ),
+                  icon: Icon(Icons.qr_code_2_rounded, size: 16, color: primary),
+                  label: Text(
+                    '1-Tap Paste ainet:// Pairing Link',
+                    style: TextStyle(
+                      color: primary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  onPressed: _isSaving
+                      ? null
+                      : () async {
+                          final nav = Navigator.of(context);
+                          setState(() {
+                            _isSaving = true;
+                            _validationError = null;
+                          });
+                          try {
+                            final clip = await Clipboard.getData('text/plain');
+                            final txt = clip?.text?.trim() ?? '';
+                            if (txt.isEmpty || !mounted) {
+                              if (mounted) setState(() => _isSaving = false);
+                              return;
+                            }
+                            final ok = await widget.onPastePairingLink(txt);
+                            if (ok && nav.mounted) {
+                              nav.pop();
+                            } else if (mounted) {
+                              setState(() {
+                                _isSaving = false;
+                                _validationError =
+                                    'Clipboard does not contain a valid ainet://pair or #pair_ip= link.';
+                              });
+                            }
+                          } catch (e) {
+                            if (mounted) {
+                              setState(() {
+                                _isSaving = false;
+                                _validationError =
+                                    'Clipboard pairing failed: $e';
+                              });
+                            }
+                          }
+                        },
+                ),
+              ),
             TextField(
               controller: _nameCtrl,
               style: TextStyle(color: dlgPalette.textPrimary, fontSize: 13),
               decoration: const InputDecoration(
-                labelText: 'Hostname',
-                hintText: 'e.g. WORKSTATION-01',
+                labelText: 'PC Name (Hostname)',
+                hintText: 'e.g. Studio-Desktop',
               ),
             ),
             const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  flex: 3,
-                  child: TextField(
-                    controller: _ipCtrl,
-                    style: TextStyle(
-                      color: dlgPalette.textPrimary,
-                      fontSize: 13,
-                      fontFamily: 'monospace',
-                    ),
-                    decoration: const InputDecoration(
-                      labelText: 'IPv4 or Host',
-                      hintText: '192.168.1.50',
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  flex: 2,
-                  child: TextField(
-                    controller: _portCtrl,
-                    keyboardType: TextInputType.number,
-                    style: TextStyle(
-                      color: dlgPalette.textPrimary,
-                      fontSize: 13,
-                      fontFamily: 'monospace',
-                    ),
-                    decoration: const InputDecoration(
-                      labelText: 'Port',
-                      hintText: '8765',
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
             TextField(
-              controller: _macCtrl,
+              controller: _ipCtrl,
               style: TextStyle(
                 color: dlgPalette.textPrimary,
                 fontSize: 13,
                 fontFamily: 'monospace',
               ),
               decoration: const InputDecoration(
-                labelText: 'MAC Address (Optional for WoL)',
-                hintText: 'AA:BB:CC:DD:EE:FF',
+                labelText: 'PC Wi-Fi IP Address',
+                hintText: '192.168.1.50',
               ),
             ),
             const SizedBox(height: 10),
@@ -5259,57 +5532,78 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
                 fontFamily: 'monospace',
               ),
               decoration: const InputDecoration(
-                labelText: '6-Digit PIN or Pairing Token',
-                hintText: 'e.g. 482910 or ainet_...',
+                labelText: '6-Digit PIN (Shown in PC Agent)',
+                hintText: 'e.g. 482910',
               ),
             ),
             const SizedBox(height: 6),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                ),
-                icon: Icon(Icons.qr_code_2_rounded, size: 16, color: primary),
-                label: Text(
-                  'Paste Pairing Link from Clipboard',
-                  style: TextStyle(color: primary, fontSize: 11.5),
-                ),
-                onPressed: _isSaving
-                    ? null
-                    : () async {
-                        final nav = Navigator.of(context);
-                        final clip = await Clipboard.getData('text/plain');
-                        final txt = clip?.text?.trim() ?? '';
-                        if (txt.isEmpty || !mounted) return;
-                        final ok = await widget.onPastePairingLink(txt);
-                        if (ok && nav.mounted) {
-                          nav.pop();
-                        } else if (mounted) {
-                          setState(() {
-                            _validationError =
-                                'Clipboard does not contain a valid ainet://pair or #pair_ip= link.';
-                          });
-                        }
-                      },
-              ),
-            ),
-            SwitchListTile.adaptive(
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              activeThumbColor: primary,
-              activeTrackColor: primary.withValues(alpha: 0.45),
+            ExpansionTile(
+              initiallyExpanded: existing != null,
+              maintainState: true,
+              tilePadding: EdgeInsets.zero,
+              childrenPadding: const EdgeInsets.only(top: 6),
               title: Text(
-                'Require WSS TLS',
+                'Advanced & Wake-on-LAN (Optional)',
                 style: TextStyle(
                   color: dlgPalette.textSecondary,
                   fontSize: 12,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-              value: _useTls,
-              onChanged:
-                  _isSaving ? null : (v) => setState(() => _useTls = v),
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: _portCtrl,
+                        keyboardType: TextInputType.number,
+                        style: TextStyle(
+                          color: dlgPalette.textPrimary,
+                          fontSize: 13,
+                          fontFamily: 'monospace',
+                        ),
+                        decoration: const InputDecoration(
+                          labelText: 'Port',
+                          hintText: '8765',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      flex: 3,
+                      child: TextField(
+                        controller: _macCtrl,
+                        style: TextStyle(
+                          color: dlgPalette.textPrimary,
+                          fontSize: 13,
+                          fontFamily: 'monospace',
+                        ),
+                        decoration: const InputDecoration(
+                          labelText: 'MAC (Optional WoL)',
+                          hintText: 'AA:BB:CC:DD:EE:FF',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  activeThumbColor: primary,
+                  activeTrackColor: primary.withValues(alpha: 0.45),
+                  title: Text(
+                    'Require WSS TLS',
+                    style: TextStyle(
+                      color: dlgPalette.textSecondary,
+                      fontSize: 12,
+                    ),
+                  ),
+                  value: _useTls,
+                  onChanged:
+                      _isSaving ? null : (v) => setState(() => _useTls = v),
+                ),
+              ],
             ),
             if (_validationError != null) ...[
               const SizedBox(height: 10),
@@ -5378,23 +5672,31 @@ class _HostEditorDialogState extends State<_HostEditorDialog> {
                       : 'PC-$ip';
 
                   final navigator = Navigator.of(context);
-                  final err = await widget.onSave(
-                    name: name,
-                    ip: ip,
-                    port: parsedPort!,
-                    normalizedMac: normalizedMac,
-                    rawSecret: _secretCtrl.text.trim(),
-                    useTls: _useTls,
-                  );
-                  if (!mounted) return;
-                  if (err != null) {
+                  try {
+                    final err = await widget.onSave(
+                      name: name,
+                      ip: ip,
+                      port: parsedPort!,
+                      normalizedMac: normalizedMac,
+                      rawSecret: _secretCtrl.text.trim(),
+                      useTls: _useTls,
+                    );
+                    if (!mounted) return;
+                    if (err != null) {
+                      setState(() {
+                        _isSaving = false;
+                        _validationError = err;
+                      });
+                      return;
+                    }
+                    navigator.pop();
+                  } catch (e) {
+                    if (!mounted) return;
                     setState(() {
                       _isSaving = false;
-                      _validationError = err;
+                      _validationError = 'Failed to save workstation: $e';
                     });
-                    return;
                   }
-                  navigator.pop();
                 },
           child: Text(
             _isSaving
@@ -5607,12 +5909,18 @@ class _PairingSecretDialogState extends State<_PairingSecretDialog> {
               : () async {
                   final navigator = Navigator.of(context);
                   setState(() => _isSaving = true);
-                  final res = await widget.onSubmit(
-                    secretInput: _secretCtrl.text.trim(),
-                    pin: _pinCtrl.text.trim(),
-                  );
-                  if (!mounted) return;
-                  navigator.pop(res);
+                  try {
+                    final res = await widget.onSubmit(
+                      secretInput: _secretCtrl.text.trim(),
+                      pin: _pinCtrl.text.trim(),
+                    );
+                    if (!mounted) return;
+                    navigator.pop(res);
+                  } catch (_) {
+                    if (mounted) {
+                      setState(() => _isSaving = false);
+                    }
+                  }
                 },
           child: Text(
             _isSaving ? 'Pairing...' : 'Save & Pair',

@@ -25,6 +25,15 @@ export type FontFamilyPreset = 'geometric' | 'jakarta' | 'system' | 'mono';
 export type GlassIntensityPreset = 'clear' | 'balanced' | 'frosted';
 export type AmbientModePreset = 'fluid' | 'aurora' | 'cyber' | 'minimal';
 
+export interface PendingAiLaunchContext {
+  prompt?: string;
+  targetHostIds?: string[];
+  scope?: 'single' | 'selected' | 'all' | 'group';
+  attachScreen?: boolean;
+  attachedImage?: { hostId: string; hostName: string; mime: string; base64: string };
+  autoSend?: boolean;
+}
+
 export interface UIState {
   activeTab: NavTab;
   activeModal: ModalType;
@@ -33,6 +42,7 @@ export interface UIState {
   language: Language;
   selectedModel: string;
   pendingChatPrompt: string | null;
+  pendingAiContext: PendingAiLaunchContext | null;
   hasCompletedOnboarding: boolean;
 
   // Apple Liquid Glass, Dual Polarity & Appearance Customization
@@ -58,6 +68,8 @@ export interface UIState {
   toggleLanguage: () => void;
   setSelectedModel: (model: string) => void;
   setPendingChatPrompt: (prompt: string | null) => void;
+  setPendingAiContext: (ctx: PendingAiLaunchContext | null) => void;
+  openAiCompanionWith: (ctx: PendingAiLaunchContext) => void;
   setCompletedOnboarding: () => void;
 
   setThemeMode: (mode: ThemeMode) => void;
@@ -293,6 +305,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   language: getInitialLanguage(),
   selectedModel: getInitialModel(),
   pendingChatPrompt: null,
+  pendingAiContext: null,
   hasCompletedOnboarding: getInitialOnboardingStatus(),
 
   themeMode: initialAppearance.themeMode,
@@ -343,6 +356,8 @@ export const useUIStore = create<UIState>((set, get) => ({
     set({ selectedModel: model });
   },
   setPendingChatPrompt: (prompt) => set({ pendingChatPrompt: prompt }),
+  setPendingAiContext: (ctx) => set({ pendingAiContext: ctx }),
+  openAiCompanionWith: (ctx) => set({ activeTab: 'chat', pendingAiContext: ctx }),
 
   setThemeMode: (themeMode) => {
     try {

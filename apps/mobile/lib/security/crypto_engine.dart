@@ -43,16 +43,32 @@ bool constantTimeEquals(Uint8List a, Uint8List b) {
   return result == 0;
 }
 
-/// RFC 6479 Sliding-Window Anti-Replay Engine (128-bit capacity)
+/// RFC 6479 Sliding-Window Anti-Replay Engine (128-bit zero-allocation fast path)
 class SlidingWindowReplayGuard {
   final int windowSize;
   int _maxSeq = 0;
+  // Zero-allocation 4x32-bit bitset used for all windowSize <= 128 (including default 128).
+  final Uint32List _words = Uint32List(4);
+  late final int _topWordIndex;
+  late final int _topWordMask;
+  // Fallback BigInt bitset only when a caller requests windowSize > 128.
   BigInt _bitmap = BigInt.zero;
+  late final BigInt _bigWindowMask;
   bool _initialized = false;
 
   SlidingWindowReplayGuard({this.windowSize = kWindowSize}) {
     if (windowSize <= 0) {
       throw ArgumentError.value(windowSize, 'windowSize', 'must be > 0');
+    }
+    if (windowSize <= 128) {
+      _topWordIndex = (windowSize - 1) >> 5;
+      final int rem = windowSize & 31;
+      _topWordMask = rem == 0 ? 0xFFFFFFFF : ((1 << rem) - 1);
+      _bigWindowMask = BigInt.zero;
+    } else {
+      _topWordIndex = 3;
+      _topWordMask = 0xFFFFFFFF;
+      _bigWindowMask = (BigInt.one << windowSize) - BigInt.one;
     }
   }
 
@@ -64,6 +80,9 @@ class SlidingWindowReplayGuard {
     if (diff > 0) return true;
     final int absDiff = -diff;
     if (absDiff >= windowSize) return false;
+    if (windowSize <= 128) {
+      return (_words[absDiff >> 5] & (1 << (absDiff & 31))) == 0;
+    }
     final BigInt bitMask = BigInt.one << absDiff;
     return (_bitmap & bitMask) == BigInt.zero;
   }
@@ -72,21 +91,67 @@ class SlidingWindowReplayGuard {
     if (seq <= 0) return false;
     if (!_initialized) {
       _maxSeq = seq;
-      _bitmap = BigInt.one;
+      if (windowSize <= 128) {
+        _words[0] = 1;
+        _words[1] = 0;
+        _words[2] = 0;
+        _words[3] = 0;
+      } else {
+        _bitmap = BigInt.one;
+      }
       _initialized = true;
       return true;
     }
 
     final int diff = seq - _maxSeq;
+    if (windowSize <= 128) {
+      if (diff > 0) {
+        if (diff >= windowSize) {
+          _words[0] = 1;
+          _words[1] = 0;
+          _words[2] = 0;
+          _words[3] = 0;
+        } else {
+          final int wordShift = diff >> 5;
+          final int bitShift = diff & 31;
+          for (int i = _topWordIndex; i >= 0; i--) {
+            final int src = i - wordShift;
+            int v = src >= 0 ? _words[src] : 0;
+            if (bitShift != 0) {
+              v = (v << bitShift) & 0xFFFFFFFF;
+              if (src - 1 >= 0) {
+                v |= (_words[src - 1] >>> (32 - bitShift));
+              }
+            }
+            _words[i] = v;
+          }
+          _words[0] |= 1;
+          _words[_topWordIndex] &= _topWordMask;
+        }
+        _maxSeq = seq;
+        return true;
+      } else {
+        final int absDiff = -diff;
+        if (absDiff >= windowSize) {
+          return false; // Packet fallen outside sliding window
+        }
+        final int wordIdx = absDiff >> 5;
+        final int bitMask = 1 << (absDiff & 31);
+        if ((_words[wordIdx] & bitMask) != 0) {
+          return false; // Duplicate packet detected
+        }
+        _words[wordIdx] |= bitMask;
+        return true;
+      }
+    }
+
     if (diff > 0) {
       if (diff < windowSize) {
-        _bitmap = (_bitmap << diff) | BigInt.one;
+        _bitmap = ((_bitmap << diff) | BigInt.one) & _bigWindowMask;
       } else {
         _bitmap = BigInt.one;
       }
       _maxSeq = seq;
-      final BigInt mask = (BigInt.one << windowSize) - BigInt.one;
-      _bitmap = _bitmap & mask;
       return true;
     } else {
       final int absDiff = -diff;
@@ -549,6 +614,8 @@ class ChaCha20Poly1305Cipher {
     zeroize(_polyPad);
   }
 
+  static final Uint8List _emptyBytes = Uint8List(0);
+
   /// Scrubs all internal scratch buffers held by this cipher instance.
   void dispose() {
     _scrubScratch();
@@ -573,7 +640,7 @@ class ChaCha20Poly1305Cipher {
         'Output buffer too small for ciphertext + 16-byte tag at offset $outOffset',
       );
     }
-    final Uint8List aadData = aad ?? Uint8List(0);
+    final Uint8List aadData = aad ?? _emptyBytes;
     final ByteData srcBd = ByteData.sublistView(plaintext);
     final ByteData dstBd = ByteData.sublistView(out);
     try {
@@ -614,7 +681,7 @@ class ChaCha20Poly1305Cipher {
         ciphertextAndTag.length < 16) {
       return null;
     }
-    final Uint8List aadData = aad ?? Uint8List(0);
+    final Uint8List aadData = aad ?? _emptyBytes;
     final int ctLen = ciphertextAndTag.length - 16;
     final ByteData ctBd = ByteData.sublistView(ciphertextAndTag);
 
@@ -821,48 +888,62 @@ class CryptoEngine {
 
     // Compute Shared Secret via Curve25519 and reject low-order all-zero shared secrets (RFC 7748)
     final Uint8List sharedSecret = X25519.scalarMult(_clientPrivKey, hostPub);
-    int nonZero = 0;
-    for (int i = 0; i < sharedSecret.length; i++) {
-      nonZero |= sharedSecret[i];
-    }
-    if (nonZero == 0) {
-      zeroize(sharedSecret);
-      return null;
-    }
-
-    // Compute HMAC Proof with PSK
-    final BytesBuilder proofData = BytesBuilder();
-    proofData.add(kMagicBytes);
-    proofData.add(hostPub);
-    proofData.add(_clientPubKey);
-    proofData.add(_clientNonceN1);
-    proofData.add(hostNonceN2);
-
-    final Uint8List pskBytes = utf8.encode(preSharedKey.trim());
-    final crypto_pkg.Hmac hmac = crypto_pkg.Hmac(crypto_pkg.sha256, pskBytes);
-    final List<int> hmacDigest = hmac.convert(proofData.toBytes()).bytes;
-    zeroize(pskBytes);
-
-    // Derive Twin Keys via HKDF-SHA256
+    final Uint8List proofBuf = Uint8List(11 + 32 + 32 + 16 + 16);
     final Uint8List salt = Uint8List(_clientNonceN1.length + hostNonceN2.length);
-    salt.setRange(0, _clientNonceN1.length, _clientNonceN1);
-    salt.setRange(_clientNonceN1.length, salt.length, hostNonceN2);
+    final Uint8List pskBytes = utf8.encode(preSharedKey.trim());
+    try {
+      int nonZero = 0;
+      for (int i = 0; i < sharedSecret.length; i++) {
+        nonZero |= sharedSecret[i];
+      }
+      if (nonZero == 0) {
+        return null;
+      }
 
-    // Client TX key = Host RX key
-    _kSend = hkdfExpandAndExtract(salt, sharedSecret, Uint8List.fromList(utf8.encode(kCtxClientTx)), kKeySize);
-    // Client RX key = Host TX key
-    _kRecv = hkdfExpandAndExtract(salt, sharedSecret, Uint8List.fromList(utf8.encode(kCtxHostTx)), kKeySize);
+      // Compute HMAC Proof with PSK
+      proofBuf.setRange(0, 11, kMagicBytes);
+      proofBuf.setRange(11, 43, hostPub);
+      proofBuf.setRange(43, 75, _clientPubKey);
+      proofBuf.setRange(75, 91, _clientNonceN1);
+      proofBuf.setRange(91, 107, hostNonceN2);
 
-    _isEstablished = true;
-    zeroize(sharedSecret);
-    zeroize(_clientPrivKey);
+      final crypto_pkg.Hmac hmac = crypto_pkg.Hmac(crypto_pkg.sha256, pskBytes);
+      final List<int> hmacDigest = hmac.convert(proofBuf).bytes;
 
-    // Assemble response
-    final Uint8List resp = Uint8List(80);
-    resp.setRange(0, 32, _clientPubKey);
-    resp.setRange(32, 48, _clientNonceN1);
-    resp.setRange(48, 80, hmacDigest);
-    return resp;
+      // Derive Twin Keys via HKDF-SHA256
+      salt.setRange(0, _clientNonceN1.length, _clientNonceN1);
+      salt.setRange(_clientNonceN1.length, salt.length, hostNonceN2);
+
+      // Client TX key = Host RX key
+      _kSend = hkdfExpandAndExtract(
+        salt,
+        sharedSecret,
+        Uint8List.fromList(utf8.encode(kCtxClientTx)),
+        kKeySize,
+      );
+      // Client RX key = Host TX key
+      _kRecv = hkdfExpandAndExtract(
+        salt,
+        sharedSecret,
+        Uint8List.fromList(utf8.encode(kCtxHostTx)),
+        kKeySize,
+      );
+
+      _isEstablished = true;
+      zeroize(_clientPrivKey);
+
+      // Assemble response
+      final Uint8List resp = Uint8List(80);
+      resp.setRange(0, 32, _clientPubKey);
+      resp.setRange(32, 48, _clientNonceN1);
+      resp.setRange(48, 80, hmacDigest);
+      return resp;
+    } finally {
+      zeroize(sharedSecret);
+      zeroize(proofBuf);
+      zeroize(salt);
+      zeroize(pskBytes);
+    }
   }
 
   /// Encrypts an outgoing packet payload into a single allocation:
@@ -877,13 +958,26 @@ class CryptoEngine {
       }
       _txSeq = forcedSeq;
     } else {
+      if (_txSeq >= 0x7FFFFFFFFFFFFFFE) {
+        throw StateError("CryptoEngine nonce sequence exhausted; rekey required.");
+      }
       _txSeq++;
     }
 
     final Uint8List out = Uint8List(kNonceSize + plaintext.length + kTagSize);
-    final ByteData nonceBd = ByteData.sublistView(out, 0, kNonceSize);
-    nonceBd.setUint32(0, 0, Endian.big);
-    nonceBd.setUint64(4, _txSeq, Endian.big);
+    final int seq = _txSeq;
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    out[4] = (seq >>> 56) & 0xFF;
+    out[5] = (seq >>> 48) & 0xFF;
+    out[6] = (seq >>> 40) & 0xFF;
+    out[7] = (seq >>> 32) & 0xFF;
+    out[8] = (seq >>> 24) & 0xFF;
+    out[9] = (seq >>> 16) & 0xFF;
+    out[10] = (seq >>> 8) & 0xFF;
+    out[11] = seq & 0xFF;
     final Uint8List nonceView = Uint8List.sublistView(out, 0, kNonceSize);
 
     ChaCha20Poly1305.encryptInto(_kSend!, nonceView, plaintext, out, kNonceSize, aad: aad);
@@ -902,20 +996,39 @@ class CryptoEngine {
       }
       _txSeq = forcedSeq;
     } else {
+      if (_txSeq >= 0x7FFFFFFFFFFFFFFE) {
+        throw StateError("CryptoEngine nonce sequence exhausted; rekey required.");
+      }
       _txSeq++;
     }
 
+    final int seq = _txSeq;
     final int wireLen = kNonceSize + plaintext.length + kTagSize;
     final Uint8List out = Uint8List(12 + wireLen);
     out[0] = 0xC5;
     out[1] = 0x71;
     out[2] = opcode & 0xFF;
     out[3] = 0x02;
-    final ByteData bd = ByteData.sublistView(out);
-    bd.setUint32(4, _txSeq & 0xFFFFFFFF, Endian.big);
-    bd.setUint32(8, wireLen, Endian.big);
-    bd.setUint32(12, 0, Endian.big);
-    bd.setUint64(16, _txSeq, Endian.big);
+    out[4] = (seq >>> 24) & 0xFF;
+    out[5] = (seq >>> 16) & 0xFF;
+    out[6] = (seq >>> 8) & 0xFF;
+    out[7] = seq & 0xFF;
+    out[8] = (wireLen >>> 24) & 0xFF;
+    out[9] = (wireLen >>> 16) & 0xFF;
+    out[10] = (wireLen >>> 8) & 0xFF;
+    out[11] = wireLen & 0xFF;
+    out[12] = 0;
+    out[13] = 0;
+    out[14] = 0;
+    out[15] = 0;
+    out[16] = (seq >>> 56) & 0xFF;
+    out[17] = (seq >>> 48) & 0xFF;
+    out[18] = (seq >>> 40) & 0xFF;
+    out[19] = (seq >>> 32) & 0xFF;
+    out[20] = (seq >>> 24) & 0xFF;
+    out[21] = (seq >>> 16) & 0xFF;
+    out[22] = (seq >>> 8) & 0xFF;
+    out[23] = seq & 0xFF;
 
     final Uint8List hdrAad = Uint8List.sublistView(out, 0, 12);
     final Uint8List nonceView = Uint8List.sublistView(out, 12, 24);
@@ -930,21 +1043,29 @@ class CryptoEngine {
       return null;
     }
 
-    final Uint8List nonce = Uint8List.sublistView(framedPayload, 0, kNonceSize);
-    final Uint8List ctAndTag = Uint8List.sublistView(framedPayload, kNonceSize);
-
-    final ByteData nonceBd = ByteData.sublistView(framedPayload, 0, kNonceSize);
-    final int epoch = nonceBd.getUint32(0, Endian.big);
+    final int epoch = (framedPayload[0] << 24) |
+        (framedPayload[1] << 16) |
+        (framedPayload[2] << 8) |
+        framedPayload[3];
     if (epoch != 0) {
       return null;
     }
-    final int seq = nonceBd.getUint64(4, Endian.big);
+    final int seq = (framedPayload[4] << 56) |
+        (framedPayload[5] << 48) |
+        (framedPayload[6] << 40) |
+        (framedPayload[7] << 32) |
+        (framedPayload[8] << 24) |
+        (framedPayload[9] << 16) |
+        (framedPayload[10] << 8) |
+        framedPayload[11];
 
     // Check replay eligibility BEFORE committing state, then verify Poly1305 MAC first
     if (!_replayGuard.canAccept(seq)) {
       return null;
     }
 
+    final Uint8List nonce = Uint8List.sublistView(framedPayload, 0, kNonceSize);
+    final Uint8List ctAndTag = Uint8List.sublistView(framedPayload, kNonceSize);
     final Uint8List? plaintext = ChaCha20Poly1305.decrypt(_kRecv!, nonce, ctAndTag, aad: aad);
     if (plaintext == null) {
       return null;

@@ -215,6 +215,7 @@ class _WolHubPanelState extends ConsumerState<WolHubPanel> {
     required int burstCount,
     required bool sendGratuitousArp,
   }) async {
+    final historyNotifier = ref.read(historyProvider.notifier);
     final String safeIp = NetworkValidators.isValidIpv4(targetIp)
         ? targetIp.trim()
         : '';
@@ -245,21 +246,19 @@ class _WolHubPanelState extends ConsumerState<WolHubPanel> {
       );
     }
 
-    await ref
-        .read(historyProvider.notifier)
-        .recordWol(
-          mac: result.mac.isNotEmpty ? result.mac : targetMac,
-          hostName: hostName,
-          hostIp: targetIp.trim(),
-          success: result.success,
-          port: result.port,
-          broadcastIp: safeBroadcast,
-          burstCount: result.burstCount,
-          latencyMs: result.latencyMs,
-          targets: result.targets,
-          error: result.error,
-          extraMeta: <String, dynamic>{'garp': sendGratuitousArp},
-        );
+    await historyNotifier.recordWol(
+      mac: result.mac.isNotEmpty ? result.mac : targetMac,
+      hostName: hostName,
+      hostIp: targetIp.trim(),
+      success: result.success,
+      port: result.port,
+      broadcastIp: safeBroadcast,
+      burstCount: result.burstCount,
+      latencyMs: result.latencyMs,
+      targets: result.targets,
+      error: result.error,
+      extraMeta: <String, dynamic>{'garp': sendGratuitousArp},
+    );
 
     return result;
   }

@@ -1,5 +1,4 @@
 import express, { Request, Response, NextFunction } from 'express';
-import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
@@ -10,8 +9,9 @@ import os from 'os';
 import crypto from 'crypto';
 import net from 'net';
 import dns from 'dns/promises';
-import { WebCryptoVault } from './src/utils/cryptoVault.ts';
+import { runEncryptedAgentRpc } from './agentRpc.ts';
 import { validateLanAgentHost } from './src/utils/networkGuard.ts';
+import { AiCompanionService, AiProviderKind, isPrivateLanOrLoopbackUrl } from './aiCompanionService.ts';
 
 dotenv.config();
 
@@ -19,8 +19,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../..');
 const RELEASES_PUBLIC_DIR = path.resolve(ROOT_DIR, 'public/releases');
-const APP_VERSION = '0.100.0';
-const APP_VERSION_LABEL = '0.100.00-beta';
+const APP_VERSION = '0.110.0';
+const APP_VERSION_LABEL = '0.110.00-beta';
 const PROTOCOL_VERSION = 'AI-NET/3.0-SECURE';
 
 const app = express();
@@ -55,10 +55,6 @@ function getUiSettingsPath(): string {
   return path.join(getAppDataDir(), 'ui_settings.json');
 }
 
-function getHostMemoryPath(): string {
-  return path.join(getAppDataDir(), 'host_memory.json');
-}
-
 interface PersistedUiSettings {
   isAutoDiscovery: boolean;
   isHitlEnabled: boolean;
@@ -75,13 +71,37 @@ const DEFAULT_UI_SETTINGS: PersistedUiSettings = {
   isSystemStateAlerts: true,
 };
 
+let cachedUiSettings: { exists: boolean; mtimeMs: number; size: number; data: PersistedUiSettings } | null = null;
+
 function readPersistedUiSettings(): PersistedUiSettings {
   try {
     const p = getUiSettingsPath();
-    if (!fs.existsSync(p)) return { ...DEFAULT_UI_SETTINGS };
+    let exists = false;
+    let mtimeMs = 0;
+    let size = 0;
+    try {
+      const st = fs.statSync(p);
+      exists = true;
+      mtimeMs = st.mtimeMs;
+      size = st.size;
+    } catch {
+      exists = false;
+    }
+    if (
+      cachedUiSettings &&
+      cachedUiSettings.exists === exists &&
+      cachedUiSettings.mtimeMs === mtimeMs &&
+      cachedUiSettings.size === size
+    ) {
+      return { ...cachedUiSettings.data };
+    }
+    if (!exists) {
+      cachedUiSettings = { exists: false, mtimeMs: 0, size: 0, data: { ...DEFAULT_UI_SETTINGS } };
+      return { ...DEFAULT_UI_SETTINGS };
+    }
     const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
     if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_UI_SETTINGS };
-    return {
+    const normalized: PersistedUiSettings = {
       isAutoDiscovery:
         typeof parsed.isAutoDiscovery === 'boolean'
           ? parsed.isAutoDiscovery
@@ -103,6 +123,8 @@ function readPersistedUiSettings(): PersistedUiSettings {
           ? parsed.isSystemStateAlerts
           : DEFAULT_UI_SETTINGS.isSystemStateAlerts,
     };
+    cachedUiSettings = { exists, mtimeMs, size, data: { ...normalized } };
+    return normalized;
   } catch {
     return { ...DEFAULT_UI_SETTINGS };
   }
@@ -126,27 +148,14 @@ function writeJsonFileAtomic(filePath: string, data: unknown): void {
 }
 
 function writePersistedUiSettings(settings: PersistedUiSettings): void {
-  writeJsonFileAtomic(getUiSettingsPath(), settings);
-}
-
-interface HostMemoryRecord {
-  persistent: string[];
-  session: string[];
-}
-
-function readAllHostMemory(): Record<string, HostMemoryRecord> {
+  const p = getUiSettingsPath();
+  writeJsonFileAtomic(p, settings);
   try {
-    const p = getHostMemoryPath();
-    if (!fs.existsSync(p)) return {};
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    const st = fs.statSync(p);
+    cachedUiSettings = { exists: true, mtimeMs: st.mtimeMs, size: st.size, data: { ...settings } };
   } catch {
-    return {};
+    cachedUiSettings = null;
   }
-}
-
-function writeAllHostMemory(store: Record<string, HostMemoryRecord>): void {
-  writeJsonFileAtomic(getHostMemoryPath(), store);
 }
 
 function detectPrimaryLanIp(): string {
@@ -167,7 +176,13 @@ function isLoopbackIp(addr?: string | null): boolean {
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === '::ffff:127.0.0.1';
 }
 
+let cachedAllowedOrigins: { origins: Set<string>; expiresAt: number } | null = null;
+
 function getAllowedOrigins(): Set<string> {
+  const now = Date.now();
+  if (cachedAllowedOrigins && now < cachedAllowedOrigins.expiresAt) {
+    return cachedAllowedOrigins.origins;
+  }
   const allowed = new Set<string>(['localhost', '127.0.0.1', '[::1]', '::1']);
   if (ALLOW_LAN_WEB) {
     const nets = os.networkInterfaces();
@@ -194,6 +209,7 @@ function getAllowedOrigins(): Set<string> {
       allowed.add(clean);
     }
   }
+  cachedAllowedOrigins = { origins: allowed, expiresAt: now + 30_000 };
   return allowed;
 }
 
@@ -206,8 +222,8 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader(
     'Content-Security-Policy',
     process.env.NODE_ENV === 'production'
-      ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' ws: wss:; worker-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
-      : "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' ws: wss: http://localhost:* http://127.0.0.1:*; worker-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
+      ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; worker-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
+      : "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss: http://localhost:* http://127.0.0.1:*; worker-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
   );
 
   const origin = req.headers.origin;
@@ -396,6 +412,21 @@ function getPythonBin(): string {
   return process.platform === 'win32' ? 'python' : 'python3';
 }
 
+function createSafeDaemonConfigEnv(): NodeJS.ProcessEnv {
+  const safeEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    const upper = k.toUpperCase();
+    if (
+      upper === 'AI_AGENT_SECRET' ||
+      upper === 'CST_AGENT_SECRET' ||
+      !SCRUBBED_CHILD_ENV_KEYS.has(upper)
+    ) {
+      safeEnv[k] = v;
+    }
+  }
+  return safeEnv;
+}
+
 async function loadDaemonConfig(forceRefresh = false): Promise<DaemonConfigData> {
   const now = Date.now();
   const currentMtime = getDaemonConfigMtimeMs();
@@ -417,20 +448,25 @@ async function loadDaemonConfig(forceRefresh = false): Promise<DaemonConfigData>
   const loaded = await new Promise<DaemonConfigData>((resolve) => {
     const pyScript =
       'import json,sys; sys.path.insert(0,"agent"); from daemon_config import load_config; print(json.dumps(load_config()))';
-    execFile(getPythonBin(), ['-c', pyScript], { cwd: ROOT_DIR, timeout: 4000 }, (err, stdout) => {
-      if (!err && stdout) {
-        try {
-          const parsed = JSON.parse(stdout.trim());
-          if (parsed && typeof parsed === 'object') {
-            resolve(parsed);
-            return;
+    execFile(
+      getPythonBin(),
+      ['-c', pyScript],
+      { cwd: ROOT_DIR, timeout: 4000, windowsHide: true, env: createSafeDaemonConfigEnv() },
+      (err, stdout) => {
+        if (!err && stdout) {
+          try {
+            const parsed = JSON.parse(stdout.trim());
+            if (parsed && typeof parsed === 'object') {
+              resolve(parsed);
+              return;
+            }
+          } catch {
+            // Fall back below
           }
-        } catch {
-          // Fall back below
         }
+        resolve({});
       }
-      resolve({});
-    });
+    );
   });
 
   cachedDaemonConfig = { data: loaded, loadedAt: Date.now(), mtimeMs: getDaemonConfigMtimeMs() };
@@ -461,12 +497,16 @@ function updateDaemonConfig(
       const child = spawn(getPythonBin(), ['-c', pyScript], {
         cwd: ROOT_DIR,
         stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: createSafeDaemonConfigEnv(),
       });
       let stdout = '';
       const timer = setTimeout(() => {
         try {
           child.kill();
-        } catch {}
+        } catch {
+          // ignore kill errors
+        }
         done(false);
       }, 5000);
       child.stdout.on('data', (chunk) => {
@@ -509,6 +549,7 @@ function saveDaemonConfigPatch(patch: Partial<DaemonConfigData>): Promise<Daemon
 // =====================================================================
 const activeSessions = new Map<string, { expiresAt: number; ip: string }>();
 const MAX_ACTIVE_SESSIONS = 500;
+const MAX_AUTH_FAIL_BUCKETS = 10_000;
 const authFailBuckets = new Map<string, { count: number; lockedUntil: number; windowStart: number }>();
 
 const sessionCleanupInterval = setInterval(() => {
@@ -568,6 +609,10 @@ function parseCookies(header?: string): Record<string, string> {
   return out;
 }
 
+function isRequestHttps(req: Request): boolean {
+  return req.secure || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+}
+
 function issueSessionCookie(req: Request, res: Response, clientIp: string): string {
   if (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
     const oldestKey = activeSessions.keys().next().value;
@@ -575,7 +620,7 @@ function issueSessionCookie(req: Request, res: Response, clientIp: string): stri
   }
   const sid = crypto.randomBytes(24).toString('hex');
   activeSessions.set(sid, { expiresAt: Date.now() + SESSION_TTL_MS, ip: clientIp });
-  const isHttps = req.secure || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+  const isHttps = isRequestHttps(req);
   res.setHeader(
     'Set-Cookie',
     `${SESSION_COOKIE_NAME}=${sid}; Path=/; HttpOnly; SameSite=Strict${isHttps ? '; Secure' : ''}; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
@@ -658,6 +703,10 @@ app.post('/api/auth/session', async (req: Request, res: Response) => {
     safeTimingEqual(candidate, pin);
 
   if (!safeTimingEqual(candidate, secret) && !pinValid) {
+    if (authFailBuckets.size >= MAX_AUTH_FAIL_BUCKETS && !authFailBuckets.has(clientIp)) {
+      const oldestKey = authFailBuckets.keys().next().value;
+      if (oldestKey) authFailBuckets.delete(oldestKey);
+    }
     const nextCount = rec && now - rec.windowStart < 15 * 60_000 ? rec.count + 1 : 1;
     authFailBuckets.set(clientIp, {
       count: nextCount,
@@ -675,7 +724,11 @@ app.post('/api/auth/logout', (req: Request, res: Response) => {
   const cookies = parseCookies(req.headers.cookie);
   const sid = cookies[SESSION_COOKIE_NAME];
   if (sid) activeSessions.delete(sid);
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`);
+  const isHttps = isRequestHttps(req);
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict${isHttps ? '; Secure' : ''}; Max-Age=0`
+  );
   return res.json({ authenticated: false });
 });
 
@@ -746,17 +799,7 @@ function isPrivateOrSpecialIp(ip: string): boolean {
 }
 
 function isAllowedAgentTargetIp(rawIp: string): boolean {
-  const clean = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!clean || net.isIP(clean) === 0) return false;
-  if (isLoopbackIp(clean)) return true;
-  if (net.isIPv4(clean)) {
-    const [a, b] = clean.split('.').map(Number);
-    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-  }
-  if (net.isIPv6(clean)) {
-    return clean.startsWith('fc') || clean.startsWith('fd') || /^fe[89ab]/.test(clean);
-  }
-  return false;
+  return validateLanAgentHost(rawIp).ok;
 }
 
 async function validateExternalHttpUrl(
@@ -831,73 +874,11 @@ async function validateExternalHttpUrl(
 }
 
 // =====================================================================
-// DYNAMIC AI MODEL REGISTRY (Real Active Models Only)
+// AI DEFAULTS & SYSTEM INSTRUCTIONS
 // =====================================================================
-export interface AIModelDescriptor {
-  id: string;
-  name: string;
-  provider: 'gemini' | 'ollama' | 'deepseek' | 'openai' | 'custom';
-  description: string;
-  contextWindow: string;
-  isCustom?: boolean;
-  endpointUrl?: string;
-  apiKeyUrl?: string;
-}
-
 const DEFAULT_OLLAMA_BASE = (process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/+$/, '');
 
-let DYNAMIC_MODELS: AIModelDescriptor[] = [
-  {
-    id: 'gemini-2.5-flash',
-    name: 'Gemini 2.5 Flash (Default)',
-    provider: 'gemini',
-    description: 'Fast multimodal reasoning model for real-time fleet triage and remote PC orchestration',
-    contextWindow: '1.0M tokens',
-  },
-  {
-    id: 'gemini-2.5-pro',
-    name: 'Gemini 2.5 Pro',
-    provider: 'gemini',
-    description: 'Deep reasoning model for packet inspection, AST firewall auditing, and complex diagnostics',
-    contextWindow: '1.0M tokens',
-  },
-  {
-    id: 'gemini-2.0-flash',
-    name: 'Gemini 2.0 Flash',
-    provider: 'gemini',
-    description: 'Low-latency agentic model for rapid structured tool execution',
-    contextWindow: '1.0M tokens',
-  },
-  {
-    id: 'deepseek-r1:latest',
-    name: 'DeepSeek-R1 (Local / Ollama)',
-    provider: 'ollama',
-    description: 'Local Ollama reasoning model via 127.0.0.1:11434',
-    contextWindow: '128k tokens',
-    endpointUrl: DEFAULT_OLLAMA_BASE,
-  },
-  {
-    id: 'qwen2.5-coder:latest',
-    name: 'Qwen 2.5 Coder (Local / Ollama)',
-    provider: 'ollama',
-    description: 'Local coding & shell script assistant via Ollama 127.0.0.1:11434',
-    contextWindow: '128k tokens',
-    endpointUrl: DEFAULT_OLLAMA_BASE,
-  },
-];
-
-function getGenAI() {
-  return new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'ai-netcontroller-server',
-      },
-    },
-  });
-}
-
-function resolveSupportedGeminiModel(requested?: string): string {
+function resolveSupportedModelId(requested?: string): string {
   if (!requested || typeof requested !== 'string') return 'gemini-2.5-flash';
   const clean = requested.trim();
   if (/^gemini-(?:1\.[05]|3\.\d)/i.test(clean) || clean === 'gemini-flash-latest' || clean === 'gemini-pro') {
@@ -984,6 +965,8 @@ function sampleRealCpuPercent(): number {
   prevCpuSnapshot = { idle, total };
   return lastCpuPercent;
 }
+// Prime baseline CPU snapshot at boot so first telemetry poll reports a real delta
+sampleRealCpuPercent();
 
 let cachedDiskPercent = 0;
 let lastDiskSampleTime = 0;
@@ -993,10 +976,9 @@ function sampleRealDiskPercent(): number {
   if (now - lastDiskSampleTime < 5000) return cachedDiskPercent;
   lastDiskSampleTime = now;
   try {
-    const statfn = (fs as any).statfsSync;
-    if (typeof statfn === 'function') {
+    if (typeof fs.statfsSync === 'function') {
       const rootPath = path.parse(process.cwd()).root || '/';
-      const stat = statfn(rootPath);
+      const stat = fs.statfsSync(rootPath);
       const totalBlocks = Number(stat.blocks || 0);
       const freeBlocks = Number(stat.bfree || 0);
       if (totalBlocks > 0) {
@@ -1034,7 +1016,9 @@ function probeTcpPortWithRtt(ip: string, port: number, timeoutMs = 450): Promise
       const rttMs = Math.max(1, Math.round(performance.now() - start));
       try {
         sock.destroy();
-      } catch {}
+      } catch {
+        // ignore destroy errors
+      }
       resolve({ open, rttMs });
     };
     sock.setTimeout(timeoutMs);
@@ -1054,219 +1038,87 @@ async function dispatchLiveAgentCommand(
   port: number,
   messagePayload: Record<string, unknown>,
   awaitEvent?: string,
-  timeoutMs = 6000
+  timeoutMs = 6000,
+  authToken?: string
 ): Promise<{ ok: boolean; response?: any; error?: string; requiresHostApproval?: boolean }> {
-  const hostCheck = validateLanAgentHost(targetHost);
-  if (!hostCheck.ok) {
-    return {
-      ok: false,
-      error: hostCheck.error,
-    };
-  }
-  const host = hostCheck.host;
-  const wsHost = hostCheck.wsHost;
-  const safePort = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 8765;
-  const probe = await probeTcpPortWithRtt(host, safePort, 500);
-  if (!probe.open) {
-    return {
-      ok: false,
-      error: `Host Agent daemon is offline (no listener on ws://${wsHost}:${safePort}). Launch AI_NetController_HostAgent first.`,
-    };
-  }
+  const secret = authToken?.trim() || (await getControlSecret());
+  let dispatchTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const secret = await getControlSecret();
-  return new Promise((resolve) => {
-    let ws: WebSocket;
-    let settled = false;
-    let authenticated = false;
-    let challengeResponded = false;
-    let vault: WebCryptoVault | null = null;
-    let vaultReady = false;
-    let commandSent = false;
-    let dispatchTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const packPlainFrame = (opcode: number, seq: number, payloadBytes: Uint8Array): Uint8Array<ArrayBuffer> => {
-      const out = new Uint8Array(12 + payloadBytes.length);
-      const dv = new DataView(out.buffer);
-      out[0] = 0xc5;
-      out[1] = 0x71;
-      out[2] = opcode & 0xff;
-      out[3] = 0x00;
-      dv.setUint32(4, seq >>> 0, false);
-      dv.setUint32(8, payloadBytes.length >>> 0, false);
-      out.set(payloadBytes, 12);
-      return out;
-    };
-
-    const finish = (result: { ok: boolean; response?: any; error?: string; requiresHostApproval?: boolean }) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (dispatchTimer !== null) {
-        clearTimeout(dispatchTimer);
-        dispatchTimer = null;
-      }
-      try {
-        vault?.close();
-      } catch {}
-      vault = null;
-      try {
-        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-          ws.close(1000, 'Control request complete');
-        }
-      } catch {}
-      resolve(result);
-    };
-
-    const safeWsSend = (data: string | Uint8Array<ArrayBuffer>): boolean => {
-      try {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(data);
-          return true;
-        }
-        finish({ ok: false, error: 'Host Agent socket closed before message dispatch' });
-        return false;
-      } catch (err: any) {
-        finish({ ok: false, error: err?.message || 'Failed to transmit message to Host Agent' });
-        return false;
-      }
-    };
-
-    const sendEncryptedCommand = () => {
-      if (commandSent || !vault || !vaultReady) return;
-      commandSent = true;
-      const action = String(messagePayload.action || '').toUpperCase();
-      let opcode = 0x08;
-      let payloadBytes: Uint8Array;
-      if (action === 'EXECUTE_PROMPT') {
-        opcode = 0x04;
-        payloadBytes = Buffer.from(String(messagePayload.command || messagePayload.prompt || ''), 'utf-8');
-      } else if (action === 'CLIPBOARD_SYNC') {
-        opcode = 0x07;
-        payloadBytes = Buffer.from(String(messagePayload.text || ''), 'utf-8');
-      } else if (
-        action === 'APPROVAL_RESPONSE' ||
-        action === 'PANIC_KILL_ALL' ||
-        action === 'PANIC' ||
-        action === 'DISCONNECT_CLIENT'
-      ) {
-        opcode = 0x05;
-        payloadBytes = Buffer.from(JSON.stringify(messagePayload), 'utf-8');
-      } else {
-        opcode = 0x08;
-        payloadBytes = Buffer.from(JSON.stringify(messagePayload), 'utf-8');
-      }
-      if (!safeWsSend(vault.encryptWirePacket(opcode, payloadBytes))) return;
-      if (!awaitEvent) {
-        dispatchTimer = setTimeout(() => finish({ ok: true, response: { event: 'DISPATCHED_AEAD' } }), 50);
-      }
-    };
-
-    const timer = setTimeout(() => {
-      finish({ ok: false, error: `Timed out communicating with Host Agent on ws://${wsHost}:${safePort}` });
-    }, timeoutMs);
-
-    try {
-      ws = new WebSocket(`ws://${wsHost}:${safePort}`);
-      ws.binaryType = 'arraybuffer';
-    } catch (err: any) {
-      finish({ ok: false, error: err?.message || 'WebSocket connection initialization failed' });
-      return;
+  const clearDispatchTimer = () => {
+    if (dispatchTimer !== null) {
+      clearTimeout(dispatchTimer);
+      dispatchTimer = null;
     }
+  };
 
-    let outboundSeq = 0;
-
-    ws.addEventListener('message', (ev) => {
-      if (ev.data instanceof ArrayBuffer || ArrayBuffer.isView(ev.data)) {
-        const bytes =
-          ev.data instanceof ArrayBuffer
-            ? new Uint8Array(ev.data)
-            : new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength);
-        if (bytes.length < 12 || bytes[0] !== 0xc5 || bytes[1] !== 0x71) return;
-        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        const opcode = dv.getUint8(2);
-        const flags = dv.getUint8(3);
-        const seq = dv.getUint32(4, false);
-        const len = dv.getUint32(8, false);
-        if (len > 10 * 1024 * 1024 || bytes.length !== 12 + len) return;
-        const payload = bytes.subarray(12, 12 + len);
-
-        if (opcode === 0x06) {
-          // IMPORTANT: Check 'OK_AUTHENTICATED' (16 ASCII bytes!) BEFORE treating len === 16 as a nonce challenge!
-          const statusStr = len <= 64 ? Buffer.from(payload).toString('utf-8').trim() : '';
-          if (statusStr === 'OK_AUTHENTICATED' || statusStr === 'AUTH_OK') {
-            authenticated = true;
-            if (!vault) {
-              vault = new WebCryptoVault(secret);
-            }
-            safeWsSend(packPlainFrame(0x06, 0, vault.createMutualInitPayload()));
-            return;
-          }
-          if (statusStr === 'OK_ECDH_VAULT') {
-            if (!vault || !vault.isKeysReady) {
-              finish({ ok: false, error: 'Unexpected OK_ECDH_VAULT before key derivation' });
-              return;
-            }
-            vault.confirmEstablished();
-            vaultReady = true;
-            sendEncryptedCommand();
-            return;
-          }
-          if (len === 16 && !authenticated && !challengeResponded) {
-            challengeResponded = true;
-            const sig = crypto
-              .createHmac('sha256', Buffer.from(secret, 'utf-8'))
-              .update(payload)
-              .digest();
-            safeWsSend(packPlainFrame(0x06, seq, sig));
-            return;
-          }
-          if (authenticated && vault && !vault.isKeysReady && (len === 91 || len === 59)) {
-            const resp80 = vault.processHostChallenge(payload);
-            if (!resp80) {
-              finish({ ok: false, error: 'Host ECDH mutual authentication failed' });
-              return;
-            }
-            safeWsSend(packPlainFrame(0x06, 0, resp80));
-            return;
-          }
-          if (statusStr) {
-            finish({ ok: false, error: statusStr });
-          }
-          return;
+  try {
+    return await runEncryptedAgentRpc<{ ok: boolean; response?: any; error?: string; requiresHostApproval?: boolean }>({
+      targetHost,
+      port,
+      secret,
+      timeoutMs,
+      probeTimeoutMs: 500,
+      closeReason: 'Control request complete',
+      probeTcpPort: probeTcpPortWithRtt,
+      onInvalidHost: (error) => ({ ok: false, error }),
+      onOffline: (wsHost, safePort) => ({
+        ok: false,
+        error: `Host Agent daemon is offline (no listener on ws://${wsHost}:${safePort}). Launch AI_NetController_HostAgent first.`,
+      }),
+      onError: (error) => ({ ok: false, error }),
+      onTimeout: (wsHost, safePort) => ({
+        ok: false,
+        error: `Timed out communicating with Host Agent on ws://${wsHost}:${safePort}`,
+      }),
+      onCloseBeforeFinish: (code, reason) => ({
+        ok: false,
+        error: reason || `Agent closed connection cleanly (code ${code})`,
+      }),
+      onVaultReady: (sendEncrypted, finish) => {
+        const action = String(messagePayload.action || '').toUpperCase();
+        let opcode = 0x08;
+        let payloadBytes: Uint8Array;
+        if (action === 'EXECUTE_PROMPT') {
+          opcode = 0x04;
+          payloadBytes = Buffer.from(String(messagePayload.command || messagePayload.prompt || ''), 'utf-8');
+        } else if (action === 'CLIPBOARD_SYNC') {
+          opcode = 0x07;
+          payloadBytes = Buffer.from(String(messagePayload.text || ''), 'utf-8');
+        } else if (
+          action === 'APPROVAL_RESPONSE' ||
+          action === 'PANIC_KILL_ALL' ||
+          action === 'PANIC' ||
+          action === 'DISCONNECT_CLIENT'
+        ) {
+          opcode = 0x05;
+          payloadBytes = Buffer.from(JSON.stringify(messagePayload), 'utf-8');
+        } else {
+          opcode = 0x08;
+          payloadBytes = Buffer.from(JSON.stringify(messagePayload), 'utf-8');
         }
-
-        if (!authenticated) {
-          if (opcode === 0xee) {
-            const errStr = Buffer.from(payload).toString('utf-8');
-            finish({ ok: false, error: errStr || 'Agent authentication rejected' });
-          }
-          return;
+        if (!sendEncrypted(opcode, payloadBytes)) return;
+        if (!awaitEvent) {
+          dispatchTimer = setTimeout(() => {
+            clearDispatchTimer();
+            finish({ ok: true, response: { event: 'DISPATCHED_AEAD' } });
+          }, 50);
         }
-
-        let effectiveOpcode = opcode;
-        let effectivePayload = payload;
-        if ((flags & 0x02) !== 0) {
-          if (!vault || !vaultReady) return;
-          const dec = vault.decryptWirePacket(bytes);
-          if (!dec) return;
-          effectiveOpcode = dec.opcode;
-          effectivePayload = dec.plaintext;
-        } else if (vaultReady && opcode !== 0xee) {
-          return;
-        }
-
+      },
+      onDecryptedFrame: (effectiveOpcode, effectivePayload, finish) => {
         try {
           const text = Buffer.from(effectivePayload).toString('utf-8');
           const parsedBin = text.startsWith('{') ? JSON.parse(text) : { output: text };
           if (effectiveOpcode === 0xee) {
+            clearDispatchTimer();
             finish({ ok: false, error: parsedBin.error || parsedBin.output || 'Agent returned OP_ERR' });
           } else if (
             effectiveOpcode === 0x04 &&
             (!awaitEvent || awaitEvent === 'EXECUTION_RESULT' || awaitEvent === 'SHELL_RESULT')
           ) {
+            clearDispatchTimer();
             finish({ ok: true, response: { event: 'EXECUTION_RESULT', ...parsedBin } });
           } else if (effectiveOpcode === 0x05) {
+            clearDispatchTimer();
             if (parsedBin.event === 'PANIC_ACK' && (!awaitEvent || awaitEvent === 'PANIC_ACK')) {
               finish({ ok: true, response: parsedBin });
             } else if (parsedBin.event === 'DISCONNECT_ACK' && (!awaitEvent || awaitEvent === 'DISCONNECT_ACK')) {
@@ -1285,61 +1137,11 @@ async function dispatchLiveAgentCommand(
         } catch {
           // ignore malformed payload
         }
-        return;
-      }
-
-      if (typeof ev.data !== 'string') return;
-      if (vaultReady) return;
-      let parsed: any;
-      try {
-        parsed = JSON.parse(ev.data);
-      } catch {
-        return;
-      }
-
-      if (!authenticated) {
-        if (parsed.event === 'AUTHENTICATED') {
-          authenticated = true;
-          outboundSeq += 1;
-          if (!safeWsSend(JSON.stringify({ ...messagePayload, _seq: outboundSeq }))) return;
-          if (!awaitEvent) {
-            dispatchTimer = setTimeout(() => finish({ ok: true, response: parsed }), 40);
-          }
-        } else if (parsed.event === 'ERROR') {
-          finish({ ok: false, error: parsed.error || 'Agent authentication rejected' });
-        }
-        return;
-      }
-
-      if (parsed.event === 'APPROVAL_REQUIRED') {
-        finish({
-          ok: false,
-          requiresHostApproval: true,
-          response: parsed,
-          error: parsed.reason || 'Host Agent requires local desktop HITL approval for this command.',
-        });
-      } else if (awaitEvent && parsed.event === awaitEvent) {
-        finish({ ok: true, response: parsed });
-      } else if (parsed.event === 'PANIC_ACK' && messagePayload.action === 'PANIC_KILL_ALL') {
-        finish({ ok: true, response: parsed });
-      } else if (parsed.event === 'ERROR') {
-        finish({ ok: false, error: parsed.error || 'Agent rejected command' });
-      }
+      },
     });
-
-    ws.addEventListener('error', () => {
-      finish({ ok: false, error: `WebSocket error communicating with ws://${wsHost}:${safePort}` });
-    });
-
-    ws.addEventListener('close', (ev) => {
-      if (!settled) {
-        finish({
-          ok: false,
-          error: ev.reason || `Agent closed connection cleanly (code ${ev.code})`,
-        });
-      }
-    });
-  });
+  } finally {
+    clearDispatchTimer();
+  }
 }
 
 let cachedManifestCheck: { hasAsInvoker: boolean; checkedAt: number } | null = null;
@@ -1444,14 +1246,16 @@ app.get('/api/health', async (_req: Request, res: Response) => {
     const cfg = await loadDaemonConfig();
     const port = Number(cfg.port || 8765);
     const probe = await probeTcpPortWithRtt('127.0.0.1', port, 250);
+    const providers = aiCompanion.getPublicProviders();
+    const models = aiCompanion.getAllModels();
     return res.json({
       status: 'online',
       daemonOnline: probe.open,
       protocol: PROTOCOL_VERSION,
       version: APP_VERSION,
       timestamp: new Date().toISOString(),
-      hasApiKey: Boolean(process.env.GEMINI_API_KEY),
-      models: DYNAMIC_MODELS.map(({ id, name, provider, description, contextWindow, isCustom }) => ({
+      hasApiKey: providers.some((p) => p.hasApiKey),
+      models: models.map(({ id, name, provider, description, contextWindow, isCustom }) => ({
         id,
         name,
         provider,
@@ -1460,8 +1264,8 @@ app.get('/api/health', async (_req: Request, res: Response) => {
         isCustom,
       })),
     });
-  } catch (err: any) {
-    return res.status(500).json({ status: 'degraded', error: err?.message || 'Health check failed' });
+  } catch (err: unknown) {
+    return res.status(500).json({ status: 'degraded', error: err instanceof Error ? err.message : 'Health check failed' });
   }
 });
 
@@ -1471,8 +1275,34 @@ app.get('/api/health', async (_req: Request, res: Response) => {
 let cachedReleasesPayload: { data: any; timestamp: number } | null = null;
 const RELEASES_CACHE_TTL_MS = 30_000;
 
+function compareSemver(aRaw: string, bRaw: string): number {
+  const clean = (s: string) =>
+    s
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const a = clean(aRaw);
+  const b = clean(bRaw);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const av = a[i] || 0;
+    const bv = b[i] || 0;
+    if (av !== bv) return av > bv ? 1 : -1;
+  }
+  return 0;
+}
+
+function getSortedReleaseDirs(): string[] {
+  if (!fs.existsSync(RELEASES_PUBLIC_DIR)) return [];
+  return fs
+    .readdirSync(RELEASES_PUBLIC_DIR, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && /^v\d+/.test(d.name))
+    .map((d) => d.name)
+    .sort((a, b) => compareSemver(b, a));
+}
+
 function readFirstAvailableManifest(): any {
-  const candidates = ['v0.100.0', 'v0.90.0', 'v0.80.0', 'v0.70.0', 'v0.60.0', 'v0.51.0', 'v0.50.0', 'v0.35.0', 'v0.32.0', 'v0.31.3', 'v0.30.0'];
+  const candidates = Array.from(new Set([...getSortedReleaseDirs(), `v${APP_VERSION}`]));
   for (const ver of candidates) {
     const p = path.join(RELEASES_PUBLIC_DIR, ver, 'RELEASE_MANIFEST.json');
     if (fs.existsSync(p)) {
@@ -1495,15 +1325,7 @@ app.get('/api/releases', (_req: Request, res: Response) => {
     const manifest = readFirstAvailableManifest();
     const patchNotesPath = path.join(ROOT_DIR, 'PATCH_NOTES.md');
     const patchNotes = fs.existsSync(patchNotesPath) ? fs.readFileSync(patchNotesPath, 'utf-8') : '';
-
-    const dirs = fs.existsSync(RELEASES_PUBLIC_DIR)
-      ? fs
-          .readdirSync(RELEASES_PUBLIC_DIR, { withFileTypes: true })
-          .filter((d) => d.isDirectory() && /^v\d+/.test(d.name))
-          .map((d) => d.name)
-          .sort()
-          .reverse()
-      : [];
+    const dirs = getSortedReleaseDirs();
 
     const payload = {
       success: true,
@@ -1513,8 +1335,8 @@ app.get('/api/releases', (_req: Request, res: Response) => {
     };
     cachedReleasesPayload = { data: payload, timestamp: now };
     return res.json(payload);
-  } catch (err: any) {
-    return res.status(500).json({ error: err?.message || 'Failed to read release manifest' });
+  } catch (err: unknown) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to read release manifest' });
   }
 });
 
@@ -1523,21 +1345,31 @@ app.post('/api/releases/rebuild', requireControlAuth, (_req: Request, res: Respo
   if (!fs.existsSync(scriptPath)) {
     return res.status(404).json({ success: false, error: 'scripts/build_release_binaries.py not found' });
   }
-  execFile(getPythonBin(), [scriptPath], { cwd: ROOT_DIR, timeout: 120_000, env: createSafeChildEnv() }, (err, stdout, stderr) => {
-    cachedReleasesPayload = null;
-    if (err) {
-      return res.status(500).json({ success: false, error: stderr || err.message });
+  execFile(
+    getPythonBin(),
+    [scriptPath],
+    { cwd: ROOT_DIR, timeout: 120_000, windowsHide: true, env: createSafeChildEnv() },
+    (err, stdout, stderr) => {
+      cachedReleasesPayload = null;
+      if (err) {
+        return res.status(500).json({ success: false, error: stderr || err.message });
+      }
+      return res.json({
+        success: true,
+        output: stdout.trim(),
+        manifest: readFirstAvailableManifest(),
+      });
     }
-    return res.json({
-      success: true,
-      output: stdout.trim(),
-      manifest: readFirstAvailableManifest(),
-    });
-  });
+  );
 });
 
 const EXPORTABLE_SOURCE_MAP: Record<string, { label: string; lang: string; relPath: string }> = {
   'agent/agent.py': { label: 'Python Host Agent Core (agent.py)', lang: 'python', relPath: 'agent/agent.py' },
+  'agent/ai_host_companion.py': {
+    label: 'Host AI Companion Control Engine (ai_host_companion.py)',
+    lang: 'python',
+    relPath: 'agent/ai_host_companion.py',
+  },
   'agent/command_ast_firewall.py': {
     label: 'Command AST Firewall (command_ast_firewall.py)',
     lang: 'python',
@@ -1545,6 +1377,11 @@ const EXPORTABLE_SOURCE_MAP: Record<string, { label: string; lang: string; relPa
   },
   'agent/crypto_vault.py': { label: 'X25519 + ChaCha20 Vault (crypto_vault.py)', lang: 'python', relPath: 'agent/crypto_vault.py' },
   'agent/daemon_config.py': { label: 'DPAPI Daemon Config (daemon_config.py)', lang: 'python', relPath: 'agent/daemon_config.py' },
+  'agent/packaging.py': {
+    label: 'Pure-Python Build, Authenticode Sign & MSIX Packaging (agent/packaging.py)',
+    lang: 'python',
+    relPath: 'agent/packaging.py',
+  },
   'apps/web/src/utils/binaryFramer.ts': {
     label: 'Web Binary Protocol Framer (binaryFramer.ts)',
     lang: 'typescript',
@@ -1579,6 +1416,11 @@ const EXPORTABLE_SOURCE_MAP: Record<string, { label: string; lang: string; relPa
     label: 'Compilation & Release Packaging Guide (docs/COMPILATION_GUIDE.md)',
     lang: 'markdown',
     relPath: 'docs/COMPILATION_GUIDE.md',
+  },
+  'scripts/ainet.py': {
+    label: 'Unified Cross-Platform CLI (scripts/ainet.py)',
+    lang: 'python',
+    relPath: 'scripts/ainet.py',
   },
   'scripts/build_android_app.py': {
     label: 'Instant Android APK Builder (scripts/build_android_app.py)',
@@ -1632,115 +1474,62 @@ app.get('/api/source-files', requireControlAuth, (req: Request, res: Response) =
 // =====================================================================
 // AI MODELS & LIVE INFERENCE ENDPOINTS
 // =====================================================================
-const customModelApiKeys = new Map<string, string>();
-const BUILTIN_MODEL_IDS = new Set([
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-2.0-flash',
-  'deepseek-r1:latest',
-  'qwen2.5-coder:latest',
-]);
 
 app.get('/api/ai/models', requireControlAuth, (_req: Request, res: Response) => {
+  const models = aiCompanion.getAllModels();
+  const providers = aiCompanion.getPublicProviders();
   return res.json({
     success: true,
-    models: DYNAMIC_MODELS.map((m) => ({
+    models: models.map((m) => ({
       ...m,
-      isBuiltIn: BUILTIN_MODEL_IDS.has(m.id),
-      hasCustomApiKey: customModelApiKeys.has(m.id),
+      hasCustomApiKey: m.hasApiKey,
     })),
-    hasApiKey: Boolean(process.env.GEMINI_API_KEY),
-    ollamaEndpoint: DEFAULT_OLLAMA_BASE,
+    providers,
+    hasApiKey: providers.some((p) => p.hasApiKey),
+    ollamaEndpoint: providers.find((p) => p.id === 'ollama')?.endpointUrl || DEFAULT_OLLAMA_BASE,
   });
 });
 
-const ALLOWED_AI_PROVIDERS = new Set<AIModelDescriptor['provider']>([
-  'gemini',
-  'ollama',
-  'deepseek',
-  'openai',
-  'custom',
-]);
-
 app.post('/api/ai/models', requireControlAuth, async (req: Request, res: Response) => {
   try {
-    const { id, name, provider = 'custom', description = '', contextWindow = '128k', endpointUrl, apiKeyUrl, apiKey } = req.body || {};
+    const {
+      id,
+      name,
+      provider = 'custom',
+      description = '',
+      contextWindow = '128k',
+      supportsVision = false,
+      endpointUrl,
+      apiKey,
+      relayHostIp,
+      relayHostPort,
+      relayBackend,
+    } = req.body || {};
     if (!id || !name) {
       return res.status(400).json({ error: 'Model ID and Name are required' });
     }
-    const cleanProvider = String(provider || 'custom').trim().toLowerCase() as AIModelDescriptor['provider'];
-    if (!ALLOWED_AI_PROVIDERS.has(cleanProvider)) {
-      return res.status(400).json({ error: `Unsupported AI provider: ${cleanProvider}` });
-    }
-    if ((cleanProvider === 'custom' || cleanProvider === 'deepseek' || cleanProvider === 'openai') && !String(endpointUrl || '').trim()) {
-      return res.status(400).json({ error: 'Endpoint URL is required for custom/OpenAI-compatible AI model providers' });
-    }
-
-    let validatedEndpointUrl: string | undefined;
-    if (endpointUrl) {
-      const check = await validateExternalHttpUrl(String(endpointUrl), {
-        allowLoopback: cleanProvider === 'ollama',
-      });
-      if (!check.valid) {
-        return res.status(400).json({ error: check.error });
-      }
-      validatedEndpointUrl = check.normalized;
-    }
-
-    let validatedApiKeyUrl: string | undefined;
-    if (apiKeyUrl) {
-      const check = await validateExternalHttpUrl(String(apiKeyUrl), {
-        requireHttps: true,
-        allowLoopback: false,
-      });
-      if (!check.valid) {
-        return res.status(400).json({ error: `Invalid apiKeyUrl: ${check.error}` });
-      }
-      validatedApiKeyUrl = check.normalized;
-    }
-
-    const cleanId = String(id).trim().toLowerCase().replace(/[^a-z0-9_.:-]/g, '-').slice(0, 96);
-    if (!cleanId) {
-      return res.status(400).json({ error: 'Invalid model identifier' });
-    }
-    if (BUILTIN_MODEL_IDS.has(cleanId)) {
-      return res.status(400).json({ error: 'Built-in AI models cannot be overwritten' });
-    }
-    const existingIndex = DYNAMIC_MODELS.findIndex((m) => m.id === cleanId);
-    if (existingIndex < 0 && DYNAMIC_MODELS.length >= 32) {
-      return res.status(400).json({ error: 'Maximum custom model registry limit (32) reached' });
-    }
-
-    const newDescriptor: AIModelDescriptor = {
-      id: cleanId,
-      name: String(name).trim().slice(0, 120),
+    const cleanProvider = String(provider || 'custom').trim().toLowerCase() as AiProviderKind;
+    const saved = await aiCompanion.addOrUpdateCustomModel({
+      id: String(id),
+      name: String(name),
       provider: cleanProvider,
-      description: String(description).trim().slice(0, 300) || 'Custom AI Model Endpoint',
-      contextWindow: String(contextWindow).trim().slice(0, 40) || '128k tokens',
-      isCustom: true,
-      endpointUrl: validatedEndpointUrl,
-      apiKeyUrl: validatedApiKeyUrl,
-    };
-
-    if (typeof apiKey === 'string' && apiKey.trim()) {
-      customModelApiKeys.set(cleanId, apiKey.trim());
+      description: String(description || ''),
+      contextWindow: String(contextWindow || '128k'),
+      supportsVision: Boolean(supportsVision),
+      endpointUrl: endpointUrl ? String(endpointUrl) : undefined,
+      apiKey: typeof apiKey === 'string' ? apiKey : undefined,
+      relayHostIp: relayHostIp ? String(relayHostIp) : undefined,
+      relayHostPort: relayHostPort ? Number(relayHostPort) : undefined,
+      relayBackend,
+    });
+    if (!saved.ok) {
+      return res.status(400).json({ error: saved.error });
     }
-
-    if (existingIndex >= 0) {
-      DYNAMIC_MODELS[existingIndex] = newDescriptor;
-    } else {
-      DYNAMIC_MODELS.push(newDescriptor);
-    }
-
     return res.json({
       success: true,
-      model: { ...newDescriptor, isBuiltIn: BUILTIN_MODEL_IDS.has(cleanId), hasCustomApiKey: customModelApiKeys.has(cleanId) },
-      models: DYNAMIC_MODELS.map((m) => ({
-        ...m,
-        isBuiltIn: BUILTIN_MODEL_IDS.has(m.id),
-        hasCustomApiKey: customModelApiKeys.has(m.id),
-      })),
-      message: `Model '${newDescriptor.name}' saved successfully.`,
+      model: { ...saved.model, isBuiltIn: false, hasCustomApiKey: Boolean(apiKey) },
+      models: saved.models,
+      message: `Model '${saved.model?.name}' saved successfully.`,
     });
   } catch (err: any) {
     console.error('[API /api/ai/models POST error]:', err);
@@ -1750,18 +1539,13 @@ app.post('/api/ai/models', requireControlAuth, async (req: Request, res: Respons
 
 app.delete('/api/ai/models/:id', requireControlAuth, (req: Request, res: Response) => {
   const id = String(req.params.id || '');
-  if (BUILTIN_MODEL_IDS.has(id)) {
-    return res.status(400).json({ error: 'Built-in AI models cannot be deleted' });
+  const out = aiCompanion.deleteCustomModel(id);
+  if (!out.ok) {
+    return res.status(400).json({ error: out.error });
   }
-  DYNAMIC_MODELS = DYNAMIC_MODELS.filter((m) => m.id !== id);
-  customModelApiKeys.delete(id);
   return res.json({
     success: true,
-    models: DYNAMIC_MODELS.map((m) => ({
-      ...m,
-      isBuiltIn: BUILTIN_MODEL_IDS.has(m.id),
-      hasCustomApiKey: customModelApiKeys.has(m.id),
-    })),
+    models: out.models,
     message: `Model '${id}' removed successfully.`,
   });
 });
@@ -1839,7 +1623,7 @@ app.get('/api/memory/:hostId', requireControlAuth, (req: Request, res: Response)
   if (!isValidMemoryHostId(hostId)) {
     return res.status(400).json({ error: 'Invalid hostId' });
   }
-  const store = readAllHostMemory();
+  const store = aiCompanion.readAllMemory();
   const hasSavedRecord = Object.prototype.hasOwnProperty.call(store, hostId);
   const record = hasSavedRecord ? store[hostId] : { persistent: [], session: [] };
   return res.json({
@@ -1865,15 +1649,16 @@ app.post('/api/memory/:hostId', requireControlAuth, (req: Request, res: Response
             .slice(0, 200)
         : [];
 
-    const store = readAllHostMemory();
-    const prev = Object.prototype.hasOwnProperty.call(store, hostId)
-      ? store[hostId]
-      : { persistent: [], session: [] };
+    const prev = aiCompanion.getHostMemory(hostId);
     const body = req.body || {};
 
-    const nextRecord: HostMemoryRecord = {
+    const nextRecord = {
+      ...prev,
+      defaults: prev.defaults && typeof prev.defaults === 'object' ? prev.defaults : {},
+      aliases: prev.aliases && typeof prev.aliases === 'object' ? prev.aliases : {},
       persistent: Array.isArray(prev.persistent) ? prev.persistent : [],
       session: Array.isArray(prev.session) ? prev.session : [],
+      updatedAt: Date.now(),
     };
 
     if (body.type === 'persistent' && Array.isArray(body.instructions)) {
@@ -1889,9 +1674,8 @@ app.post('/api/memory/:hostId', requireControlAuth, (req: Request, res: Response
       }
     }
 
-    store[hostId] = nextRecord;
-    writeAllHostMemory(store);
-    return res.json({ success: true, hostId, ...nextRecord });
+    const saved = aiCompanion.saveHostMemoryLocal(hostId, nextRecord);
+    return res.json({ success: true, hostId, ...saved });
   } catch (err) {
     console.error('[API /api/memory POST error]:', err);
     return res.status(500).json({ error: 'Failed to save host memory' });
@@ -1899,79 +1683,23 @@ app.post('/api/memory/:hostId', requireControlAuth, (req: Request, res: Response
 });
 
 app.post('/api/ai/models/test', requireControlAuth, async (req: Request, res: Response) => {
-  const start = performance.now();
-  try {
-    const { modelId } = req.body || {};
-    const model = DYNAMIC_MODELS.find((m) => m.id === modelId) || DYNAMIC_MODELS[0];
-
-    if (model.provider === 'gemini') {
-      if (!process.env.GEMINI_API_KEY) {
-        return res.status(503).json({
-          success: false,
-          error: 'GEMINI_API_KEY is not configured on the server.',
-        });
-      }
-      const ai = getGenAI();
-      const targetModel = resolveSupportedGeminiModel(model.id);
-      await ai.models.get({ model: targetModel });
-      const latencyMs = Math.max(1, Math.round(performance.now() - start));
-      return res.json({
-        success: true,
-        modelId: model.id,
-        name: model.name,
-        status: 'online',
-        latencyMs,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    const baseUrl = (model.endpointUrl || DEFAULT_OLLAMA_BASE).replace(/\/+$/, '');
-    const probeUrl = model.provider === 'ollama' ? `${baseUrl}/api/tags` : baseUrl;
-    const ssrf = await validateExternalHttpUrl(probeUrl, { allowLoopback: model.provider === 'ollama' });
-    if (!ssrf.valid) {
-      return res.status(400).json({ success: false, error: ssrf.error });
-    }
-
-    const customKey = customModelApiKeys.get(model.id);
-    const resp = await fetch(ssrf.normalized!, {
-      redirect: 'manual',
-      headers: customKey ? { Authorization: `Bearer ${customKey}` } : undefined,
-      signal: AbortSignal.timeout(4000),
-    });
-    const latencyMs = Math.max(1, Math.round(performance.now() - start));
-    if (resp.status >= 300 && resp.status < 400) {
-      return res.status(400).json({
-        success: false,
-        modelId: model.id,
-        error: 'HTTP redirects are blocked for custom endpoints (SSRF protection)',
-        latencyMs,
-      });
-    }
-    if (!resp.ok) {
-      return res.status(502).json({
-        success: false,
-        modelId: model.id,
-        error: `Endpoint returned HTTP ${resp.status}`,
-        latencyMs,
-      });
-    }
-
-    return res.json({
-      success: true,
-      modelId: model.id,
-      name: model.name,
-      status: 'online',
-      latencyMs,
-      timestamp: new Date().toISOString(),
-    });
-  } catch (err: any) {
-    const latencyMs = Math.max(1, Math.round(performance.now() - start));
+  const { modelId } = req.body || {};
+  const result = await aiCompanion.testModel(String(modelId || 'gemini-2.5-flash'));
+  if (!result.ok) {
     return res.status(503).json({
       success: false,
-      latencyMs,
-      error: err?.message || 'Model endpoint unreachable',
+      modelId,
+      latencyMs: result.latencyMs,
+      error: result.error || 'Model endpoint unreachable',
     });
   }
+  return res.json({
+    success: true,
+    modelId,
+    status: result.status || 'online',
+    latencyMs: result.latencyMs,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // =====================================================================
@@ -2084,7 +1812,7 @@ app.post('/api/daemon/action', requireControlAuth, async (req: Request, res: Res
             execFile(
               getPythonBin(),
               ['-c', pyScript, nextVal ? '1' : '0'],
-              { cwd: ROOT_DIR, timeout: 5000, windowsHide: true },
+              { cwd: ROOT_DIR, timeout: 5000, windowsHide: true, env: createSafeChildEnv() },
               () => resolve()
             );
           });
@@ -2462,9 +2190,19 @@ app.get('/api/setup/windows-launcher', requireControlAuth, async (_req: Request,
 let cachedPythonVersion: string | null = null;
 let cachedLatestGitHubRelease: { tag: string; htmlUrl: string; body: string; fetchedAt: number } | null = null;
 
+function getValidatedOllamaBase(): string | null {
+  const configured =
+    aiCompanion.getPublicProviders().find((p) => p.id === 'ollama')?.endpointUrl || DEFAULT_OLLAMA_BASE;
+  const check = isPrivateLanOrLoopbackUrl(configured);
+  return check.valid && check.normalized ? check.normalized : null;
+}
+
 async function queryOllamaInstalledModels(): Promise<Array<{ name: string; size?: number; modified_at?: string }>> {
+  const base = getValidatedOllamaBase();
+  if (!base) return [];
   try {
-    const resp = await fetch(`${DEFAULT_OLLAMA_BASE}/api/tags`, { signal: AbortSignal.timeout(1500) });
+    const resp = await fetch(`${base}/api/tags`, { redirect: 'manual', signal: AbortSignal.timeout(1500) });
+    if (resp.status >= 300 && resp.status < 400) return [];
     if (!resp.ok) return [];
     const data: any = await resp.json();
     return Array.isArray(data?.models) ? data.models : [];
@@ -2501,8 +2239,8 @@ async function queryLatestGitLabRelease(now: number) {
       return { release: cachedLatestGitHubRelease, error: null };
     }
     return { release: null, error: 'No tag_name found in GitLab response' };
-  } catch (err: any) {
-    return { release: null, error: err?.message || 'GitLab unreachable' };
+  } catch (err: unknown) {
+    return { release: null, error: err instanceof Error ? err.message : 'GitLab unreachable' };
   }
 }
 
@@ -2532,8 +2270,8 @@ async function queryLatestGitHubRelease(force = false) {
         return { release: cachedLatestGitHubRelease, error: null };
       }
     }
-  } catch (err: any) {
-    ghError = err?.message || 'GitHub unreachable';
+  } catch (err: unknown) {
+    ghError = err instanceof Error ? err.message : 'GitHub unreachable';
   }
 
   const glRes = await queryLatestGitLabRelease(now);
@@ -2543,29 +2281,17 @@ async function queryLatestGitHubRelease(force = false) {
   return { release: null, error: `${ghError}; ${glRes.error}` };
 }
 
-function compareSemver(aRaw: string, bRaw: string): number {
-  const clean = (s: string) =>
-    s
-      .replace(/^v/i, '')
-      .split('-')[0]
-      .split('.')
-      .map((n) => parseInt(n, 10) || 0);
-  const a = clean(aRaw);
-  const b = clean(bRaw);
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const av = a[i] || 0;
-    const bv = b[i] || 0;
-    if (av !== bv) return av > bv ? 1 : -1;
-  }
-  return 0;
-}
-
 async function buildRealUpdateInventory(checkRemote = false) {
   if (!cachedPythonVersion) {
     cachedPythonVersion = await new Promise<string>((resolve) => {
-      execFile(getPythonBin(), ['--version'], { timeout: 3000 }, (err, stdout, stderr) => {
-        resolve(err ? 'Python not detected' : (stdout || stderr).trim());
-      });
+      execFile(
+        getPythonBin(),
+        ['--version'],
+        { timeout: 3000, windowsHide: true, env: createSafeChildEnv() },
+        (err, stdout, stderr) => {
+          resolve(err ? 'Python not detected' : (stdout || stderr).trim());
+        }
+      );
     });
   }
 
@@ -2634,14 +2360,14 @@ app.get('/api/update/status', requireControlAuth, async (_req: Request, res: Res
       timestamp: new Date().toISOString(),
       nodeVersion: process.version,
       pythonVersion: cachedPythonVersion,
-      aiModels: DYNAMIC_MODELS.map((m) => m.id),
+      aiModels: aiCompanion.getAllModels().map((m) => m.id),
       agentVersion: `v${APP_VERSION}`,
       components: inv.components,
       updatesAvailableCount: inv.components.filter((c) => c.status === 'available').length,
       ollamaConnected: inv.ollamaCount > 0,
       status: 'ready',
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('[API /api/update/status error]:', err);
     return res.status(500).json({ error: 'Failed to fetch update status' });
   }
@@ -2662,7 +2388,7 @@ app.post('/api/update/check', requireControlAuth, async (_req: Request, res: Res
         arch: process.arch,
       },
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('[API /api/update/check error]:', err);
     return res.status(500).json({ error: 'Check failed' });
   }
@@ -2679,15 +2405,30 @@ app.post('/api/update/execute', requireControlAuth, async (req: Request, res: Re
       if (!/^[a-zA-Z0-9._:/-]{1,128}$/.test(target) || target.includes('..')) {
         return res.status(400).json({ success: false, error: 'Invalid model/component identifier', logs });
       }
+      const ollamaBase = getValidatedOllamaBase();
+      if (!ollamaBase) {
+        return res.status(400).json({
+          success: false,
+          error: 'Configured Ollama endpoint is not a permitted localhost or private LAN address.',
+          logs,
+        });
+      }
       // Pull real Ollama model tag
-      logs.push(`[OLLAMA] Requesting real model pull for "${target}" via ${DEFAULT_OLLAMA_BASE}/api/pull...`);
-      const resp = await fetch(`${DEFAULT_OLLAMA_BASE}/api/pull`, {
+      logs.push(`[OLLAMA] Requesting real model pull for "${target}" via ${ollamaBase}/api/pull...`);
+      const resp = await fetch(`${ollamaBase}/api/pull`, {
         method: 'POST',
         redirect: 'manual',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: target, stream: false }),
         signal: AbortSignal.timeout(60_000),
       });
+      if (resp.status >= 300 && resp.status < 400) {
+        return res.status(400).json({
+          success: false,
+          error: 'Ollama redirect rejected (SSRF protection)',
+          logs,
+        });
+      }
       if (!resp.ok) {
         return res.status(502).json({
           success: false,
@@ -2720,44 +2461,59 @@ app.post('/api/update/execute', requireControlAuth, async (req: Request, res: Re
       durationMs: Date.now() - start,
       timestamp: new Date().toISOString(),
     });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Update execution failed', logs });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'Update execution failed',
+      logs,
+    });
   }
 });
 
 app.post('/api/update/ai-analyze', requireControlAuth, async (req: Request, res: Response) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    const { language = 'en', model } = req.body || {};
+    const allModels = aiCompanion.getAllModels();
+    const requestedModelId = typeof model === 'string' && model.trim() ? resolveSupportedModelId(model) : '';
+    const chosenModel =
+      (requestedModelId ? allModels.find((m) => m.id === requestedModelId) : undefined) ||
+      allModels.find((m) => m.id === 'gemini-2.5-flash' && m.hasApiKey) ||
+      allModels.find((m) => m.hasApiKey && !m.isSelfHosted) ||
+      allModels.find((m) => m.hasApiKey);
+
+    if (!chosenModel) {
       return res.status(503).json({
         success: false,
-        error: 'GEMINI_API_KEY is required for AI release drift analysis.',
+        error: 'No AI provider API key or local model is configured for release drift analysis.',
       });
     }
-    const { language = 'en' } = req.body || {};
+
     const inv = await buildRealUpdateInventory(true);
-    const ai = getGenAI();
     const prompt =
       language === 'bg'
         ? `Анализирай компонентите на AI NetController v${APP_VERSION} (Node ${process.version}, ${cachedPythonVersion}): ${JSON.stringify(inv.components)}. Дай кратък 3-точков инженерен доклад.`
         : `Analyze these AI NetController v${APP_VERSION} component states (Node ${process.version}, ${cachedPythonVersion}): ${JSON.stringify(inv.components)}. Provide a concise 3-point engineering summary.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      config: { temperature: 0.2 },
+    const llmRes = await aiCompanion.callLlm({
+      modelId: chosenModel.id,
+      systemInstruction: 'You are a concise release engineering and security auditor.',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.2,
     });
 
     const pendingCount = inv.components.filter((c) => c.status === 'available').length;
     return res.json({
       success: true,
-      analysis: response.text || 'No analysis generated.',
+      analysis: llmRes.text || 'No analysis generated.',
       pendingCount,
       securityScore: pendingCount === 0 ? 100 : Math.max(70, 100 - pendingCount * 10),
-      modelUsed: 'gemini-2.5-flash',
+      modelUsed: llmRes.modelUsed,
       timestamp: new Date().toISOString(),
     });
-  } catch (err: any) {
-    return res.status(503).json({ error: err?.message || 'AI update analysis failed' });
+  } catch (err: unknown) {
+    return res.status(503).json({
+      error: err instanceof Error ? err.message : 'AI update analysis failed',
+    });
   }
 });
 
@@ -2873,19 +2629,52 @@ interface PersistedWolSchedule {
   enabled: boolean;
 }
 
+let cachedWolSchedules: { exists: boolean; mtimeMs: number; size: number; data: PersistedWolSchedule[] } | null = null;
+
 function readPersistedWolSchedules(): PersistedWolSchedule[] {
   try {
     const p = getWolSchedulesPath();
-    if (!fs.existsSync(p)) return [];
+    let exists = false;
+    let mtimeMs = 0;
+    let size = 0;
+    try {
+      const st = fs.statSync(p);
+      exists = true;
+      mtimeMs = st.mtimeMs;
+      size = st.size;
+    } catch {
+      exists = false;
+    }
+    if (
+      cachedWolSchedules &&
+      cachedWolSchedules.exists === exists &&
+      cachedWolSchedules.mtimeMs === mtimeMs &&
+      cachedWolSchedules.size === size
+    ) {
+      return cachedWolSchedules.data;
+    }
+    if (!exists) {
+      cachedWolSchedules = { exists: false, mtimeMs: 0, size: 0, data: [] };
+      return [];
+    }
     const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
-    return Array.isArray(parsed) ? parsed : [];
+    const list = Array.isArray(parsed) ? parsed : [];
+    cachedWolSchedules = { exists, mtimeMs, size, data: list };
+    return list;
   } catch {
     return [];
   }
 }
 
 function writePersistedWolSchedules(list: PersistedWolSchedule[]): void {
-  writeJsonFileAtomic(getWolSchedulesPath(), list);
+  const p = getWolSchedulesPath();
+  writeJsonFileAtomic(p, list);
+  try {
+    const st = fs.statSync(p);
+    cachedWolSchedules = { exists: true, mtimeMs: st.mtimeMs, size: st.size, data: list };
+  } catch {
+    cachedWolSchedules = null;
+  }
 }
 
 const firedScheduleMinuteKey = new Map<string, string>();
@@ -3055,7 +2844,12 @@ async function performLanHostScan(): Promise<DiscoveredLanHost[]> {
   }
 
   const arpStdout = await new Promise<string>((resolve) => {
-    execFile('arp', ['-a'], { timeout: 4000 }, (err, stdout) => resolve(err ? '' : stdout || ''));
+    execFile(
+      'arp',
+      ['-a'],
+      { timeout: 4000, windowsHide: true, env: createSafeChildEnv() },
+      (err, stdout) => resolve(err ? '' : stdout || '')
+    );
   });
 
   if (arpStdout) {
@@ -3196,7 +2990,15 @@ export function inspectCommandSecurity(rawCmd: string): CommandInspectionResult 
     .replace(/`([a-zA-Z0-9])/g, '$1')
     .replace(/(?<=\w)["']+(?=\w)/g, '');
 
-  const hasEvasionArtifacts = deobfuscatedCmd !== trimmed;
+  // Strip POSIX backslash-letter evasion (e.g. `\r\m -rf /`, `r\m`) on non-Windows-path tokens
+  const posixDeobfuscatedCmd = deobfuscatedCmd.replace(/(^|\s)([^\s]+)/g, (_m, sp: string, tok: string) => {
+    if (/^[a-zA-Z]:\\/.test(tok) || /^\\\\/.test(tok) || /\\(?:windows|system32|syswow64|startup|program files|users)\\/i.test(tok)) {
+      return `${sp}${tok}`;
+    }
+    return `${sp}${tok.replace(/\\([a-zA-Z])/g, '$1')}`;
+  });
+
+  const hasEvasionArtifacts = deobfuscatedCmd !== trimmed || posixDeobfuscatedCmd !== deobfuscatedCmd;
 
   const criticalBlockPatterns = [
     /:\(\)\s*\{\s*:\|:&\s*\}\s*;?\s*:/,
@@ -3206,7 +3008,7 @@ export function inspectCommandSecurity(rawCmd: string): CommandInspectionResult 
     /\b(?:nc|ncat|netcat)\b.*-e\b/i,
     /\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:e|en|enc|encodedcommand)\b/i,
     /\b(?:iex|invoke-expression)\b/i,
-    /\brm\s+-[rRfF]+\s+(?:\/|\*)\b/,
+    /\brm\s+(?:-[rRfF]+|--recursive|--force)(?:\s+(?:-[rRfF]+|--recursive|--force|--no-preserve-root))*\s+(?:\/|\*|~|\$HOME\b)(?:[\s;&|]|$)/i,
     /%[a-zA-Z0-9_]+:~-?\d+,-?\d+%/,
     /\$env:[a-zA-Z0-9_]+/i,
     /![a-zA-Z0-9_]+!/,
@@ -3217,13 +3019,13 @@ export function inspectCommandSecurity(rawCmd: string): CommandInspectionResult 
   ];
 
   for (const pattern of criticalBlockPatterns) {
-    if (pattern.test(deobfuscatedCmd)) {
+    if (pattern.test(deobfuscatedCmd) || pattern.test(posixDeobfuscatedCmd)) {
       return {
         allowed: false,
         blocked: true,
         requiresConfirmation: false,
         riskLevel: 'CRITICAL',
-        sanitizedCmd: deobfuscatedCmd,
+        sanitizedCmd: posixDeobfuscatedCmd,
         reason: 'Command permanently blocked by AI NetController AST Security Firewall',
       };
     }
@@ -3231,7 +3033,7 @@ export function inspectCommandSecurity(rawCmd: string): CommandInspectionResult 
 
   const hasInlineExec =
     /\b(?:python|python3|py|node|perl|ruby|php|bash|sh|zsh|powershell|pwsh|cmd)(?:\.exe)?\b[^\r\n]*\s(?:-c|-e|-r|\/c|\/k|-command)\b/i.test(
-      deobfuscatedCmd
+      posixDeobfuscatedCmd
     );
   const hasPosixBackslashEscape = /(?:^|\s)\\[a-zA-Z]{2,}/.test(trimmed);
 
@@ -3240,7 +3042,7 @@ export function inspectCommandSecurity(rawCmd: string): CommandInspectionResult 
     hasInlineExec ||
     hasPosixBackslashEscape ||
     /\b(?:rmdir|del|rm|format|diskpart|shutdown|reboot|Restart-Computer|Stop-Computer|reg\s+delete|bcdedit|vssadmin)\b/i.test(
-      deobfuscatedCmd
+      posixDeobfuscatedCmd
     ) ||
     /[;&|`$()<>\r\n]/.test(trimmed);
 
@@ -3310,6 +3112,11 @@ const SCRUBBED_CHILD_ENV_KEYS = new Set([
   'WEB_CONTROL_SECRET',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+  'GROQ_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'HF_TOKEN',
+  'HUGGINGFACE_API_KEY',
   'GITHUB_TOKEN',
   'GH_TOKEN',
   'GITLAB_TOKEN',
@@ -3879,13 +3686,367 @@ app.post('/api/pc-control/execute', requireControlAuth, async (req: Request, res
 });
 
 // =====================================================================
-// MULTI-PROVIDER AI CHAT ENDPOINT (Gemini + Ollama + Custom Endpoint)
+// AI COMPANION MULTI-PROVIDER, MEMORY, ROUTINES & MULTI-PC ORCHESTRATOR
+// =====================================================================
+const aiCompanion = new AiCompanionService({
+  rootDir: ROOT_DIR,
+  appDataDir: getAppDataDir(),
+  getPythonBin,
+  getControlSecret,
+  loadDaemonConfig,
+  inspectCommandSecurity: (cmd: unknown) => inspectCommandSecurity(String(cmd ?? '')),
+  sendRealWolPacket: (mac: string, broadcastIp?: string, port?: number) =>
+    sendRealWolPacket(mac, broadcastIp, port),
+  validateExternalHttpUrl,
+  isAllowedAgentTargetIp,
+  probeTcpPortWithRtt,
+  dispatchLiveAgentCommand,
+  addServerLog,
+});
+
+app.get('/api/ai/providers', requireControlAuth, (_req: Request, res: Response) => {
+  return res.json({
+    success: true,
+    providers: aiCompanion.getPublicProviders(),
+    models: aiCompanion.getAllModels(),
+  });
+});
+
+app.post('/api/ai/providers/:id', requireControlAuth, async (req: Request, res: Response) => {
+  const providerId = String(req.params.id || '').trim().toLowerCase() as AiProviderKind;
+  const { apiKey, clearApiKey, endpointUrl, enabled } = req.body || {};
+  const result = await aiCompanion.updateProviderConfig(providerId, {
+    apiKey: typeof apiKey === 'string' ? apiKey : undefined,
+    clearApiKey: Boolean(clearApiKey),
+    endpointUrl: typeof endpointUrl === 'string' ? endpointUrl : undefined,
+    enabled: typeof enabled === 'boolean' ? enabled : undefined,
+  });
+  if (!result.ok) {
+    return res.status(400).json({ success: false, error: result.error });
+  }
+  return res.json({
+    success: true,
+    providers: result.providers,
+    models: aiCompanion.getAllModels(),
+  });
+});
+
+app.post('/api/ai/models/discover', requireControlAuth, async (req: Request, res: Response) => {
+  try {
+    const { ollamaUrl, lmstudioUrl, llamacppUrl, relayHosts } = req.body || {};
+    const out = await aiCompanion.discoverLocalModels({ ollamaUrl, lmstudioUrl, llamacppUrl, relayHosts });
+    return res.json({ success: true, ...out });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Discovery failed' });
+  }
+});
+
+app.get('/api/ai/memory', requireControlAuth, (_req: Request, res: Response) => {
+  return res.json({
+    success: true,
+    memory: aiCompanion.readAllMemory(),
+  });
+});
+
+app.post('/api/ai/memory/:hostId/sync', requireControlAuth, async (req: Request, res: Response) => {
+  const hostId = String(req.params.hostId || '').trim();
+  if (!isValidMemoryHostId(hostId)) {
+    return res.status(400).json({ success: false, error: 'Invalid hostId' });
+  }
+  const { host, includeApps = true } = req.body || {};
+  if (!host?.ip) {
+    return res.json({ success: true, synced: false, memory: aiCompanion.getHostMemory(hostId) });
+  }
+  if (!isAllowedAgentTargetIp(String(host.ip))) {
+    return res.status(400).json({ success: false, error: 'Invalid or disallowed target host IP (LAN/loopback only)' });
+  }
+  const out = await aiCompanion.syncHostMemoryFromAgent({ ...host, id: hostId }, Boolean(includeApps));
+  return res.json({ success: true, synced: out.ok, memory: out.memory, apps: out.apps, error: out.error });
+});
+
+app.post('/api/ai/memory/:hostId/update', requireControlAuth, async (req: Request, res: Response) => {
+  const hostId = String(req.params.hostId || '').trim();
+  if (hostId !== '__global__' && !isValidMemoryHostId(hostId)) {
+    return res.status(400).json({ success: false, error: 'Invalid hostId' });
+  }
+  const { host, ...patch } = req.body || {};
+  const out = await aiCompanion.updateHostMemoryHybrid(hostId, patch, host);
+  return res.json({ success: true, hostId, ...out });
+});
+
+app.get('/api/ai/groups', requireControlAuth, (_req: Request, res: Response) => {
+  return res.json({ success: true, groups: aiCompanion.getGroups() });
+});
+
+app.post('/api/ai/groups', requireControlAuth, (req: Request, res: Response) => {
+  const { id, name, hostIds, color } = req.body || {};
+  if (!name || !String(name).trim()) {
+    return res.status(400).json({ success: false, error: 'Group name is required' });
+  }
+  return res.json({ success: true, groups: aiCompanion.saveGroup({ id, name, hostIds: Array.isArray(hostIds) ? hostIds : [], color }) });
+});
+
+app.delete('/api/ai/groups/:id', requireControlAuth, (req: Request, res: Response) => {
+  return res.json({ success: true, groups: aiCompanion.deleteGroup(String(req.params.id || '')) });
+});
+
+app.get('/api/ai/routines', requireControlAuth, (_req: Request, res: Response) => {
+  return res.json({ success: true, routines: aiCompanion.getRoutines() });
+});
+
+app.post('/api/ai/routines', requireControlAuth, (req: Request, res: Response) => {
+  const { id, name, description, prompt, defaultScope, targetHostIds, targetGroupId, icon } = req.body || {};
+  if (!name || !prompt) {
+    return res.status(400).json({ success: false, error: 'Routine name and prompt are required' });
+  }
+  return res.json({
+    success: true,
+    routines: aiCompanion.saveRoutine({ id, name, description, prompt, defaultScope, targetHostIds, targetGroupId, icon }),
+  });
+});
+
+app.delete('/api/ai/routines/:id', requireControlAuth, (req: Request, res: Response) => {
+  return res.json({ success: true, routines: aiCompanion.deleteRoutine(String(req.params.id || '')) });
+});
+
+app.post('/api/ai/discover-apps', requireControlAuth, async (req: Request, res: Response) => {
+  const { host, category } = req.body || {};
+  const hostId = String(host?.id || '').trim();
+  if (!host?.ip || !isValidMemoryHostId(hostId)) {
+    return res.status(400).json({ success: false, error: 'Target host with valid id and IP is required' });
+  }
+  if (!isAllowedAgentTargetIp(String(host.ip))) {
+    return res.status(400).json({ success: false, error: 'Invalid or disallowed target host IP (LAN/loopback only)' });
+  }
+  const safeHost = { ...host, id: hostId };
+  const out = await aiCompanion.executeToolOnTargets({
+    tool: 'discover_apps',
+    args: { category },
+    targets: [safeHost],
+    allHosts: [safeHost],
+  });
+  const mem = aiCompanion.getHostMemory(hostId);
+  return res.json({ success: out.results[0]?.status === 'success', result: out.results[0], apps: mem.discoveredApps || [], defaults: mem.defaults });
+});
+
+app.post('/api/ai/capture-screen', requireControlAuth, async (req: Request, res: Response) => {
+  const { hosts } = req.body || {};
+  if (!Array.isArray(hosts) || hosts.length === 0) {
+    return res.status(400).json({ success: false, error: 'At least one target host is required' });
+  }
+  const out = await aiCompanion.executeToolOnTargets({
+    tool: 'capture_screen',
+    args: {},
+    targets: hosts.slice(0, 4),
+    allHosts: hosts,
+  });
+  return res.json({ success: out.capturedImages.length > 0, images: out.capturedImages, results: out.results });
+});
+
+app.post('/api/ai/health-audit', requireControlAuth, async (req: Request, res: Response) => {
+  const { hosts } = req.body || {};
+  if (!Array.isArray(hosts) || hosts.length === 0) {
+    return res.status(400).json({ success: false, error: 'At least one target host is required' });
+  }
+  const out = await aiCompanion.executeToolOnTargets({
+    tool: 'host_health',
+    args: {},
+    targets: hosts,
+    allHosts: hosts,
+  });
+  return res.json({ success: true, results: out.results });
+});
+
+app.post('/api/ai/clipboard-relay', requireControlAuth, async (req: Request, res: Response) => {
+  const { sourceHost, targetHosts, text } = req.body || {};
+  if (!Array.isArray(targetHosts) || targetHosts.length === 0) {
+    return res.status(400).json({ success: false, error: 'Target host(s) required' });
+  }
+  let clipText = typeof text === 'string' ? text : '';
+  if (!clipText && sourceHost?.ip) {
+    const readOut = await aiCompanion.executeToolOnTargets({
+      tool: 'clipboard_read',
+      args: {},
+      targets: [sourceHost],
+      allHosts: [sourceHost],
+    });
+    if (readOut.results[0]?.status !== 'success') {
+      return res.status(502).json({ success: false, error: readOut.results[0]?.summary || 'Failed to read source clipboard' });
+    }
+    clipText = readOut.results[0]?.output || '';
+  }
+  const writeOut = await aiCompanion.executeToolOnTargets({
+    tool: 'clipboard_write',
+    args: { text: clipText },
+    targets: targetHosts,
+    allHosts: targetHosts,
+  });
+  return res.json({ success: true, text: clipText, results: writeOut.results });
+});
+
+app.post('/api/ai/chat', requireControlAuth, async (req: Request, res: Response) => {
+  try {
+    const {
+      messages,
+      model,
+      scope = 'single',
+      selectedHostIds = [],
+      groupId,
+      autonomy = 'smart_auto',
+      hosts = [],
+      language = 'en',
+      attachScreenFromTargets = false,
+    } = req.body || {};
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return res.status(400).json({ error: 'messages array is required' });
+    }
+    const result = await aiCompanion.runAgenticChat({
+      messages,
+      modelId: String(model || 'gemini-2.5-flash'),
+      scope,
+      selectedHostIds: Array.isArray(selectedHostIds) ? selectedHostIds : [],
+      groupId,
+      autonomy,
+      hosts: Array.isArray(hosts) ? hosts : [],
+      language,
+      attachScreenFromTargets: Boolean(attachScreenFromTargets),
+    });
+    return res.json({ success: true, ...result, timestamp: new Date().toISOString() });
+  } catch (err: unknown) {
+    console.error('[API /api/ai/chat error]:', err);
+    return res.status(503).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed to generate AI Companion response',
+    });
+  }
+});
+
+app.post('/api/ai/execute-plan', requireControlAuth, async (req: Request, res: Response) => {
+  try {
+    const { tool, args = {}, targets = [], allHosts = [] } = req.body || {};
+    if (!tool || !Array.isArray(targets) || targets.length === 0) {
+      return res.status(400).json({ success: false, error: 'tool and non-empty targets are required' });
+    }
+    const out = await aiCompanion.executeToolOnTargets({
+      tool: String(tool),
+      args,
+      targets,
+      allHosts: Array.isArray(allHosts) && allHosts.length > 0 ? allHosts : targets,
+      confirmed: true,
+    });
+    return res.json({ success: true, ...out });
+  } catch (err: unknown) {
+    return res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Plan execution failed' });
+  }
+});
+
+app.post('/api/ai/resolve-choice', requireControlAuth, async (req: Request, res: Response) => {
+  try {
+    const { host, category = 'browser', app, url, remember = true } = req.body || {};
+    const hostId = String(host?.id || '').trim();
+    const normalizedCategory = String(category || 'browser').trim().toLowerCase() || 'browser';
+    if (!host?.ip || !app?.id || (remember && !isValidMemoryHostId(hostId))) {
+      return res.status(400).json({ success: false, error: 'valid host and selected app are required' });
+    }
+    if (!isAllowedAgentTargetIp(String(host.ip))) {
+      return res.status(400).json({ success: false, error: 'Invalid or disallowed target host IP (LAN/loopback only)' });
+    }
+    const safeHost = { ...host, id: hostId || host.id };
+    const out = await aiCompanion.executeToolOnTargets({
+      tool: 'launch_app',
+      args: {
+        category: normalizedCategory,
+        app_id: app.id,
+        app_name: app.name,
+        url,
+        remember: Boolean(remember),
+      },
+      targets: [safeHost],
+      allHosts: [safeHost],
+      confirmed: true,
+    });
+    const launched = out.results[0]?.status === 'success';
+    let memoryEvent = null;
+    if (launched && remember && isValidMemoryHostId(hostId)) {
+      // Host Agent already persisted the default during launch_app(remember=true);
+      // update local cache without firing a duplicate WebSocket RPC to the host.
+      const existingDefault = aiCompanion.getHostMemory(hostId).defaults[normalizedCategory];
+      if (existingDefault?.id !== app.id || existingDefault?.name !== app.name) {
+        await aiCompanion.updateHostMemoryHybrid(hostId, {
+          op: 'set_default',
+          category: normalizedCategory,
+          app,
+        });
+      }
+      memoryEvent = {
+        id: `mem-${Date.now()}`,
+        hostId,
+        hostName: host.name,
+        kind: 'set_default',
+        summary: `Remembered default ${normalizedCategory} on ${host.name}: ${app.name} (synced)`,
+        undoPayload: { hostId, op: 'clear_default', category: normalizedCategory },
+      };
+    }
+    return res.json({
+      success: launched,
+      result: out.results[0],
+      memoryEvent,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Choice resolution failed' });
+  }
+});
+
+app.post('/api/ai/wake-and-retry', requireControlAuth, async (req: Request, res: Response) => {
+  try {
+    const { hosts = [], retryTool, retryArgs = {}, waitOnline = true } = req.body || {};
+    if (!Array.isArray(hosts) || hosts.length === 0) {
+      return res.status(400).json({ success: false, error: 'hosts array required' });
+    }
+    const wakeOut = await aiCompanion.executeToolOnTargets({
+      tool: 'wol_wake',
+      args: { wait_online: Boolean(waitOnline) },
+      targets: hosts,
+      allHosts: hosts,
+      confirmed: true,
+    });
+    const anyWoke = wakeOut.results.some((r) => r.status === 'success');
+    let retryResults: any[] | undefined;
+    if (anyWoke && retryTool) {
+      const retryOut = await aiCompanion.executeToolOnTargets({
+        tool: String(retryTool),
+        args: retryArgs,
+        targets: hosts,
+        allHosts: hosts,
+        confirmed: true,
+      });
+      retryResults = retryOut.results;
+    }
+    return res.json({
+      success: anyWoke,
+      wakeResults: wakeOut.results,
+      retryResults,
+      ...(!anyWoke ? { error: wakeOut.results[0]?.summary || 'Wake-on-LAN failed for all targets' } : {}),
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Wake & retry failed' });
+  }
+});
+
+// =====================================================================
+// MULTI-PROVIDER AI CHAT ENDPOINT (Unified via AiCompanionService)
 // =====================================================================
 app.post('/api/chat', requireControlAuth, async (req: Request, res: Response) => {
   try {
     const { messages, model, role = 'commander', fleetContext, autoExecute = false } = req.body || {};
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: 'messages array is required and must not be empty' });
+    }
+    const safeMessages = messages.filter(
+      (m): m is { role?: unknown; content?: unknown } => Boolean(m && typeof m === 'object')
+    );
+    if (safeMessages.length === 0) {
+      return res.status(400).json({ error: 'messages array must contain valid message objects' });
     }
 
     const snap = await getRealDaemonSnapshot();
@@ -3898,13 +4059,10 @@ app.post('/api/chat', requireControlAuth, async (req: Request, res: Response) =>
     if (fleetContext) {
       systemInstruction += `\n\n[LIVE FLEET CONTEXT]:\n- Selected Host: ${primaryHost}\n- Hosts Online: ${fleetContext.hostsOnline || 0}/${fleetContext.hostsTotal || 0}\n- Daemon Status: ${snap.isRunning ? 'ONLINE' : 'OFFLINE'} (${snap.localIp}:${snap.port})`;
       if (isValidMemoryHostId(String(primaryHost))) {
-        const memStore = readAllHostMemory();
-        const memRec = Object.prototype.hasOwnProperty.call(memStore, String(primaryHost))
-          ? memStore[String(primaryHost)]
-          : null;
+        const memRec = aiCompanion.getHostMemory(String(primaryHost));
         const rules = [
-          ...(Array.isArray(memRec?.persistent) ? memRec!.persistent : []),
-          ...(Array.isArray(memRec?.session) ? memRec!.session : []),
+          ...(Array.isArray(memRec.persistent) ? memRec.persistent : []),
+          ...(Array.isArray(memRec.session) ? memRec.session : []),
         ].slice(0, 30);
         if (rules.length > 0) {
           systemInstruction += `\n\n[HOST OPERATOR MEMORY RULES FOR ${primaryHost}]:\n${rules.map((r) => `- ${r}`).join('\n')}`;
@@ -3912,113 +4070,21 @@ app.post('/api/chat', requireControlAuth, async (req: Request, res: Response) =>
       }
     }
 
-    const requestedModel = DYNAMIC_MODELS.find((m) => m.id === model);
     const startTime = Date.now();
-    let reply = '';
-    let actualModelUsed = String(model || 'gemini-2.5-flash');
+    const targetModelId = resolveSupportedModelId(model);
+    const llmRes = await aiCompanion.callLlm({
+      modelId: targetModelId,
+      systemInstruction,
+      messages: safeMessages.slice(-20).map((m) => ({
+        role: m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m.content ?? '').slice(0, 8000),
+      })),
+      temperature: role === 'diagnostics' ? 0.3 : 0.65,
+      fleetHosts: Array.isArray(fleetContext?.hosts) ? fleetContext.hosts : [],
+    });
 
-    const isOllamaModel = requestedModel
-      ? requestedModel.provider === 'ollama'
-      : String(model || '').includes(':');
-    const isOpenAiCompatibleCustom = Boolean(
-      requestedModel &&
-        (requestedModel.provider === 'custom' ||
-          requestedModel.provider === 'deepseek' ||
-          requestedModel.provider === 'openai') &&
-        requestedModel.endpointUrl
-    );
-
-    if (isOllamaModel) {
-      const ollamaBase = (requestedModel?.endpointUrl || DEFAULT_OLLAMA_BASE).replace(/\/+$/, '');
-      const check = await validateExternalHttpUrl(`${ollamaBase}/api/chat`, { allowLoopback: true });
-      if (!check.valid) {
-        return res.status(400).json({ error: check.error });
-      }
-      const ollamaRes = await fetch(check.normalized!, {
-        method: 'POST',
-        redirect: 'manual',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: requestedModel?.id || model,
-          stream: false,
-          messages: [
-            { role: 'system', content: systemInstruction },
-            ...messages.slice(-20).map((m: { role: string; content: string }) => ({
-              role: m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user',
-              content: String(m.content || '').slice(0, 8000),
-            })),
-          ],
-        }),
-        signal: AbortSignal.timeout(45_000),
-      });
-      if (!ollamaRes.ok) {
-        return res.status(503).json({ error: `Ollama returned HTTP ${ollamaRes.status}` });
-      }
-      const data: any = await ollamaRes.json();
-      reply = String(data?.message?.content || '');
-      actualModelUsed = requestedModel?.id || String(model);
-    } else if (isOpenAiCompatibleCustom && requestedModel?.endpointUrl) {
-      const check = await validateExternalHttpUrl(requestedModel.endpointUrl, { allowLoopback: false });
-      if (!check.valid) {
-        return res.status(400).json({ error: check.error });
-      }
-      const customKey = customModelApiKeys.get(requestedModel.id);
-      const customHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (customKey) {
-        customHeaders.Authorization = `Bearer ${customKey}`;
-      }
-      const customRes = await fetch(check.normalized!, {
-        method: 'POST',
-        redirect: 'manual',
-        headers: customHeaders,
-        body: JSON.stringify({
-          model: requestedModel.id,
-          messages: [
-            { role: 'system', content: systemInstruction },
-            ...messages.slice(-20).map((m: { role: string; content: string }) => ({
-              role: m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user',
-              content: String(m.content || '').slice(0, 8000),
-            })),
-          ],
-        }),
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (customRes.status >= 300 && customRes.status < 400) {
-        return res.status(400).json({ error: 'Custom endpoint redirect rejected (SSRF protection)' });
-      }
-      if (!customRes.ok) {
-        return res.status(502).json({ error: `Custom endpoint returned HTTP ${customRes.status}` });
-      }
-      const data: any = await customRes.json();
-      reply = String(data?.choices?.[0]?.message?.content || data?.reply || '');
-    } else {
-      if (!process.env.GEMINI_API_KEY) {
-        return res.status(503).json({
-          error: 'GEMINI_API_KEY is not configured. Configure a Gemini key in .env or select an active local Ollama model.',
-          offline: true,
-          modelUsed: 'unconfigured',
-        });
-      }
-
-      const targetModel = resolveSupportedGeminiModel(model);
-      actualModelUsed = targetModel;
-      const ai = getGenAI();
-      const contents = messages.slice(-20).map((m: { role: string; content: string }) => ({
-        role: m.role === 'model' || m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: String(m.content || '').slice(0, 8000) }],
-      }));
-
-      const response = await ai.models.generateContent({
-        model: targetModel,
-        contents,
-        config: {
-          systemInstruction,
-          temperature: role === 'diagnostics' ? 0.3 : 0.65,
-        },
-      });
-      reply = response.text || '';
-    }
-
+    const reply = llmRes.text || '';
+    const actualModelUsed = llmRes.modelUsed || targetModelId;
     const parsedActions = parseActionDirectives(reply);
     const executionResults: Record<string, any> = {};
     if (autoExecute && parsedActions.length > 0) {
@@ -4046,10 +4112,10 @@ app.post('/api/chat', requireControlAuth, async (req: Request, res: Response) =>
       durationMs: Date.now() - startTime,
       timestamp: new Date().toISOString(),
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('[API /api/chat error]:', err);
     return res.status(503).json({
-      error: err?.message || 'Failed to generate response from AI engine',
+      error: err instanceof Error ? err.message : 'Failed to generate response from AI engine',
       modelUsed: req.body?.model || 'unknown',
     });
   }

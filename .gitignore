@@ -38,7 +38,20 @@ apps/mobile/android/.gradle/
 apps/mobile/android_native_build/
 apps/mobile/android/local.properties
 apps/mobile/android/key.properties
+apps/mobile/build/
 *.aab
+*.apk
+*.class
+*.dex
+*.jar
+!apps/mobile/android/gradle/wrapper/gradle-wrapper.jar
+
+# Agent build artifacts & CI caches
+agent/build/
+agent/dist/
+.cache/
+*.tmp
+*.bak
 
 # Certificates, Keys & Signing Material (never commit)
 *.jks

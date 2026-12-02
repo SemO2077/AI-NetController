@@ -151,43 +151,43 @@ class HostDaemonState:
 `
   },
   {
-    "filename": "agent/sign_binary.ps1",
-    "language": "powershell",
+    "filename": "agent/packaging.py",
+    "language": "python",
     "category": "backend",
-    "description": "Windows Authenticode SHA-256 Code Signing & Windows Defender MpCmdRun Verification Script",
-    "code": `param(
-    [string]$BinaryPath = "dist\\AI_NetController_HostAgent\\AI_NetController_HostAgent.exe"
-)
-$ErrorActionPreference = "Stop"
-$CertSubject = "CN=AI NetController, O=AI NetController, C=BG"
-$Cert = Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert | Where-Object { $_.Subject -eq $CertSubject } | Select-Object -First 1
-if (-not $Cert) {
-    $Cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $CertSubject -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -CertStoreLocation "Cert:\\CurrentUser\\My"
-}
-Set-AuthenticodeSignature -FilePath $BinaryPath -Certificate $Cert -HashAlgorithm SHA256
+    "description": "Pure-Python PyInstaller Build, Authenticode SHA-256 Code Signing, Defender Verification & MSIX Packaging CLI",
+    "code": `# Production Authenticode SHA-256 signing (uses AI_CODESIGN_THUMBPRINT or --thumbprint)
+python agent/packaging.py sign dist/AI_NetController_HostAgent/AI_NetController_HostAgent.exe
+
+# Developer self-signed certificate + Windows Defender MpCmdRun scan
+python agent/packaging.py sign dist/AI_NetController_HostAgent/AI_NetController_HostAgent.exe --allow-self-signed --skip-timestamp
+
+# Package & sign Windows MSIX bundle
+python agent/packaging.py msix
+
+# Full PyInstaller build + sign pipeline (or via unified CLI: python scripts/ainet.py build --exe)
+python agent/packaging.py build --clean
 `
   },
   {
     "filename": "PATCH_NOTES.md",
     "language": "markdown",
     "category": "docs",
-    "description": "Beta v0.100.00 Release Patch Notes — Cross-Tier QOL Refinement, Dual-Polarity Cyber Glass Contrast, Host Agent Hardening, Mobile Streaming HUD & Web Console Ergonomics",
-    "code": `# Patch Notes — AI NetController v0.100.0 (Beta 0.100.00)
+    "description": "Beta v0.110.00 Release Patch Notes — Guided First-Run Onboarding, AI Companion & Persistent Per-PC Memory, Full Codebase Hardening & QOL Refinement",
+    "code": `# Patch Notes — AI NetController v0.110.0 (Beta 0.110.00)
 
-**Version:** Beta 0.100.00 (v0.100.0)
+**Version:** Beta 0.110.00 (v0.110.0)
 **Protocol Version:** AI-NET/3.0-SECURE
 
-## 1. Python Host Agent Hardening, Telemetry & Tray/GUI Ergonomics (agent/)
-- Guarded _client_pressed_buttons with a lock and FIFO _input_executor drain, eliminated shutdown RuntimeWarnings and UDP 8766 port reuse races, released idle capture buffers after 15s, serialized DXGI switches, cached NTFS directory ACLs, and zeroized DPAPI plaintext buffers before LocalFree.
-- Added backward-compatible additive OP_TELEMETRY capability/status fields, live dynamic tray tooltips with quick-copy actions, and clean Tkinter timer teardown across live theme swaps.
+## 1. AI Companion & Multi-PC Control (Web, Mobile & Host Agent)
+- Added dedicated AI Companion tab with bring-your-own API keys (OpenAI, Anthropic, Gemini) and free open-source/self-hosted options (Ollama, LM Studio, OpenAI-compatible).
+- Added Broadcast (all PCs), Target Selection (subset of PCs), and Single-PC execution scopes with HITL confirmation & persistent per-PC memory (e.g., preferred browser/app per host).
 
-## 2. Flutter Mobile Fleet UX, WCAG Contrast & Streaming Controls (apps/mobile/)
-- Added WCAG luminance-aware CyberPalette contrast inks across Dark & Daylight modes, pinned hosts, persisted FleetSortMode, 1-tap IP/MAC/Endpoint copy, tokenized Settings search, WoL & Activity History filters, and narrow-screen (280px @ 1.35x) overflow fixes.
-- Isolated 120Hz pinch-to-zoom via ValueNotifier, added dock FPS toggling, sticky 1-shot/locked RemoteKeyboardBar modifier latches + macros + clipboard pills, and FrameDecryptIsolate onExit fallback.
+## 2. Guided First-Run Onboarding & Cross-Platform QOL
+- Overhauled onboarding across the Web Console (6-step auto-launched live wizard), Flutter Mobile App (5-step interactive walkthrough), and Python Host Agent (4-step setup wizard with scannable QR).
+- Added 1-click ainet:// pairing link paste, inline AI readiness strips, starter prompt chips, and Daylight high-contrast readability fixes.
 
-## 3. Web Control Console Polish, Screen Viewer HUD, Terminal & Server Reliability (apps/web/)
-- Balanced 3-column desktop HostCard grid without orphan gaps, prevented title truncation, added Pinned filter, Load sort, Topology empty state + mobile filters, 221-key BG/EN i18n parity, and atomic server.ts writes.
-- Upgraded ScreenViewerModal with hidden pre-stream reticle, crisp .dark-video-stage contrast, 2-row responsive Stream HUD, DOM-ref cursor updates, persisted terminal Up/Down history, centered Omnibar, and canonical CSS token cleanup across all modals.
+## 3. Codebase Hardening & Language Consolidation (agent/, apps/)
+- Completed line-by-line security and performance hardening across WebSocket framing, DPAPI/Keystore encryption, AST firewall guards, and single-source-of-truth versioning.
 `
   }
 ];

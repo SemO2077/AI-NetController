@@ -14,6 +14,7 @@ import {
   Save,
   ChevronDown,
   ChevronUp,
+  Link2,
 } from 'lucide-react';
 import { HostDevice, OSType } from '../../types';
 import { triggerHapticFeedback } from '../../services/hapticService';
@@ -135,6 +136,38 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
       pinValid,
     };
   }, [name, ip, mac, port, pairingPin]);
+
+  const [pairLinkDraft, setPairLinkDraft] = useState('');
+  const [pairLinkStatus, setPairLinkStatus] = useState<string | null>(null);
+
+  const handleApplyPairLink = (rawInput?: string) => {
+    const raw = (rawInput ?? pairLinkDraft).trim();
+    if (!raw) return;
+    try {
+      const normalized = raw.startsWith('ainet://') ? raw.replace('ainet://', 'https://ainet.local/') : raw;
+      const parsed = new URL(normalized.startsWith('http') ? normalized : `https://ainet.local/?${normalized.replace(/^[?#]+/, '')}`);
+      const hashParams = new URLSearchParams((parsed.hash || '').replace(/^#/, ''));
+      const ipParam = parsed.searchParams.get('host') || parsed.searchParams.get('pair_ip') || hashParams.get('pair_ip') || hashParams.get('host');
+      const portParam = parsed.searchParams.get('port') || parsed.searchParams.get('pair_port') || hashParams.get('pair_port') || hashParams.get('port');
+      const pinParam = parsed.searchParams.get('pin') || parsed.searchParams.get('pair_pin') || hashParams.get('pair_pin') || hashParams.get('pin');
+      const nameParam = parsed.searchParams.get('name') || parsed.searchParams.get('pair_name') || hashParams.get('pair_name') || hashParams.get('name');
+      if (!ipParam) {
+        setPairLinkStatus(isBg ? 'Въведеният линк не съдържа IP адрес.' : 'Could not find a host IP inside that link.');
+        return;
+      }
+      setIp(ipParam.trim());
+      if (portParam) setPort(portParam.replace(/\D/g, '').slice(0, 5) || '8765');
+      if (pinParam) setPairingPin(pinParam.replace(/\D/g, '').slice(0, 6));
+      if (nameParam) setName(nameParam.trim());
+      else if (!name.trim()) setName(`PC-${ipParam.trim()}`);
+      setErrors({});
+      setPairLinkDraft('');
+      setPairLinkStatus(isBg ? `✓ Попълнено за ${ipParam}` : `✓ Auto-filled IP, port & PIN for ${ipParam}`);
+      triggerHapticFeedback('medium');
+    } catch {
+      setPairLinkStatus(isBg ? 'Невалиден линк за сдвояване.' : 'Invalid pairing link format.');
+    }
+  };
 
   const handleAutoFormatMac = () => {
     const clean = mac.trim().replace(/[^0-9A-Fa-f]/g, '').slice(0, 12).toUpperCase();
@@ -344,6 +377,48 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
               onSubmit={handleSubmit}
               className="p-5 sm:p-6 space-y-4 flex-1 min-h-0 overflow-y-auto bouncy-scroll"
             >
+              {/* 1-Click ainet:// Pair Link Paste Helper */}
+              {!editingHost && (
+                <div className="p-3 rounded-2xl glass-liquid-subtle border border-[var(--theme-accent)]/30 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[11px] font-display font-bold ink-primary flex items-center gap-1.5">
+                      <Link2 className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+                      <span>
+                        {isBg
+                          ? 'Бързо попълване от линк (по избор)'
+                          : '1-Click Auto-Fill from ainet:// Pair Link (Optional)'}
+                      </span>
+                    </label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={pairLinkDraft}
+                      onChange={(e) => {
+                        setPairLinkDraft(e.target.value);
+                        if (e.target.value.includes('ainet://') || e.target.value.includes('pair_ip=')) {
+                          handleApplyPairLink(e.target.value);
+                        }
+                      }}
+                      placeholder="ainet://pair?host=192.168.1.50&port=8765&pin=123456"
+                      className="flex-1 px-3 py-1.5 rounded-xl liquid-terminal-entry font-mono text-[11px] ink-primary placeholder:opacity-55 border border-[var(--surface-border-subtle)] focus:border-[var(--theme-accent)] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleApplyPairLink()}
+                      className="px-3 py-1.5 rounded-xl liquid-control-pill text-[11px] font-bold ink-primary shrink-0 cursor-pointer"
+                    >
+                      {isBg ? 'Приложи' : 'Apply'}
+                    </button>
+                  </div>
+                  {pairLinkStatus && (
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold">
+                      {pairLinkStatus}
+                    </p>
+                  )}
+                </div>
+              )}
+
               {/* Host Name Field */}
               <div>
                 <div className="flex items-center justify-between mb-1.5">
@@ -483,7 +558,7 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
                 <div>
                   <div className="flex items-center justify-between gap-1.5 mb-1.5">
                     <label className="text-xs font-display font-semibold ink-primary truncate">
-                      {isBg ? 'MAC адрес (WoL)' : 'MAC Address (WoL)'}
+                      {isBg ? 'MAC адрес (по избор — за WoL)' : 'MAC Address (Optional — WoL only)'}
                     </label>
                     <div className="flex items-center gap-1 shrink-0">
                       {liveValidation.canAutoFormatMac && (
@@ -577,6 +652,11 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
                         {errors.pairingPin}
                       </p>
                     )}
+                    <p className="text-[10.5px] ink-muted mt-1 leading-snug">
+                      {isBg
+                        ? 'Вижте 6-цифрения PIN в прозореца на PC агента (или оставете празно).'
+                        : 'Shown in the PC Host Agent window (Step 2 PIN/QR) — optional.'}
+                    </p>
                   </div>
                 )}
               </div>

@@ -19,6 +19,7 @@ export const KEY_SIZE = 32;
 export const NONCE_SIZE = 12;
 export const TAG_SIZE = 16;
 export const SALT_SIZE = 16;
+export const MAX_WIRE_PAYLOAD_SIZE = 10 * 1024 * 1024; // 10 MiB hard ceiling matching binaryFramer.ts
 
 const PROTOCOL_MAGIC = UTF8_ENCODER.encode('CST_ECDH_V2');
 const CTX_CLIENT_TX = UTF8_ENCODER.encode('cst-client-tx');
@@ -68,8 +69,10 @@ export function toBase64(bytes: Uint8Array): string {
     return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
   }
   let bin = '';
-  for (let i = 0; i < bytes.length; i++) {
-    bin += String.fromCharCode(bytes[i]);
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const end = Math.min(i + CHUNK, bytes.length);
+    bin += String.fromCharCode(...bytes.subarray(i, end));
   }
   return btoa(bin);
 }
@@ -182,6 +185,8 @@ export function sha256(data: Uint8Array): Uint8Array<ArrayBuffer> {
   outDv.setUint32(20, h5, false);
   outDv.setUint32(24, h6, false);
   outDv.setUint32(28, h7, false);
+  w.fill(0);
+  padded.fill(0);
   return out;
 }
 
@@ -361,28 +366,29 @@ function le32(b: Uint8Array, off: number): number {
   return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
 }
 
-function chacha20BlockInto(key: Uint8Array, counter: number, nonce: Uint8Array, out64: Uint8Array): void {
+function writeLe32(out: Uint8Array, off: number, val: number): void {
+  out[off] = val & 0xff;
+  out[off + 1] = (val >>> 8) & 0xff;
+  out[off + 2] = (val >>> 16) & 0xff;
+  out[off + 3] = (val >>> 24) & 0xff;
+}
+
+function chacha20BlockWordsInto(
+  s4: number, s5: number, s6: number, s7: number,
+  s8: number, s9: number, s10: number, s11: number,
+  s12: number,
+  s13: number, s14: number, s15: number,
+  out64: Uint8Array
+): void {
   const s0 = 0x61707865;
   const s1 = 0x3320646e;
   const s2 = 0x79622d32;
   const s3 = 0x6b206574;
-  const s4 = le32(key, 0);
-  const s5 = le32(key, 4);
-  const s6 = le32(key, 8);
-  const s7 = le32(key, 12);
-  const s8 = le32(key, 16);
-  const s9 = le32(key, 20);
-  const s10 = le32(key, 24);
-  const s11 = le32(key, 28);
-  const s12 = counter >>> 0;
-  const s13 = le32(nonce, 0);
-  const s14 = le32(nonce, 4);
-  const s15 = le32(nonce, 8);
 
   let x0 = s0, x1 = s1, x2 = s2, x3 = s3;
   let x4 = s4, x5 = s5, x6 = s6, x7 = s7;
   let x8 = s8, x9 = s9, x10 = s10, x11 = s11;
-  let x12 = s12, x13 = s13, x14 = s14, x15 = s15;
+  let x12 = s12 >>> 0, x13 = s13, x14 = s14, x15 = s15;
 
   for (let i = 0; i < 10; i++) {
     // Column rounds
@@ -428,72 +434,86 @@ function chacha20BlockInto(key: Uint8Array, counter: number, nonce: Uint8Array, 
     x9 = (x9 + x14) >>> 0; x4 ^= x9; x4 = ((x4 << 7) | (x4 >>> 25)) >>> 0;
   }
 
-  const dv = new DataView(out64.buffer, out64.byteOffset, 64);
-  dv.setUint32(0, (x0 + s0) >>> 0, true);
-  dv.setUint32(4, (x1 + s1) >>> 0, true);
-  dv.setUint32(8, (x2 + s2) >>> 0, true);
-  dv.setUint32(12, (x3 + s3) >>> 0, true);
-  dv.setUint32(16, (x4 + s4) >>> 0, true);
-  dv.setUint32(20, (x5 + s5) >>> 0, true);
-  dv.setUint32(24, (x6 + s6) >>> 0, true);
-  dv.setUint32(28, (x7 + s7) >>> 0, true);
-  dv.setUint32(32, (x8 + s8) >>> 0, true);
-  dv.setUint32(36, (x9 + s9) >>> 0, true);
-  dv.setUint32(40, (x10 + s10) >>> 0, true);
-  dv.setUint32(44, (x11 + s11) >>> 0, true);
-  dv.setUint32(48, (x12 + s12) >>> 0, true);
-  dv.setUint32(52, (x13 + s13) >>> 0, true);
-  dv.setUint32(56, (x14 + s14) >>> 0, true);
-  dv.setUint32(60, (x15 + s15) >>> 0, true);
+  // Direct byte writes avoid allocating a DataView on every 64-byte block
+  writeLe32(out64, 0, (x0 + s0) >>> 0);
+  writeLe32(out64, 4, (x1 + s1) >>> 0);
+  writeLe32(out64, 8, (x2 + s2) >>> 0);
+  writeLe32(out64, 12, (x3 + s3) >>> 0);
+  writeLe32(out64, 16, (x4 + s4) >>> 0);
+  writeLe32(out64, 20, (x5 + s5) >>> 0);
+  writeLe32(out64, 24, (x6 + s6) >>> 0);
+  writeLe32(out64, 28, (x7 + s7) >>> 0);
+  writeLe32(out64, 32, (x8 + s8) >>> 0);
+  writeLe32(out64, 36, (x9 + s9) >>> 0);
+  writeLe32(out64, 40, (x10 + s10) >>> 0);
+  writeLe32(out64, 44, (x11 + s11) >>> 0);
+  writeLe32(out64, 48, (x12 + (s12 >>> 0)) >>> 0);
+  writeLe32(out64, 52, (x13 + s13) >>> 0);
+  writeLe32(out64, 56, (x14 + s14) >>> 0);
+  writeLe32(out64, 60, (x15 + s15) >>> 0);
 }
 
-function chacha20XorInto(
-  key: Uint8Array,
-  nonce: Uint8Array,
+function chacha20XorWordsInto(
+  k0: number, k1: number, k2: number, k3: number,
+  k4: number, k5: number, k6: number, k7: number,
+  n0: number, n1: number, n2: number,
+  block64: Uint8Array,
   src: Uint8Array,
   srcOff: number,
   dst: Uint8Array,
   dstOff: number,
   len: number
 ): void {
-  const block = new Uint8Array(64);
   let ctr = 1;
   let offset = 0;
   while (offset < len) {
-    chacha20BlockInto(key, ctr, nonce, block);
-    const take = Math.min(64, len - offset);
+    chacha20BlockWordsInto(k0, k1, k2, k3, k4, k5, k6, k7, ctr, n0, n1, n2, block64);
+    const take = len - offset < 64 ? len - offset : 64;
+    const sBase = srcOff + offset;
+    const dBase = dstOff + offset;
     for (let i = 0; i < take; i++) {
-      dst[dstOff + offset + i] = src[srcOff + offset + i] ^ block[i];
+      dst[dBase + i] = src[sBase + i] ^ block64[i];
     }
     offset += take;
-    ctr++;
+    ctr = (ctr + 1) >>> 0;
   }
-  zeroize(block);
 }
 
+function bytesLeRangeToBigInt(buf: Uint8Array, start: number, end: number): bigint {
+  // Fast path for full 16-byte blocks: 4x fewer BigInt shifts via 32-bit LE reads
+  if (end - start === 16) {
+    const w0 = BigInt(le32(buf, start));
+    const w1 = BigInt(le32(buf, start + 4));
+    const w2 = BigInt(le32(buf, start + 8));
+    const w3 = BigInt(le32(buf, start + 12));
+    return w0 | (w1 << 32n) | (w2 << 64n) | (w3 << 96n);
+  }
+  let result = 0n;
+  for (let i = end - 1; i >= start; i--) {
+    result = (result << 8n) | BigInt(buf[i]);
+  }
+  return result;
+}
+
+const POLY1305_HIGH_BIT = 1n << 128n;
+
 function poly1305AeadTag(polyKey32: Uint8Array, aad: Uint8Array, ct: Uint8Array, ctOff: number, ctLen: number): Uint8Array {
-  const r = bytesLeToBigInt(polyKey32.subarray(0, 16)) & POLY1305_R_CLAMP;
-  const s = bytesLeToBigInt(polyKey32.subarray(16, 32));
+  const r = bytesLeRangeToBigInt(polyKey32, 0, 16) & POLY1305_R_CLAMP;
+  const s = bytesLeRangeToBigInt(polyKey32, 16, 32);
   let acc = 0n;
 
-  const feedChunk = (chunk: Uint8Array) => {
-    // RFC 8439 §2.8 zero-pads aad & ciphertext to 16-byte blocks, so every block sets bit 128.
-    const val = bytesLeToBigInt(chunk) + (1n << 128n);
-    acc = ((acc + val) * r) % POLY1305_P;
-  };
-
   for (let i = 0; i < aad.length; i += 16) {
-    feedChunk(aad.subarray(i, Math.min(i + 16, aad.length)));
+    const end = i + 16 < aad.length ? i + 16 : aad.length;
+    acc = ((acc + bytesLeRangeToBigInt(aad, i, end) + POLY1305_HIGH_BIT) * r) % POLY1305_P;
   }
   for (let i = 0; i < ctLen; i += 16) {
-    feedChunk(ct.subarray(ctOff + i, ctOff + Math.min(i + 16, ctLen)));
+    const end = i + 16 < ctLen ? i + 16 : ctLen;
+    acc = ((acc + bytesLeRangeToBigInt(ct, ctOff + i, ctOff + end) + POLY1305_HIGH_BIT) * r) % POLY1305_P;
   }
 
-  const lenBlock = new Uint8Array(16);
-  const lenDv = new DataView(lenBlock.buffer);
-  lenDv.setBigUint64(0, BigInt(aad.length), true);
-  lenDv.setBigUint64(8, BigInt(ctLen), true);
-  feedChunk(lenBlock);
+  // Final 16-byte length block: le64(aad.length) || le64(ctLen) with bit 128 set
+  const lenVal = BigInt(aad.length) | (BigInt(ctLen) << 64n) | POLY1305_HIGH_BIT;
+  acc = ((acc + lenVal) * r) % POLY1305_P;
 
   const tagInt = (acc + s) & POLY1305_MASK_128;
   return bigIntToBytesLe(tagInt, 16);
@@ -508,15 +528,20 @@ export function chacha20Poly1305Encrypt(
   if (key.length !== KEY_SIZE || nonce.length !== NONCE_SIZE) {
     throw new RangeError('ChaCha20-Poly1305 requires 32-byte key and 12-byte nonce.');
   }
+  const k0 = le32(key, 0), k1 = le32(key, 4), k2 = le32(key, 8), k3 = le32(key, 12);
+  const k4 = le32(key, 16), k5 = le32(key, 20), k6 = le32(key, 24), k7 = le32(key, 28);
+  const n0 = le32(nonce, 0), n1 = le32(nonce, 4), n2 = le32(nonce, 8);
+
   const polyBlock = new Uint8Array(64);
-  chacha20BlockInto(key, 0, nonce, polyBlock);
-  const polyKey = polyBlock.subarray(0, 32);
+  chacha20BlockWordsInto(k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2, polyBlock);
+  const polyKey = polyBlock.slice(0, 32);
 
   const out = new Uint8Array(plaintext.length + TAG_SIZE);
-  chacha20XorInto(key, nonce, plaintext, 0, out, 0, plaintext.length);
+  chacha20XorWordsInto(k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, polyBlock, plaintext, 0, out, 0, plaintext.length);
   const tag = poly1305AeadTag(polyKey, aad, out, 0, plaintext.length);
   out.set(tag, plaintext.length);
   zeroize(polyBlock);
+  zeroize(polyKey);
   zeroize(tag);
   return out;
 }
@@ -531,20 +556,24 @@ export function chacha20Poly1305Decrypt(
     return null;
   }
   const ctLen = ciphertextAndTag.length - TAG_SIZE;
-  const polyBlock = new Uint8Array(64);
-  chacha20BlockInto(key, 0, nonce, polyBlock);
-  const polyKey = polyBlock.subarray(0, 32);
-  const computedTag = poly1305AeadTag(polyKey, aad, ciphertextAndTag, 0, ctLen);
+  const k0 = le32(key, 0), k1 = le32(key, 4), k2 = le32(key, 8), k3 = le32(key, 12);
+  const k4 = le32(key, 16), k5 = le32(key, 20), k6 = le32(key, 24), k7 = le32(key, 28);
+  const n0 = le32(nonce, 0), n1 = le32(nonce, 4), n2 = le32(nonce, 8);
+
+  const block64 = new Uint8Array(64);
+  chacha20BlockWordsInto(k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2, block64);
+  const computedTag = poly1305AeadTag(block64, aad, ciphertextAndTag, 0, ctLen);
   const expectedTag = ciphertextAndTag.subarray(ctLen, ciphertextAndTag.length);
-  zeroize(polyBlock);
 
   const ok = constantTimeEqual(computedTag, expectedTag);
   zeroize(computedTag);
   if (!ok) {
+    zeroize(block64);
     return null;
   }
   const pt = new Uint8Array(ctLen);
-  chacha20XorInto(key, nonce, ciphertextAndTag, 0, pt, 0, ctLen);
+  chacha20XorWordsInto(k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, block64, ciphertextAndTag, 0, pt, 0, ctLen);
+  zeroize(block64);
   return pt;
 }
 
@@ -637,28 +666,22 @@ export class WebCryptoVault {
   }
 
   /**
-   * Verifies host ECDH challenge (91-byte mutual OR 59-byte legacy) and returns 80-byte response:
+   * Verifies 91-byte host-authenticated mutual ECDH challenge (`CST_ECDH_V2`) and returns 80-byte response:
    * [32B CLIENT_PUB] [16B CLIENT_NONCE_N1] [32B HMAC_PROOF].
+   * Rejects 59-byte unauthenticated challenges to prevent LAN MITM downgrade.
    */
   processHostChallenge(hostChallengePayload: Uint8Array): Uint8Array<ArrayBuffer> | null {
-    if (this._closed || this._keysReady) {
+    if (this._closed || this._keysReady || hostChallengePayload.length !== 91) {
       return null;
     }
-    let core59: Uint8Array;
-    if (hostChallengePayload.length === 91) {
-      core59 = hostChallengePayload.subarray(0, 59);
-      const hostMac = hostChallengePayload.subarray(59, 91);
-      const macInput = concatBytes(MUTUAL_CHAL_TAG, this.mutualChallenge, core59);
-      const expectedMac = hmacSha256(this.psk, macInput);
-      zeroize(macInput);
-      const valid = constantTimeEqual(hostMac, expectedMac);
-      zeroize(expectedMac);
-      if (!valid) {
-        return null;
-      }
-    } else if (hostChallengePayload.length === 59) {
-      core59 = hostChallengePayload;
-    } else {
+    const core59 = hostChallengePayload.subarray(0, 59);
+    const hostMac = hostChallengePayload.subarray(59, 91);
+    const macInput = concatBytes(MUTUAL_CHAL_TAG, this.mutualChallenge, core59);
+    const expectedMac = hmacSha256(this.psk, macInput);
+    zeroize(macInput);
+    const valid = constantTimeEqual(hostMac, expectedMac);
+    zeroize(expectedMac);
+    if (!valid) {
       return null;
     }
 
@@ -687,8 +710,10 @@ export class WebCryptoVault {
     zeroize(salt);
     zeroize(this.cliPriv);
 
+    const response80 = concatBytes(this.cliPub, this.cliNonceN1, clientHmac);
+    zeroize(clientHmac);
     this._keysReady = true;
-    return concatBytes(this.cliPub, this.cliNonceN1, clientHmac);
+    return response80;
   }
 
   confirmEstablished(): void {
@@ -779,6 +804,9 @@ export class WebCryptoVault {
     }
 
     const wireLen = NONCE_SIZE + plaintext.length + TAG_SIZE;
+    if (wireLen > MAX_WIRE_PAYLOAD_SIZE) {
+      throw new RangeError(`Encrypted wire payload (${wireLen}B) exceeds ${MAX_WIRE_PAYLOAD_SIZE}B ceiling.`);
+    }
     const out = new Uint8Array(HEADER_SIZE + wireLen);
     const dv = new DataView(out.buffer);
     out[0] = MAGIC_BYTE_0;
@@ -812,7 +840,7 @@ export class WebCryptoVault {
     const opcode = dv.getUint8(2);
     const wireSeq = dv.getUint32(4, false);
     const wireLen = dv.getUint32(8, false);
-    if (rawWireFrame.length !== HEADER_SIZE + wireLen) {
+    if (wireLen > MAX_WIRE_PAYLOAD_SIZE || rawWireFrame.length !== HEADER_SIZE + wireLen) {
       return null;
     }
     const aad = rawWireFrame.subarray(0, HEADER_SIZE);
@@ -821,7 +849,12 @@ export class WebCryptoVault {
     if (!dec) {
       return null;
     }
-    return { opcode, flags, seq: wireSeq, plaintext: dec.plaintext };
+    // Enforce header sequence matches authenticated AEAD nonce sequence
+    if (wireSeq !== (dec.seq >>> 0)) {
+      zeroize(dec.plaintext);
+      return null;
+    }
+    return { opcode, flags, seq: dec.seq, plaintext: dec.plaintext };
   }
 
   close(): void {

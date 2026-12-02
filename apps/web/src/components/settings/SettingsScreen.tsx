@@ -59,6 +59,7 @@ import {
   POPOVER_BUBBLE_VARIANTS,
   MODAL_BUBBLE_VARIANTS,
 } from '../../utils/springPhysics';
+import { APP_VERSION_TAG } from '../../constants/version';
 
 type SettingsHubTab = 'overview' | 'appearance' | 'wol' | 'audit' | 'ai_security';
 
@@ -1448,8 +1449,8 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                   <div className="font-display text-xs sm:text-sm font-bold ink-primary truncate">
                     {isBg ? 'Системен & AI Център' : 'System & AI Center'}
                   </div>
-                  <div className="text-[11px] text-cyan-400 font-mono font-semibold line-clamp-1 mt-0.5">
-                    Beta v0.100.0 • AI-NET/3.0
+                  <div className="text-[11px] text-cyan-700 dark:text-cyan-400 font-mono font-semibold line-clamp-1 mt-0.5">
+                    Beta {APP_VERSION_TAG} • AI-NET/3.0
                   </div>
                 </div>
               </motion.button>
@@ -1938,7 +1939,9 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                             <select
                               value={newModelProvider}
                               onChange={(e) => {
-                                setNewModelProvider(e.target.value as any);
+                                setNewModelProvider(
+                                  e.target.value as 'gemini' | 'deepseek' | 'ollama' | 'custom'
+                                );
                                 if (addModelError) setAddModelError(null);
                               }}
                               className="w-full px-3.5 py-2.5 rounded-full liquid-terminal-entry ink-primary outline-none focus:border-cyan-400"

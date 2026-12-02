@@ -179,6 +179,30 @@ except ImportError:
         MultiMonitorStreamer = None
 
 try:
+    from ai_host_companion import (
+        collect_host_health_snapshot,
+        discover_installed_apps,
+        launch_verified_app,
+        load_host_memory,
+        update_host_memory,
+    )
+except ImportError:
+    try:
+        from agent.ai_host_companion import (
+            collect_host_health_snapshot,
+            discover_installed_apps,
+            launch_verified_app,
+            load_host_memory,
+            update_host_memory,
+        )
+    except ImportError:
+        collect_host_health_snapshot = None
+        discover_installed_apps = None
+        launch_verified_app = None
+        load_host_memory = None
+        update_host_memory = None
+
+try:
     from crypto_vault import (
         HostCryptoVault,
         SlidingWindowReplayProtector,
@@ -344,6 +368,7 @@ OP_LLM_STREAM = 0x0B      # 11: Local LLM Chunk Stream
 OP_FILE_TRANSFER = 0x0C   # 12: Chunked Zero-Trust File Transfer
 OP_DISPLAY_ENUM = 0x0D    # 13: Multi-Monitor Display Enumeration & Switching
 OP_FRAME_ACK = 0x0E       # 14: Client Frame Decode ACK (Backpressure Credit)
+OP_AI_CONTROL = 0x0F      # 15: Structured AI Companion Control, App Discovery & Per-PC Memory Sync
 OP_FRAME_SYNC = 0xED      # 237: Keyframe / Stream Resynchronization Request
 OP_ERR = 0xEE             # 238: Structured Error Packet
 
@@ -351,7 +376,7 @@ OP_ERR = 0xEE             # 238: Structured Error Packet
 DEFAULT_DISCOVERY_UDP_PORT = 8766
 DISCOVERY_PROTOCOL_TOKEN = "CST_DISCOVER_V1"
 DISCOVERY_PROBE_BYTES = b"CST_DISCOVER_V1"
-AGENT_DISCOVERY_VERSION = "0.85.0-alpha"
+AGENT_DISCOVERY_VERSION = "0.110.0"
 
 # Explicit environment secret override (optional, never hardcoded)
 _env_secret_raw = os.environ.get("AI_AGENT_SECRET") or os.environ.get("CST_AGENT_SECRET") or ""
@@ -459,6 +484,8 @@ def _ensure_win32_clipboard():
         k32.GlobalUnlock.restype = wintypes.BOOL
         k32.GlobalFree.argtypes = [wintypes.HGLOBAL]
         k32.GlobalFree.restype = wintypes.HGLOBAL
+        k32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalSize.restype = ctypes.c_size_t
         _WIN_CLIPBOARD_BOUND = True
     return u32, k32
 
@@ -471,7 +498,7 @@ def _win32_clipboard_set(text: str) -> bool:
         u32, k32 = _ensure_win32_clipboard()
         encoded = (str(text) + "\x00").encode("utf-16-le")
         opened = False
-        for _ in range(4):
+        for _ in range(6):
             if u32.OpenClipboard(None):
                 opened = True
                 break
@@ -503,7 +530,7 @@ def _win32_clipboard_set(text: str) -> bool:
 
 
 def _win32_clipboard_get(max_chars: int = 524_288) -> Optional[str]:
-    """Reads UTF-16 text from the Windows clipboard natively with lock-contention retry."""
+    """Reads UTF-16 text from the Windows clipboard natively with GlobalSize bounds and lock-contention retry."""
     if platform.system() != "Windows":
         return None
     try:
@@ -511,7 +538,7 @@ def _win32_clipboard_get(max_chars: int = 524_288) -> Optional[str]:
         if not u32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
             return ""
         opened = False
-        for _ in range(4):
+        for _ in range(6):
             if u32.OpenClipboard(None):
                 opened = True
                 break
@@ -522,12 +549,17 @@ def _win32_clipboard_get(max_chars: int = 524_288) -> Optional[str]:
             h_data = u32.GetClipboardData(_CF_UNICODETEXT)
             if not h_data:
                 return ""
+            byte_size = int(k32.GlobalSize(h_data) or 0)
+            if byte_size < 2:
+                return ""
             ptr = k32.GlobalLock(h_data)
             if not ptr:
                 return ""
             try:
-                text = ctypes.wstring_at(ptr)
-                return text[:max_chars] if len(text) > max_chars else text
+                max_wchars = min(max_chars, byte_size // 2)
+                raw_text = ctypes.wstring_at(ptr, max_wchars)
+                nul_idx = raw_text.find("\x00")
+                return raw_text[:nul_idx] if nul_idx >= 0 else raw_text
             finally:
                 k32.GlobalUnlock(h_data)
         finally:
@@ -1632,7 +1664,10 @@ class AdaptiveScreenPipeline:
                 return self._encode_jpeg_pillow(img, quality=quality)
 
         if Image is not None and raw_shot is not None:
-            img = Image.frombuffer("RGB", raw_shot.size, raw_shot.bgra, "raw", "BGRX", 0, 1)
+            raw_buf = getattr(raw_shot, "raw", None)
+            if raw_buf is None:
+                raw_buf = raw_shot.bgra
+            img = Image.frombuffer("RGB", raw_shot.size, raw_buf, "raw", "BGRX", 0, 1)
             resample = Image.Resampling.BILINEAR if prefer_bilinear_pil else Image.Resampling.NEAREST
             img = img.resize((out_w, out_h), resample)
             if scaled_cursor is not None:
@@ -1691,7 +1726,12 @@ class AdaptiveScreenPipeline:
             if cursor_composited_in_work and work_buf is not None:
                 img = Image.frombuffer("RGB", (w_shot, h_shot), work_buf, "raw", "BGRX", 0, 1)
             else:
-                raw_src = bgra_arr if dxgi_arr is not None else raw_shot.bgra
+                if dxgi_arr is not None:
+                    raw_src = bgra_arr
+                else:
+                    raw_src = getattr(raw_shot, "raw", None)
+                    if raw_src is None:
+                        raw_src = raw_shot.bgra
                 img = Image.frombuffer("RGB", (w_shot, h_shot), raw_src, "raw", "BGRX", 0, 1)
                 if cursor_local is not None:
                     self.cursor_compositor.composite_on_pil(
@@ -1727,8 +1767,11 @@ class AdaptiveScreenPipeline:
                 bgra_arr = dxgi_arr
                 img32 = dxgi_arr.view(np.uint32).reshape((h_shot, w_shot))
             elif raw_shot is not None and np is not None:
-                bgra_arr = np.frombuffer(raw_shot.raw, dtype=np.uint8).reshape((h_shot, w_shot, 4))
-                img32 = np.frombuffer(raw_shot.bgra, dtype=np.uint32).reshape((h_shot, w_shot))
+                raw_buf = getattr(raw_shot, "raw", None)
+                if raw_buf is None:
+                    raw_buf = raw_shot.bgra
+                bgra_arr = np.frombuffer(raw_buf, dtype=np.uint8).reshape((h_shot, w_shot, 4))
+                img32 = bgra_arr.view(np.uint32).reshape((h_shot, w_shot))
 
             scale = min(1.0, max_w / max(1, w_shot), max_h / max(1, h_shot))
             out_w = max(1, int(round(w_shot * scale)))
@@ -1806,8 +1849,11 @@ class AdaptiveScreenPipeline:
                     bgra_arr = dxgi_arr
                     img32 = dxgi_arr.view(np.uint32).reshape((h_shot, w_shot))
                 else:
-                    bgra_arr = np.frombuffer(raw_shot.raw, dtype=np.uint8).reshape((h_shot, w_shot, 4))
-                    img32 = np.frombuffer(raw_shot.bgra, dtype=np.uint32).reshape((h_shot, w_shot))
+                    raw_buf = getattr(raw_shot, "raw", None)
+                    if raw_buf is None:
+                        raw_buf = raw_shot.bgra
+                    bgra_arr = np.frombuffer(raw_buf, dtype=np.uint8).reshape((h_shot, w_shot, 4))
+                    img32 = bgra_arr.view(np.uint32).reshape((h_shot, w_shot))
                 sample_bytes = img32[::8, ::16].tobytes()
                 current_hash = zlib.adler32(sample_bytes)
                 frame_unchanged = (
@@ -2166,6 +2212,8 @@ class HostAgentDaemon:
         self.pairing_pin: str = str(self.config.get("pairing_pin") or f"{secrets.randbelow(900000) + 100000}")
         self.pairing_token: str = str(self.config.get("pairing_token") or f"ainet_{secrets.token_hex(24)}")
         self.pin_issued_at: float = float(self.config.get("pin_issued_at") or time.time())
+        self.pin_ttl_seconds: float = float(self.config.get("pin_ttl_seconds") or PIN_TTL_SECONDS)
+        self._last_gui_bl_sig: Optional[Tuple[int, str]] = None
         self.view_only_mode: bool = bool(self.config.get("view_only_mode", False))
         self.require_hitl_approval: bool = bool(self.config.get("require_hitl_approval", True))
         self.clipboard_sync_allowed: bool = bool(self.config.get("clipboard_sync_allowed", True))
@@ -2504,6 +2552,9 @@ class HostAgentDaemon:
                     if disk_pin and disk_pin != self.pairing_pin:
                         self.pairing_pin = disk_pin
                         self.pin_issued_at = float(cfg.get("pin_issued_at") or time.time())
+                    raw_pin_ttl = cfg.get("pin_ttl_seconds")
+                    if isinstance(raw_pin_ttl, (int, float)) and not isinstance(raw_pin_ttl, bool) and 60 <= raw_pin_ttl <= 86400:
+                        self.pin_ttl_seconds = float(raw_pin_ttl)
                     self.view_only_mode = bool(cfg.get("view_only_mode", self.view_only_mode))
                     if "paused" in cfg:
                         self.is_paused = bool(cfg.get("paused", self.is_paused))
@@ -2575,13 +2626,27 @@ class HostAgentDaemon:
             gui_bl = getattr(self.gui_state, "blacklisted_devices", None)
             if gui_bl:
                 with self.gui_state.lock:
-                    bl_copy = list(gui_bl)
-                self.blacklisted_ips.update(self._extract_blacklisted_ips(bl_copy))
+                    bl_len = len(gui_bl)
+                    last_ip = ""
+                    if bl_len > 0:
+                        last_item = gui_bl[-1]
+                        last_ip = str(last_item.get("ip", "") if isinstance(last_item, dict) else last_item)
+                    bl_sig = (bl_len, last_ip)
+                    if bl_sig != self._last_gui_bl_sig:
+                        bl_copy = list(gui_bl)
+                        self._last_gui_bl_sig = bl_sig
+                    else:
+                        bl_copy = None
+                if bl_copy is not None:
+                    self.blacklisted_ips.update(self._extract_blacklisted_ips(bl_copy))
+            else:
+                self._last_gui_bl_sig = None
             unbanned = getattr(self.gui_state, "_unbanned_ips", None)
             if unbanned:
                 with self.gui_state.lock:
                     to_unban = list(unbanned)
                     unbanned.clear()
+                self._last_gui_bl_sig = None
                 for uip in to_unban:
                     self.blacklisted_ips.discard(uip)
                     self._failed_auth_attempts.pop(uip, None)
@@ -2748,7 +2813,8 @@ class HostAgentDaemon:
         self._refresh_runtime_policies()
         if not self.pairing_pin:
             return False
-        if (time.time() - self.pin_issued_at) > PIN_TTL_SECONDS:
+        effective_ttl = max(60.0, float(getattr(self, "pin_ttl_seconds", PIN_TTL_SECONDS) or PIN_TTL_SECONDS))
+        if (time.time() - self.pin_issued_at) > effective_ttl:
             return False
         pin_b = str(self.pairing_pin).strip().encode("utf-8")
         return bool(pin_b) and hmac.compare_digest(candidate, pin_b)
@@ -2758,7 +2824,7 @@ class HostAgentDaemon:
         self.loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
         self._stream_wake_event = asyncio.Event()
-        logger.info("Initializing AI NetController Host Agent & OS Bridge (v0.100.0)...")
+        logger.info("Initializing AI NetController Host Agent & OS Bridge (v0.110.0)...")
 
         # Initialize TLS BEFORE mDNS so TXT records accurately advertise tls=1 and full SHA-256 fp
         ssl_ctx = None
@@ -3010,6 +3076,9 @@ class HostAgentDaemon:
                                 if res_opcode == 0x01:
                                     return full_payload.decode('utf-8', errors='replace')
                                 return full_payload
+                            if frag_opcode is not None:
+                                await self.close(code=1002, reason="Unexpected data frame during fragmentation")
+                                raise StopAsyncIteration
                             if not is_fin:
                                 frag_opcode = opcode
                                 frag_buf.clear()
@@ -3051,7 +3120,7 @@ class HostAgentDaemon:
 
             desc = {
                 'os': platform.system(),
-                'version': '0.100.0',
+                'version': '0.110.0',
                 'ai': 'ollama-bridge',
                 'hostname': hostname,
                 'tls': '1' if self.tls_fingerprint else '0',
@@ -3268,7 +3337,7 @@ class HostAgentDaemon:
                 pystray.MenuItem("Open Control Center", _show_gui, default=True),
                 pystray.MenuItem("Install / Customize PC Features...", _install),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem("AI NetController Beta 0.100.00", lambda: None, enabled=False),
+                pystray.MenuItem("AI NetController Beta 0.110.00", lambda: None, enabled=False),
                 pystray.MenuItem(lambda text: f"Active Clients: {len(self.authenticated_clients)}", lambda: None, enabled=False),
                 pystray.MenuItem(lambda text: f"Endpoint: {self._get_local_ip()}:{self._get_effective_ws_port()}", lambda: None, enabled=False),
                 pystray.MenuItem("Copy LAN Endpoint", _copy_endpoint_tray),
@@ -3562,6 +3631,10 @@ class HostAgentDaemon:
                     active_vault = self._client_vaults.get(ws)
                     if active_vault is not None and active_vault.is_established:
                         await self._send_error(ws, "Encrypted AEAD transport (flag 0x02) required after vault handshake")
+                        continue
+                    max_text_chars = 2_097_152 if ws in self.authenticated_clients else 65_536
+                    if isinstance(message, str) and len(message) > max_text_chars:
+                        await self._send_error(ws, "JSON control frame exceeds maximum allowed size")
                         continue
                     try:
                         text_data = json.loads(message)
@@ -4099,6 +4172,9 @@ class HostAgentDaemon:
                 elif opcode == OP_FRAME_ACK:
                     await self._process_frame_ack(ws, payload)
 
+                elif opcode == OP_AI_CONTROL:
+                    self._track_task(self._process_ai_control(ws, payload, seq))
+
                 elif opcode == OP_FRAME_SYNC:
                     self._trigger_keyframe_resync(ws)
 
@@ -4118,6 +4194,15 @@ class HostAgentDaemon:
                     self.gui_state.connected_clients = [
                         c for c in self.gui_state.connected_clients if c.get("id") != client_id
                     ]
+            for aid, entry in list(self.pending_approvals.items()):
+                if isinstance(entry, dict) and entry.get("ws") is ws:
+                    fut = entry.get("future")
+                    if fut and not fut.done():
+                        try:
+                            fut.set_result(False)
+                        except Exception:
+                            pass
+                    self.pending_approvals.pop(aid, None)
             pending_pair = self._pending_pairings.pop(ws, None)
             if pending_pair is not None and scrub_memory is not None and isinstance(pending_pair[0], bytearray):
                 scrub_memory(pending_pair[0])
@@ -4331,7 +4416,7 @@ class HostAgentDaemon:
         try:
             if is_binary:
                 await self._send_encrypted_or_plain(
-                    ws, OP_HITL, json.dumps(hitl_event).encode("utf-8"), seq=self._next_outbound_seq(ws)
+                    ws, OP_HITL, json.dumps(hitl_event).encode("utf-8")
                 )
             else:
                 await self._ws_send(ws, json.dumps(hitl_event))
@@ -4384,8 +4469,10 @@ class HostAgentDaemon:
         else:
             normalized_cmd = cmd_str
             risk = "SAFE"
+            fw_reason = ""
 
-        is_dangerous, reason = AstCommandInspector.inspect(normalized_cmd)
+        is_dangerous, ast_reason = AstCommandInspector.inspect(normalized_cmd)
+        reason = fw_reason if risk == "REQUIRES_BIOMETRIC" and fw_reason else ast_reason
         biometric_approved = False
         if is_dangerous or risk == "REQUIRES_BIOMETRIC":
             approved, _ = await self._request_hitl_approval(ws, normalized_cmd, reason, is_binary=False, client_cmd_id=command_id)
@@ -4487,8 +4574,10 @@ class HostAgentDaemon:
         else:
             normalized_cmd = cmd_str
             risk = "SAFE"
+            fw_reason = ""
 
-        is_dangerous, reason = AstCommandInspector.inspect(normalized_cmd)
+        is_dangerous, ast_reason = AstCommandInspector.inspect(normalized_cmd)
+        reason = fw_reason if risk == "REQUIRES_BIOMETRIC" and fw_reason else ast_reason
         biometric_approved = False
         if is_dangerous or risk == "REQUIRES_BIOMETRIC":
             approved, approval_id = await self._request_hitl_approval(ws, normalized_cmd, reason, seq=seq, is_binary=True)
@@ -4658,18 +4747,6 @@ class HostAgentDaemon:
                         copied_ok = False
                 if not copied_ok and platform.system() == "Windows":
                     copied_ok = await loop.run_in_executor(None, _win32_clipboard_set, text)
-                    if not copied_ok:
-                        import subprocess
-                        await loop.run_in_executor(
-                            None,
-                            lambda: subprocess.run(
-                                ["clip"],
-                                input=b"\xff\xfe" + text.encode("utf-16-le"),
-                                check=False,
-                                timeout=2.0,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                            ),
-                        )
                 elif not copied_ok and platform.system() == "Darwin":
                     import subprocess
                     await loop.run_in_executor(
@@ -5530,83 +5607,527 @@ class HostAgentDaemon:
             await self._send_error(ws, f"Display enumeration error: {exc}")
 
     # =================================================================
-    # LOCAL OLLAMA AI STREAMING BRIDGE
+    # AI COMPANION STRUCTURED CONTROL, APP DISCOVERY & MEMORY SYNC (0x0F)
+    # =================================================================
+    async def _process_ai_control(self, ws: WebSocketServerProtocol, payload: bytes, seq: int):
+        """
+        Opcode 0x0F: Handles structured AI companion requests:
+          - discover_apps: returns installed browsers, editors, terminals, media & utilities
+          - launch_app: launches verified app or category default (returns needs_choice if ambiguous)
+          - memory_get / memory_update: syncs durable per-PC ai_memory.json
+          - capture_snapshot: returns single resized JPEG base64 frame for Vision AI
+          - clipboard_read / clipboard_write: policy-gated Smart Clipboard RPC
+          - health_snapshot: returns live CPU/RAM/disk/process anomalies & local LLM availability
+        """
+        req_id = ""
+        action = ""
+        try:
+            if len(payload) > 262144:
+                await self._send_encrypted_or_plain(
+                    ws,
+                    OP_AI_CONTROL,
+                    json.dumps({"ok": False, "error": "OP_AI_CONTROL payload exceeds 256 KiB limit"}).encode("utf-8"),
+                )
+                return
+
+            data = json.loads(payload.decode("utf-8"))
+            if not isinstance(data, dict):
+                return
+            req_id = str(data.get("req_id") or "")[:64]
+            action = str(data.get("action") or "").strip().lower()
+            self._refresh_runtime_policies()
+            loop = asyncio.get_running_loop()
+
+            async def _reply(body: Dict[str, Any]):
+                out = {"req_id": req_id, "action": action, **body}
+                await self._send_encrypted_or_plain(
+                    ws, OP_AI_CONTROL, json.dumps(out, ensure_ascii=False).encode("utf-8")
+                )
+
+            if action == "discover_apps":
+                if discover_installed_apps is None:
+                    await _reply({"ok": False, "error": "ai_host_companion module unavailable"})
+                    return
+                category = data.get("category")
+                force_refresh = bool(data.get("force_refresh", False))
+                apps = await loop.run_in_executor(
+                    None,
+                    lambda: discover_installed_apps(
+                        category=str(category) if category else None,
+                        force_refresh=force_refresh,
+                    ),
+                )
+                mem = load_host_memory() if load_host_memory is not None else {}
+                await _reply({
+                    "ok": True,
+                    "hostname": socket.gethostname(),
+                    "os": platform.system().lower(),
+                    "apps": apps,
+                    "defaults": mem.get("defaults", {}),
+                })
+                return
+
+            if action == "launch_app":
+                if launch_verified_app is None:
+                    await _reply({"ok": False, "error": "ai_host_companion module unavailable"})
+                    return
+                dry_run = bool(data.get("dry_run", False))
+                if not dry_run and not self._is_client_input_allowed(ws):
+                    await _reply({
+                        "ok": False,
+                        "blocked_by_view_only": True,
+                        "error": "App launch blocked while host is in View-Only Mode or input is locked.",
+                    })
+                    return
+                result = await loop.run_in_executor(
+                    None,
+                    lambda: launch_verified_app(
+                        category=data.get("category"),
+                        app_id=data.get("app_id"),
+                        app_name=data.get("app_name"),
+                        url=data.get("url"),
+                        remember=bool(data.get("remember", False)),
+                        dry_run=dry_run,
+                    ),
+                )
+                await _reply(result)
+                return
+
+            if action == "memory_get":
+                if load_host_memory is None:
+                    await _reply({"ok": False, "error": "ai_host_companion module unavailable"})
+                    return
+                mem = await loop.run_in_executor(None, load_host_memory)
+                resp: Dict[str, Any] = {"ok": True, "memory": mem, "hostname": socket.gethostname()}
+                if bool(data.get("include_apps", False)) and discover_installed_apps is not None:
+                    resp["apps"] = await loop.run_in_executor(None, discover_installed_apps)
+                await _reply(resp)
+                return
+
+            if action == "memory_update":
+                if update_host_memory is None:
+                    await _reply({"ok": False, "error": "ai_host_companion module unavailable"})
+                    return
+                if not self._is_client_input_allowed(ws):
+                    await _reply({
+                        "ok": False,
+                        "blocked_by_view_only": True,
+                        "error": "Host memory update blocked while host is in View-Only Mode or input is locked.",
+                    })
+                    return
+                patch = data.get("patch") if isinstance(data.get("patch"), dict) else data
+                updated = await loop.run_in_executor(None, update_host_memory, patch)
+                await _reply({"ok": True, "memory": updated, "hostname": socket.gethostname()})
+                return
+
+            if action == "capture_snapshot":
+                def _safe_bound_int(raw_val: Any, default: int, lo: int, hi: int) -> int:
+                    if raw_val is None or isinstance(raw_val, bool):
+                        return default
+                    try:
+                        fval = float(raw_val)
+                        if not math.isfinite(fval):
+                            return default
+                        return max(lo, min(hi, int(round(fval))))
+                    except (TypeError, ValueError):
+                        return default
+
+                max_w = _safe_bound_int(data.get("max_width"), 1280, 320, 1920)
+                max_h = _safe_bound_int(data.get("max_height"), 720, 180, 1080)
+                snap_q = _safe_bound_int(data.get("quality"), 70, 25, 90)
+                snap_exec = self.screen_pipeline.executor if self.screen_pipeline.is_running else None
+                try:
+                    snap_bytes = await loop.run_in_executor(
+                        snap_exec,
+                        self.screen_pipeline.capture_snapshot,
+                        max_w,
+                        max_h,
+                        snap_q,
+                    )
+                except RuntimeError:
+                    snap_bytes = self.screen_pipeline.capture_snapshot(max_w, max_h, snap_q)
+                if not snap_bytes:
+                    await _reply({"ok": False, "error": "Unable to capture desktop snapshot on host."})
+                    return
+                await _reply({
+                    "ok": True,
+                    "mime": "image/jpeg",
+                    "image_base64": base64.b64encode(snap_bytes).decode("ascii"),
+                    "bytes": len(snap_bytes),
+                    "hostname": socket.gethostname(),
+                })
+                return
+
+            if action == "clipboard_read":
+                if not self.clipboard_sync_allowed:
+                    await _reply({"ok": False, "error": "Clipboard sync is disabled by host security policy."})
+                    return
+                host_clip = ""
+                paste_ok = False
+                if pyperclip:
+                    try:
+                        host_clip = await loop.run_in_executor(None, pyperclip.paste)
+                        paste_ok = True
+                    except Exception:
+                        paste_ok = False
+                if not paste_ok and platform.system() == "Windows":
+                    w32_clip = await loop.run_in_executor(None, _win32_clipboard_get)
+                    if w32_clip is not None:
+                        host_clip = w32_clip
+                await _reply({"ok": True, "text": str(host_clip or "")[:131072]})
+                return
+
+            if action == "clipboard_write":
+                if not self.clipboard_sync_allowed:
+                    await _reply({"ok": False, "error": "Clipboard sync is disabled by host security policy."})
+                    return
+                if not self._is_client_input_allowed(ws):
+                    await _reply({
+                        "ok": False,
+                        "blocked_by_view_only": True,
+                        "error": "Clipboard write blocked while host is in View-Only Mode.",
+                    })
+                    return
+                text = str(data.get("text") or "")[:131072]
+                copied_ok = False
+                if pyperclip:
+                    try:
+                        await loop.run_in_executor(None, pyperclip.copy, text)
+                        copied_ok = True
+                    except Exception:
+                        copied_ok = False
+                if not copied_ok and platform.system() == "Windows":
+                    copied_ok = await loop.run_in_executor(None, _win32_clipboard_set, text)
+                await _reply({"ok": bool(copied_ok), "chars": len(text), **({} if copied_ok else {"error": "Clipboard write failed"})})
+                return
+
+            if action == "health_snapshot":
+                if collect_host_health_snapshot is None:
+                    await _reply({"ok": False, "error": "ai_host_companion module unavailable"})
+                    return
+                health = await loop.run_in_executor(None, collect_host_health_snapshot)
+                health["view_only_mode"] = bool(self.view_only_mode)
+                health["ollama_bridge_enabled"] = bool(self.ollama_bridge_enabled)
+                health["clipboard_sync_allowed"] = bool(self.clipboard_sync_allowed)
+                await _reply({"ok": True, "health": health})
+                return
+
+            await _reply({"ok": False, "error": f"Unknown OP_AI_CONTROL action: {action}"})
+        except Exception as exc:
+            logger.error("OP_AI_CONTROL error (%s): %s", action, exc)
+            try:
+                await self._send_encrypted_or_plain(
+                    ws,
+                    OP_AI_CONTROL,
+                    json.dumps({"req_id": req_id, "action": action, "ok": False, "error": str(exc)}).encode("utf-8"),
+                )
+            except Exception:
+                pass
+
+    # =================================================================
+    # LOCAL OLLAMA / LM STUDIO AI STREAMING BRIDGE (0x0B)
     # =================================================================
     async def _process_ollama_query(self, ws: WebSocketServerProtocol, payload: bytes, seq: int):
-        """Connects to local Ollama server and streams chunks back cleanly (bounded concurrency)."""
+        """
+        Connects to local loopback Ollama (:11434) or LM Studio / llama.cpp (:1234/:8080)
+        and streams tokens cleanly over OP_LLM_STREAM (0x0B) with bounded concurrency.
+        Supports:
+          - Legacy `{model, prompt}` -> Ollama `/api/generate`
+          - `{action: "list_models", backend?, port?}` -> discovers local Ollama & LM Studio models
+          - `{action: "chat", model, messages, backend?, port?, images?}` -> multi-turn chat streaming
+        """
+        import urllib.error
         import urllib.request
         from urllib.parse import urlparse
+
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+                raise urllib.error.HTTPError(req.full_url, code, "Redirects are disabled for loopback LLM bridge", headers, fp)
+
+        loopback_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
         if self._ollama_sem is None:
             self._ollama_sem = asyncio.Semaphore(2)
+        req_id = ""
         try:
             async with self._ollama_sem:
-                if len(payload) > 65536:
+                if len(payload) > 4 * 1024 * 1024:
                     await self._send_encrypted_or_plain(
-                        ws, OP_LLM_STREAM, json.dumps({"error": "Prompt payload exceeds 64 KiB limit"}).encode("utf-8")
+                        ws, OP_LLM_STREAM, json.dumps({"error": "Prompt payload exceeds 4 MiB limit"}).encode("utf-8")
                     )
                     return
                 req_data = json.loads(payload.decode('utf-8'))
                 if not isinstance(req_data, dict):
                     return
-                model = str(req_data.get("model") or "qwen2.5-coder:latest").strip()
-                if not re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", model):
-                    await self._send_encrypted_or_plain(
-                        ws, OP_LLM_STREAM, json.dumps({"error": "Invalid Ollama model identifier"}).encode("utf-8")
-                    )
-                    return
-                prompt = str(req_data.get("prompt") or "")
-                if len(prompt.encode("utf-8", errors="replace")) > 32768:
-                    await self._send_encrypted_or_plain(
-                        ws, OP_LLM_STREAM, json.dumps({"error": "Prompt exceeds 32 KiB limit"}).encode("utf-8")
-                    )
-                    return
 
-                base_url = (os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
-                parsed_url = urlparse(base_url)
-                if parsed_url.scheme not in ("http", "https") or (parsed_url.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
-                    base_url = "http://127.0.0.1:11434"
-                url = f"{base_url}/api/generate"
-                body = json.dumps({"model": model, "prompt": prompt, "stream": True}).encode('utf-8')
-                req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+                req_id = str(req_data.get("req_id") or "")[:64]
+                action = str(req_data.get("action") or "generate").strip().lower()
+                backend = str(req_data.get("backend") or "ollama").strip().lower()
+
+                def _resolve_loopback_base(default_port: int) -> str:
+                    raw_port = req_data.get("port")
+                    if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1024 <= raw_port <= 65535:
+                        return f"http://127.0.0.1:{raw_port}"
+                    if backend == "ollama":
+                        env_base = (os.environ.get("OLLAMA_HOST") or f"http://127.0.0.1:{default_port}").rstrip("/")
+                        parsed_url = urlparse(env_base)
+                        if parsed_url.scheme in ("http", "https") and (parsed_url.hostname or "").lower() in ("127.0.0.1", "localhost", "::1"):
+                            return env_base
+                    return f"http://127.0.0.1:{default_port}"
 
                 loop = asyncio.get_running_loop()
                 was_auth = ws in self.authenticated_clients
 
-                def sync_stream():
-                    total_streamed = 0
-                    max_stream_bytes = 2 * 1024 * 1024  # 2 MiB output cap
-                    with urllib.request.urlopen(req, timeout=10.0) as resp:
-                        for line in resp:
-                            if not self.is_running or (was_auth and ws not in self.authenticated_clients):
-                                break
-                            if line:
-                                chunk = json.loads(line.decode('utf-8'))
-                                token = chunk.get("response", "")
+                if action == "list_models":
+                    def _discover_local_llms() -> Dict[str, Any]:
+                        found: List[Dict[str, Any]] = []
+                        # 1. Probe Ollama on loopback
+                        ollama_base = _resolve_loopback_base(11434)
+                        try:
+                            with loopback_opener.open(f"{ollama_base}/api/tags", timeout=2.0) as resp:
+                                parsed = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
+                                for m in parsed.get("models") or []:
+                                    mid = str(m.get("name") or m.get("model") or "").strip()
+                                    if mid:
+                                        found.append({
+                                            "id": mid,
+                                            "name": mid,
+                                            "backend": "ollama",
+                                            "port": urlparse(ollama_base).port or 11434,
+                                            "size": m.get("size"),
+                                        })
+                        except Exception:
+                            pass
+                        # 2. Probe LM Studio / OpenAI-compatible local servers on 1234 (or custom port)
+                        probe_ports = [1234]
+                        raw_p = req_data.get("port")
+                        if isinstance(raw_p, int) and not isinstance(raw_p, bool) and 1024 <= raw_p <= 65535 and raw_p not in probe_ports:
+                            probe_ports.insert(0, raw_p)
+                        for p in probe_ports:
+                            try:
+                                with loopback_opener.open(f"http://127.0.0.1:{p}/v1/models", timeout=1.5) as resp:
+                                    parsed = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
+                                    for m in parsed.get("data") or []:
+                                        mid = str(m.get("id") or "").strip()
+                                        if mid:
+                                            found.append({
+                                                "id": mid,
+                                                "name": mid,
+                                                "backend": "lmstudio" if p == 1234 else "openai_local",
+                                                "port": p,
+                                            })
+                            except Exception:
+                                pass
+                        return {"req_id": req_id, "action": "list_models", "models": found, "done": True}
+
+                    discovered = await loop.run_in_executor(None, _discover_local_llms)
+                    await self._send_encrypted_or_plain(
+                        ws, OP_LLM_STREAM, json.dumps(discovered).encode("utf-8")
+                    )
+                    return
+
+                model = str(req_data.get("model") or "qwen2.5-coder:latest").strip()
+                if not re.fullmatch(r"[A-Za-z0-9._:/@-]{1,160}", model):
+                    await self._send_encrypted_or_plain(
+                        ws, OP_LLM_STREAM, json.dumps({"req_id": req_id, "error": "Invalid local LLM model identifier"}).encode("utf-8")
+                    )
+                    return
+
+                if action == "chat":
+                    raw_messages = req_data.get("messages")
+                    if not isinstance(raw_messages, list) or len(raw_messages) == 0:
+                        await self._send_encrypted_or_plain(
+                            ws, OP_LLM_STREAM, json.dumps({"req_id": req_id, "error": "messages list is required for chat"}).encode("utf-8")
+                        )
+                        return
+
+                    if backend in ("lmstudio", "llamacpp", "openai_local"):
+                        base_url = _resolve_loopback_base(1234 if backend == "lmstudio" else 8080)
+                        oai_msgs = []
+                        for m in raw_messages[-24:]:
+                            if not isinstance(m, dict):
+                                continue
+                            role = str(m.get("role") or "user")
+                            if role not in ("system", "user", "assistant"):
+                                role = "assistant" if role == "model" else "user"
+                            content = str(m.get("content") or "")[:32768]
+                            oai_msgs.append({"role": role, "content": content})
+                        url = f"{base_url}/v1/chat/completions"
+                        body = json.dumps({"model": model, "messages": oai_msgs, "stream": True}).encode("utf-8")
+                        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+
+                        def sync_oai_stream():
+                            total_streamed = 0
+                            max_stream_bytes = 2 * 1024 * 1024
+                            with loopback_opener.open(req, timeout=45.0) as resp:
+                                while True:
+                                    if not self.is_running or (was_auth and ws not in self.authenticated_clients):
+                                        return
+                                    raw_line = resp.readline(65536)
+                                    if not raw_line:
+                                        break
+                                    line = raw_line.decode("utf-8", errors="replace").strip()
+                                    if not line or not line.startswith("data:"):
+                                        continue
+                                    data_part = line[5:].strip()
+                                    if data_part == "[DONE]":
+                                        break
+                                    try:
+                                        chunk = json.loads(data_part)
+                                        delta = chunk.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                                    except Exception:
+                                        delta = ""
+                                    if delta:
+                                        tok_bytes = json.dumps({"req_id": req_id, "token": delta}).encode("utf-8") if req_id else delta.encode("utf-8")
+                                        if total_streamed + len(tok_bytes) > max_stream_bytes:
+                                            break
+                                        total_streamed += len(tok_bytes)
+                                        asyncio.run_coroutine_threadsafe(
+                                            self._send_encrypted_or_plain(ws, OP_LLM_STREAM, tok_bytes),
+                                            loop,
+                                        ).result(timeout=5.0)
+                            eof_payload = json.dumps({"req_id": req_id, "done": True}).encode("utf-8") if req_id else b'{"done":true}'
+                            asyncio.run_coroutine_threadsafe(
+                                self._send_encrypted_or_plain(ws, OP_LLM_STREAM, eof_payload),
+                                loop,
+                            ).result(timeout=5.0)
+
+                        await loop.run_in_executor(None, sync_oai_stream)
+                        return
+
+                    # Ollama /api/chat with optional images
+                    base_url = _resolve_loopback_base(11434)
+                    ollama_msgs = []
+                    for m in raw_messages[-24:]:
+                        if not isinstance(m, dict):
+                            continue
+                        role = str(m.get("role") or "user")
+                        if role not in ("system", "user", "assistant"):
+                            role = "assistant" if role == "model" else "user"
+                        entry: Dict[str, Any] = {"role": role, "content": str(m.get("content") or "")[:32768]}
+                        if isinstance(m.get("images"), list) and m["images"]:
+                            entry["images"] = [
+                                str(img) for img in m["images"][:4]
+                                if isinstance(img, str) and len(img) <= 2 * 1024 * 1024
+                            ]
+                        ollama_msgs.append(entry)
+                    url = f"{base_url}/api/chat"
+                    body = json.dumps({"model": model, "messages": ollama_msgs, "stream": True}).encode("utf-8")
+                    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+
+                    def sync_ollama_chat():
+                        total_streamed = 0
+                        max_stream_bytes = 2 * 1024 * 1024
+                        sent_done = False
+                        with loopback_opener.open(req, timeout=45.0) as resp:
+                            while True:
+                                if not self.is_running or (was_auth and ws not in self.authenticated_clients):
+                                    return
+                                line = resp.readline(65536)
+                                if not line:
+                                    break
+                                if not line.strip():
+                                    continue
+                                chunk = json.loads(line.decode("utf-8", errors="replace"))
+                                token = (chunk.get("message") or {}).get("content", "")
                                 if token:
-                                    tok_bytes = token.encode('utf-8')
+                                    tok_bytes = json.dumps({"req_id": req_id, "token": token}).encode("utf-8") if req_id else token.encode("utf-8")
                                     if total_streamed + len(tok_bytes) > max_stream_bytes:
                                         break
                                     total_streamed += len(tok_bytes)
-                                    send_fut = asyncio.run_coroutine_threadsafe(
-                                        self._send_encrypted_or_plain(
-                                            ws, OP_LLM_STREAM, tok_bytes
-                                        ),
-                                        loop
-                                    )
-                                    send_fut.result(timeout=5.0)
+                                    asyncio.run_coroutine_threadsafe(
+                                        self._send_encrypted_or_plain(ws, OP_LLM_STREAM, tok_bytes),
+                                        loop,
+                                    ).result(timeout=5.0)
                                 if chunk.get("done", False):
-                                    eof_fut = asyncio.run_coroutine_threadsafe(
-                                        self._send_encrypted_or_plain(
-                                            ws, OP_LLM_STREAM, b'{"done":true}'
-                                        ),
-                                        loop
-                                    )
-                                    eof_fut.result(timeout=5.0)
+                                    eof_payload = json.dumps({"req_id": req_id, "done": True}).encode("utf-8") if req_id else b'{"done":true}'
+                                    asyncio.run_coroutine_threadsafe(
+                                        self._send_encrypted_or_plain(ws, OP_LLM_STREAM, eof_payload),
+                                        loop,
+                                    ).result(timeout=5.0)
+                                    sent_done = True
                                     break
+                        if not sent_done and self.is_running and (not was_auth or ws in self.authenticated_clients):
+                            eof_payload = json.dumps({"req_id": req_id, "done": True}).encode("utf-8") if req_id else b'{"done":true}'
+                            asyncio.run_coroutine_threadsafe(
+                                self._send_encrypted_or_plain(ws, OP_LLM_STREAM, eof_payload),
+                                loop,
+                            ).result(timeout=5.0)
+
+                    await loop.run_in_executor(None, sync_ollama_chat)
+                    return
+
+                # Legacy single-prompt Ollama /api/generate path
+                if len(payload) > 65536:
+                    err_obj: Dict[str, Any] = {"error": "Prompt payload exceeds 64 KiB limit"}
+                    if req_id:
+                        err_obj["req_id"] = req_id
+                    await self._send_encrypted_or_plain(ws, OP_LLM_STREAM, json.dumps(err_obj).encode("utf-8"))
+                    return
+                prompt = str(req_data.get("prompt") or "")
+                if len(prompt.encode("utf-8", errors="replace")) > 32768:
+                    err_obj2: Dict[str, Any] = {"error": "Prompt exceeds 32 KiB limit"}
+                    if req_id:
+                        err_obj2["req_id"] = req_id
+                    await self._send_encrypted_or_plain(ws, OP_LLM_STREAM, json.dumps(err_obj2).encode("utf-8"))
+                    return
+
+                base_url = _resolve_loopback_base(11434)
+                url = f"{base_url}/api/generate"
+                body = json.dumps({"model": model, "prompt": prompt, "stream": True}).encode('utf-8')
+                req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+
+                def sync_stream():
+                    total_streamed = 0
+                    max_stream_bytes = 2 * 1024 * 1024  # 2 MiB output cap
+                    sent_done = False
+                    with loopback_opener.open(req, timeout=10.0) as resp:
+                        while True:
+                            if not self.is_running or (was_auth and ws not in self.authenticated_clients):
+                                return
+                            line = resp.readline(65536)
+                            if not line:
+                                break
+                            if not line.strip():
+                                continue
+                            chunk = json.loads(line.decode('utf-8', errors='replace'))
+                            token = chunk.get("response", "")
+                            if token:
+                                tok_bytes = token.encode('utf-8')
+                                if total_streamed + len(tok_bytes) > max_stream_bytes:
+                                    break
+                                total_streamed += len(tok_bytes)
+                                send_fut = asyncio.run_coroutine_threadsafe(
+                                    self._send_encrypted_or_plain(
+                                        ws, OP_LLM_STREAM, tok_bytes
+                                    ),
+                                    loop
+                                )
+                                send_fut.result(timeout=5.0)
+                            if chunk.get("done", False):
+                                eof_fut = asyncio.run_coroutine_threadsafe(
+                                    self._send_encrypted_or_plain(
+                                        ws, OP_LLM_STREAM, b'{"done":true}'
+                                    ),
+                                    loop
+                                )
+                                eof_fut.result(timeout=5.0)
+                                sent_done = True
+                                break
+                    if not sent_done and self.is_running and (not was_auth or ws in self.authenticated_clients):
+                        asyncio.run_coroutine_threadsafe(
+                            self._send_encrypted_or_plain(ws, OP_LLM_STREAM, b'{"done":true}'),
+                            loop,
+                        ).result(timeout=5.0)
 
                 await loop.run_in_executor(None, sync_stream)
         except Exception as e:
-            err_json = json.dumps({"error": f"Ollama local bridge error: {e}"}).encode('utf-8')
+            err_body: Dict[str, Any] = {"error": f"Ollama local bridge error: {e}"}
+            if req_id:
+                err_body["req_id"] = req_id
+            err_json = json.dumps(err_body).encode('utf-8')
             await self._send_encrypted_or_plain(
                 ws, OP_LLM_STREAM, err_json
             )
@@ -5880,7 +6401,7 @@ class HostAgentDaemon:
         return {
             "hostname": self._hostname,
             "os": self._os_name,
-            "version": "0.100.0",
+            "version": "0.110.0",
             "is_running": self.is_running,
             "is_paused": self.is_paused,
             "is_locked": bool(self._lock_check_cache[1]),
@@ -5972,7 +6493,7 @@ class HostAgentDaemon:
                     "capture_backend": cap_backend,
                     "jpeg_encoder": jpeg_enc,
                     "os": self._os_name,
-                    "version": "0.100.0",
+                    "version": "0.110.0",
                     "protocol": "CST/3.0",
                     "local_ip": self._get_local_ip(),
                     "mac": self._get_primary_mac(),
@@ -6003,7 +6524,7 @@ class HostAgentDaemon:
                     results = await asyncio.gather(
                         *(
                             self._send_encrypted_or_plain(
-                                ws, OP_TELEMETRY, payload, seq=self._next_outbound_seq(ws)
+                                ws, OP_TELEMETRY, payload
                             )
                             for ws in clients_snapshot
                         ),
@@ -6019,7 +6540,7 @@ class HostAgentDaemon:
         """Sends an OP_ERR frame to a client, encrypting if a vault session is established."""
         try:
             await self._send_encrypted_or_plain(
-                ws, OP_ERR, msg.encode('utf-8'), seq=self._next_outbound_seq(ws)
+                ws, OP_ERR, msg.encode('utf-8')
             )
         except Exception:
             pass

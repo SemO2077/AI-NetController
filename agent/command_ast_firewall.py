@@ -64,6 +64,13 @@ CRITICAL_COMMANDS = {
     "new-service", "set-service", "add-content",
     "clear-eventlog", "remove-eventlog", "export-pfxcertificate",
     "sudo", "su", "pkexec", "arp", "route",
+    "msiexec", "runas", "fsutil", "pnputil", "bcdboot", "regedit", "regedt32",
+    "winrm", "winrs", "enter-pssession", "new-pssession",
+    "stop-service", "restart-service", "set-itemproperty", "remove-itemproperty",
+    "clear-content", "move-item",
+    "shred", "wipefs", "fdisk", "parted", "useradd", "userdel", "usermod",
+    "passwd", "visudo", "crontab", "systemctl", "insmod", "rmmod", "modprobe",
+    "nft", "ufw",
 }
 
 INLINE_EXEC_INTERPRETERS = {
@@ -90,14 +97,15 @@ _RE_DELAYED_OR_PS_ENV = re.compile(r"(?:![A-Za-z_][A-Za-z0-9_]*[:~!]|(?:\$\{?env
 _RE_UNICODE_INVISIBLE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _RE_UNICODE_DASHES = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _RE_PYTHON_CMD = re.compile(r'^(?:"[^"]*?python(?:3)?(?:\.exe)?"|[^\s]*?python(?:3)?(?:\.exe)?|python(?:3)?)(\s+|$)', flags=re.IGNORECASE)
-_RE_ENCODED_POWERSHELL = re.compile(r"(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]*\s[-/](?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b", flags=re.IGNORECASE)
+_RE_ENCODED_POWERSHELL = re.compile(r"(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]*(?:\s+|(?=/))[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b", flags=re.IGNORECASE)
 _RE_SUBSHELL_INJECTION = re.compile(r"\$\([^)]+\)|`[^`]+`|\b(?:iex|invoke-expression)\b|(?:^|\s)[&.]\s*\(", flags=re.IGNORECASE)
 _RE_DOTNET_CRADLE = re.compile(
     r"\[(?:reflection\.assembly|system\.diagnostics\.process|scriptblock|system\.net\.webclient)\]"
     r"|\b(?:frombase64string|downloadstring|downloadfile)\b",
     flags=re.IGNORECASE,
 )
-_RE_CMD_DELAYED_EXPANSION = re.compile(r"\bcmd(?:\.exe)?\b[^\r\n]*\s/v\s*:\s*on\b", flags=re.IGNORECASE)
+_RE_CMD_DELAYED_EXPANSION = re.compile(r"\bcmd(?:\.exe)?\b[^\r\n]*(?:\s+|(?=/))/v\s*:\s*on\b", flags=re.IGNORECASE)
+_RE_NOSPACE_WIN_SWITCH = re.compile(r"(?:^|[\s;|&()])(?:[^\s;|&()]*[/\\])?(?:cmd|powershell|pwsh)(?:\.exe)?/[a-z]", flags=re.IGNORECASE)
 _RE_CHAIN_OPERATORS = re.compile(r"(?:&&|\|\||[;&|\r\n])")
 _RE_SEGMENT_SPLIT = re.compile(r"(?:&&|\|\||[;|&()\r\n]+)")
 _RE_REDIRECTION = re.compile(r"(?:^|\s|\S)(?:\d?>>?|<)(?!=)")
@@ -150,6 +158,12 @@ class CommandASTFirewall:
         cleaned = _RE_CARET.sub("", cleaned)
         cleaned = _RE_INTERSTITIAL_QUOTES.sub("", cleaned)
 
+        # 2b. Re-expand safe OS path variables that were split by caret/quote obfuscation (e.g. %C^O^M^S^P^E^C%)
+        cleaned = _RE_SAFE_ENV_VARS.sub(
+            lambda m: _SAFE_WIN_ENV_MAP.get(m.group(1).lower(), m.group(0)),
+            cleaned,
+        )
+
         # 3. Collapse runs of spaces/tabs while preserving newlines for multi-line inspection
         cleaned = _RE_HORIZ_SPACE.sub(" ", cleaned)
 
@@ -162,7 +176,7 @@ class CommandASTFirewall:
         Returns: (is_allowed, risk_level, normalized_cmd, reason)
         Risk levels: "SAFE", "REQUIRES_BIOMETRIC", "BLOCKED"
         """
-        if isinstance(raw_cmd, str):
+        if isinstance(raw_cmd, str) and len(raw_cmd) <= 4096:
             with _INSPECTION_CACHE_LOCK:
                 cached = _INSPECTION_CACHE.get(raw_cmd)
                 if cached is not None:
@@ -170,7 +184,7 @@ class CommandASTFirewall:
                     return cached
 
         res = CommandASTFirewall._inspect_and_sanitize_uncached(raw_cmd)
-        if isinstance(raw_cmd, str):
+        if isinstance(raw_cmd, str) and len(raw_cmd) <= 4096:
             with _INSPECTION_CACHE_LOCK:
                 if len(_INSPECTION_CACHE) >= _MAX_INSPECTION_CACHE:
                     _INSPECTION_CACHE.popitem(last=False)
@@ -221,6 +235,16 @@ class CommandASTFirewall:
 
         if _RE_CMD_DELAYED_EXPANSION.search(cleaned) or _RE_CMD_DELAYED_EXPANSION.search(unobfuscated_scan):
             return False, "BLOCKED", single_line_cleaned, "Delayed cmd expansion (/V:ON) obfuscation is prohibited."
+
+        # Hard-block redirection to sensitive system paths BEFORE any REQUIRES_BIOMETRIC early returns
+        # so evasion/no-space prefixes (e.g. `cmd/c echo x > /etc/passwd`) cannot downgrade BLOCKED.
+        unquoted_outside = _RE_QUOTED_LITERALS.sub(" ", single_line_cleaned)
+        has_redirection = bool(_RE_REDIRECTION.search(unquoted_outside))
+        if has_redirection and _RE_SENSITIVE_REDIRECT_TARGET.search(unobfuscated_scan):
+            return False, "BLOCKED", single_line_cleaned, "Shell redirection to a sensitive system path is prohibited."
+
+        if _RE_NOSPACE_WIN_SWITCH.search(cleaned) or _RE_NOSPACE_WIN_SWITCH.search(unobfuscated_scan):
+            return True, "REQUIRES_BIOMETRIC", single_line_cleaned, "No-space Windows interpreter switch (e.g. cmd/c or powershell/c) requires biometric confirmation."
 
         if _RE_DOTNET_CRADLE.search(cleaned) or _RE_DOTNET_CRADLE.search(unobfuscated_scan):
             return True, "REQUIRES_BIOMETRIC", single_line_cleaned, ".NET reflection or memory download cradle requires biometric confirmation."
@@ -293,11 +317,8 @@ class CommandASTFirewall:
                     if trailing:
                         return True, "REQUIRES_BIOMETRIC", single_line_cleaned, f"Script execution via interpreter '{base_name}' requires biometric confirmation."
 
-        # Redirection check outside quoted literals
-        unquoted_outside = _RE_QUOTED_LITERALS.sub(" ", single_line_cleaned)
-        if _RE_REDIRECTION.search(unquoted_outside):
-            if _RE_SENSITIVE_REDIRECT_TARGET.search(unobfuscated_scan):
-                return False, "BLOCKED", single_line_cleaned, "Shell redirection to a sensitive system path is prohibited."
+        # Non-sensitive redirection check outside quoted literals (sensitive paths already hard-blocked above)
+        if has_redirection:
             return True, "REQUIRES_BIOMETRIC", single_line_cleaned, "Shell I/O redirection requires biometric confirmation."
 
         # Multi-line script check when non-empty
