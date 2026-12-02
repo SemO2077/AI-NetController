@@ -320,12 +320,12 @@ void main() {
 
         expect(find.text('Quick Setup Tour (1/5)'), findsOneWidget);
         for (int step = 2; step <= 5; step++) {
-          await tester.tap(find.text('Next Step'));
+          await tester.tap(find.text('Next'));
           await tester.pumpAndSettle();
           expect(find.text('Quick Setup Tour ($step/5)'), findsOneWidget);
         }
 
-        await tester.tap(find.text('Start Controlling'));
+        await tester.tap(find.text('Finish'));
         await tester.pumpAndSettle();
         expect(completed, isTrue);
         expect(tester.takeException(), isNull);

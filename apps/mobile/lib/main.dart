@@ -3411,8 +3411,10 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
               Expanded(
                 child: Text(
                   hosts.isEmpty
-                      ? 'Getting Started (1/2: Add Your First PC)'
-                      : 'Getting Started (Next: Try the AI Companion)',
+                      ? 'Quick Start: Add a PC'
+                      : 'Quick Start: Try AI Tab',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     color: palette.textPrimary,
                     fontWeight: FontWeight.bold,
@@ -3437,7 +3439,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                       .read(appPreferencesProvider.notifier)
                       .setOnboardingCompleted(true),
                 ),
-                child: Text('Guided Tour',
+                child: Text('Tour',
                     style: TextStyle(color: primary, fontSize: 12)),
               ),
               IconButton(
@@ -3459,8 +3461,10 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           const SizedBox(height: 2),
           Text(
             hosts.isEmpty
-                ? 'Start PC Host Agent (.EXE), tap Scan Wi-Fi or open the 5-step Guided Tour.'
-                : '${hosts.length} PC paired • Control live screen or switch to the AI tab.',
+                ? 'Run PC Agent, then tap Scan Wi-Fi or Tour.'
+                : '${hosts.length} PC paired • Screen, Terminal & AI ready.',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(
               color: palette.textSecondary,
               fontSize: 11,

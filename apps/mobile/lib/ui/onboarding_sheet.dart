@@ -101,7 +101,9 @@ class _AdaptiveOnboardingSheetState
 
   void _finish({VoidCallback? followUp}) {
     widget.onCompleted?.call();
-    Navigator.of(context).pop();
+    if (Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
     followUp?.call();
   }
 
@@ -204,7 +206,7 @@ class _AdaptiveOnboardingSheetState
                           foregroundColor: palette.textSecondary,
                           side: BorderSide(color: palette.dividerColor),
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 14, vertical: 13),
+                              horizontal: 10, vertical: 13),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14),
                           ),
@@ -238,12 +240,12 @@ class _AdaptiveOnboardingSheetState
                           size: 18,
                         ),
                         label: Text(
-                          _pageIndex == _totalPages - 1
-                              ? 'Start Controlling'
-                              : 'Next Step',
+                          _pageIndex == _totalPages - 1 ? 'Finish' : 'Next',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             fontWeight: FontWeight.bold,
-                            fontSize: 13.5,
+                            fontSize: 13,
                           ),
                         ),
                         onPressed: () {
