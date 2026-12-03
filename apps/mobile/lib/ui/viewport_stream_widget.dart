@@ -1,8 +1,8 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
-import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -140,7 +140,7 @@ class ViewportStreamWidget extends StatefulWidget {
     this.sharedSecret = '',
     this.useTls = false,
     this.certFingerprint,
-    this.targetFps = 30,
+    this.targetFps = 60,
     this.keepScreenAwake = true,
     this.onTelemetry,
     this.initialInputMode = RemoteInputMode.touchscreen,
@@ -163,6 +163,72 @@ class ViewportStreamWidget extends StatefulWidget {
     this.onAskAiAboutScreen,
   });
 
+  /// Computes even, monitor-aspect-accurate negotiated stream dimensions.
+  ///
+  /// Never crushes portrait container height by a landscape preset cap or
+  /// squeezes 20:9 landscape viewports below native 16:9 targets.
+  static ({int width, int height, int maxW, int maxH})
+      computeNegotiatedViewport({
+    required int rawPhysicalWidth,
+    required int rawPhysicalHeight,
+    required String qualityPreset,
+    Size? monitorSize,
+    bool autoSteppedDown = false,
+    double zoomScale = 1.0,
+  }) {
+    final bool hasKnownMonitor = monitorSize != null &&
+        monitorSize.width > 0 &&
+        monitorSize.height > 0;
+    final double monW = hasKnownMonitor ? monitorSize.width : 1920.0;
+    final double monH = hasKnownMonitor ? monitorSize.height : 1080.0;
+    final bool monLandscape = monW >= monH;
+
+    final (int maxLong, int maxShort) = switch (qualityPreset) {
+      'low' => (960, 540),
+      'balanced' => (1280, 720),
+      'crisp' => (2560, 1440),
+      'ultra' => (3840, 2160),
+      _ => autoSteppedDown ? (1280, 720) : (1920, 1080),
+    };
+
+    final int capW = monLandscape ? maxLong : maxShort;
+    final int capH = monLandscape ? maxShort : maxLong;
+
+    double targetW = capW.toDouble();
+    double targetH = capH.toDouble();
+
+    final bool isExplicitHighRes =
+        qualityPreset == 'crisp' || qualityPreset == 'ultra';
+    if (!isExplicitHighRes && rawPhysicalWidth > 0 && rawPhysicalHeight > 0) {
+      final FittedSizes fitted = applyBoxFit(
+        BoxFit.contain,
+        Size(monW, monH),
+        Size(rawPhysicalWidth.toDouble(), rawPhysicalHeight.toDouble()),
+      );
+      final double zoomBoost =
+          zoomScale > 1.5 ? zoomScale.clamp(1.0, 4.0) : 1.0;
+      targetW = min(targetW, fitted.destination.width * zoomBoost);
+      targetH = min(targetH, fitted.destination.height * zoomBoost);
+    }
+
+    if (hasKnownMonitor) {
+      targetW = min(targetW, monW);
+      targetH = min(targetH, monH);
+    }
+
+    final FittedSizes aspectFitted = applyBoxFit(
+      BoxFit.contain,
+      Size(monW, monH),
+      Size(max(160.0, targetW), max(90.0, targetH)),
+    );
+
+    int outW = (aspectFitted.destination.width.round() & ~1).clamp(160, capW);
+    int outH = (aspectFitted.destination.height.round() & ~1).clamp(90, capH);
+    if (outW < 160) outW = 160;
+    if (outH < 90) outH = 90;
+    return (width: outW, height: outH, maxW: capW, maxH: capH);
+  }
+
   @override
   State<ViewportStreamWidget> createState() => _ViewportStreamWidgetState();
 }
@@ -180,16 +246,41 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   bool _holdsWakelock = false;
   HostConnectionClient? _client;
   HostConnectionClient? _retainedClient;
-  StreamSubscription<Uint8List>? _frameSub;
+  StreamSubscription<DecryptedVideoFrame>? _frameSub;
   StreamSubscription<Map<String, dynamic>>? _telemetrySub;
   StreamSubscription<HostConnectionSnapshot>? _stateSub;
   StreamSubscription<Map<String, dynamic>>? _hitlSub;
   StreamSubscription<String>? _clipSub;
   StreamSubscription<List<Map<String, dynamic>>>? _displaySub;
 
-  final StreamController<Uint8List> _frameController =
-      StreamController<Uint8List>.broadcast(sync: true);
+  final StreamController<DecryptedVideoFrame> _frameController =
+      StreamController<DecryptedVideoFrame>.broadcast(sync: true);
   final TouchFeedbackController _feedbackController = TouchFeedbackController();
+  final HardwareH264Decoder _hwDecoder = HardwareH264Decoder();
+  final ValueNotifier<int?> _activeTextureIdNotifier = ValueNotifier<int?>(null);
+  final ValueNotifier<bool> _highZoomNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _isStalledNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<StreamDiagnosticsMetrics> _diagnosticsNotifier =
+      ValueNotifier<StreamDiagnosticsMetrics>(const StreamDiagnosticsMetrics());
+  final ListQueue<DecryptedVideoFrame> _h264Queue =
+      ListQueue<DecryptedVideoFrame>();
+  final ListQueue<double> _jitterSamplesMs = ListQueue<double>();
+  bool _hwH264Supported = false;
+  bool _hwH264Failed = false;
+  bool _isPumpingH264 = false;
+  bool _h264HasKeyframe = false;
+  int _lastArrivalUs = 0;
+  double _emaDecodeMs = 0.0;
+  double _emaDecryptMs = 0.0;
+  int _totalDroppedFrames = 0;
+  String _activeCodecName = 'JPEG';
+  bool _autoSteppedDown = false;
+  int _highRttStreak = 0;
+  int _lowRttStreak = 0;
+  int? _lastRttChecked;
+  DateTime _lastVideoFrameAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastStallResyncAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastStallReconnectAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   HostConnectionSnapshot _connectionSnapshot = const HostConnectionSnapshot();
   bool _isConnected = false;
@@ -282,7 +373,8 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   int _fpsCount = 0;
   final ValueNotifier<int> _fpsNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int?> _latencyNotifier = ValueNotifier<int?>(null);
-  DateTime _lastUiFrameAt = DateTime.fromMillisecondsSinceEpoch(0);
+  final Stopwatch _fpsGateClock = Stopwatch()..start();
+  int _lastUiFrameUs = 0;
   Timer? _fpsTimer;
   Timer? _frameRecoveryTimer;
 
@@ -318,17 +410,94 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     WidgetsBinding.instance.addObserver(this);
     _inputMode = _modeFromPref(widget.initialInputMode);
     _qualityPreset = _normalizePreset(widget.qualityPreset);
-    _targetFps = widget.targetFps > 0 ? widget.targetFps : 30;
+    _targetFps = widget.targetFps > 0 ? widget.targetFps : 60;
     _syncWakelock(widget.keepScreenAwake);
+    ThermalGovernor.instance.ensureStarted();
     ThermalGovernor.instance.addListener(_onThermalConfigChanged);
+    _zoomTransformNotifier.addListener(_onZoomTransformChanged);
+    unawaited(_probeHardwareH264());
     _connect(notify: false);
 
     _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) {
-        _fpsNotifier.value = _fpsCount;
-        _fpsCount = 0;
-      }
+      if (!mounted) return;
+      final int fps = _fpsCount;
+      _fpsCount = 0;
+      _fpsNotifier.value = fps;
+      _updateDiagnosticsMetrics(fps);
+      _checkMidStreamStall();
     });
+  }
+
+  Future<void> _probeHardwareH264() async {
+    final supported = await HardwareH264Decoder.isSupported();
+    if (!mounted) return;
+    if (supported != _hwH264Supported) {
+      _hwH264Supported = supported;
+      _negotiateViewportIfReady();
+    }
+  }
+
+  void _onZoomTransformChanged() {
+    if (!mounted) return;
+    final double scale = TouchCoordinateMapper.extractScale(_zoomTransform);
+    final bool nowHighZoom = scale > 1.5;
+    if (_highZoomNotifier.value != nowHighZoom) {
+      _highZoomNotifier.value = nowHighZoom;
+      _negotiateViewportIfReady();
+    }
+  }
+
+  double _computeP95JitterMs() {
+    if (_jitterSamplesMs.isEmpty) return 0.0;
+    final sorted = _jitterSamplesMs.toList()..sort();
+    final int idx = ((sorted.length - 1) * 0.95).round().clamp(0, sorted.length - 1);
+    return sorted[idx];
+  }
+
+  void _updateDiagnosticsMetrics(int presentedFps) {
+    final int kbPerSec = _client?.frameKbPerSecNotifier.value ?? 0;
+    final double bitrateMbps = (kbPerSec * 8.0) / 1000.0;
+    _diagnosticsNotifier.value = StreamDiagnosticsMetrics(
+      presentedFps: presentedFps,
+      droppedFrames: _totalDroppedFrames,
+      decodeMs: _emaDecodeMs,
+      decryptMs: _emaDecryptMs,
+      p95JitterMs: _computeP95JitterMs(),
+      bitrateMbps: bitrateMbps,
+      codecName: _activeCodecName,
+      negotiatedSize: (_lastPhysicalWidth > 0 && _lastPhysicalHeight > 0)
+          ? Size(_lastPhysicalWidth.toDouble(), _lastPhysicalHeight.toDouble())
+          : null,
+      decodedSize: _decodedFrameSize,
+    );
+  }
+
+  void _checkMidStreamStall() {
+    final client = _client;
+    if (client == null || !_isAuthenticated || !_hasReceivedFrame) return;
+    if (!client.isVaultEstablished) return;
+    final DateTime now = DateTime.now();
+    final int stallMs = now.difference(_lastVideoFrameAt).inMilliseconds;
+    if (stallMs < 2500) {
+      if (_isStalledNotifier.value) {
+        _isStalledNotifier.value = false;
+      }
+      return;
+    }
+    if (!_isStalledNotifier.value) {
+      _isStalledNotifier.value = true;
+    }
+    if (stallMs >= 6000) {
+      if (now.difference(_lastStallReconnectAt).inMilliseconds >= 6000) {
+        _lastStallReconnectAt = now;
+        unawaited(client.reconnectNow().catchError((_) {}));
+      }
+      return;
+    }
+    if (now.difference(_lastStallResyncAt).inMilliseconds >= 2000) {
+      _lastStallResyncAt = now;
+      client.requestKeyframe();
+    }
   }
 
   @override
@@ -387,7 +556,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       _zoomTransform = Matrix4.identity();
       _connect(notify: false);
     } else if (oldWidget.targetFps != widget.targetFps) {
-      _targetFps = widget.targetFps > 0 ? widget.targetFps : 30;
+      _targetFps = widget.targetFps > 0 ? widget.targetFps : 60;
       _negotiateViewportIfReady();
     }
   }
@@ -403,28 +572,74 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   }
 
   int _qualityForThermalAndPreset(ThermalConfig cfg) {
-    final int thermalCap = (cfg.isSnapshotOnlyMode || cfg.targetFps <= 10)
-        ? 45
-        : (cfg.targetFps <= 20 ? 64 : 92);
+    final int thermalCap = (cfg.isSnapshotOnlyMode || cfg.targetFps <= 15)
+        ? 55
+        : (cfg.targetFps <= 30
+            ? 78
+            : (cfg.targetFps <= 45 ? 86 : 95));
     final int desired = switch (_qualityPreset) {
-      'low' => 44,
-      'balanced' => 68,
+      'low' => 55,
+      'balanced' => 74,
       'crisp' => 88,
-      _ => (cfg.isSnapshotOnlyMode || cfg.targetFps <= 10)
-          ? 42
-          : (cfg.targetFps <= 20 ? 60 : 78),
+      'ultra' => 92,
+      _ => _autoSteppedDown ? 64 : 82,
     };
     return min(desired, thermalCap);
   }
 
   int _effectiveTargetFps(ThermalConfig cfg) {
-    final int prefFps = _targetFps > 0 ? _targetFps : 30;
-    final int govFps = cfg.targetFps > 0 ? cfg.targetFps : 30;
+    final int prefFps = _targetFps > 0 ? _targetFps : 60;
+    final int govFps = cfg.targetFps > 0 ? cfg.targetFps : 120;
     return min(prefFps, govFps);
   }
 
   Duration get _effectiveLongPressDelay =>
       Duration(milliseconds: widget.longPressDelayMs.clamp(250, 700));
+
+  Size? _activeMonitorSize() {
+    for (final mon in _monitors) {
+      final int idx = (mon['index'] as num?)?.toInt() ?? 0;
+      if (idx == _activeMonitorIdx) {
+        final double w = (mon['width'] as num?)?.toDouble() ?? 0.0;
+        final double h = (mon['height'] as num?)?.toDouble() ?? 0.0;
+        if (w > 0 && h > 0) return Size(w, h);
+      }
+    }
+    if (_decodedFrameSize != null &&
+        _decodedFrameSize!.width > 0 &&
+        _decodedFrameSize!.height > 0) {
+      return _decodedFrameSize;
+    }
+    return null;
+  }
+
+  void _updateAutoStepHysteresis(int? rtt, ThermalConfig cfg) {
+    final bool thermalForcesDown =
+        cfg.targetFps <= 30 || cfg.isSnapshotOnlyMode;
+    if (thermalForcesDown) {
+      _autoSteppedDown = true;
+      _lowRttStreak = 0;
+      return;
+    }
+    if (rtt == null || rtt == _lastRttChecked) return;
+    _lastRttChecked = rtt;
+    if (rtt > 80) {
+      _highRttStreak++;
+      _lowRttStreak = 0;
+      if (_highRttStreak >= 3) {
+        _autoSteppedDown = true;
+      }
+    } else if (rtt < 45) {
+      _lowRttStreak++;
+      _highRttStreak = 0;
+      if (_autoSteppedDown && _lowRttStreak >= 5) {
+        _autoSteppedDown = false;
+      }
+    } else {
+      _highRttStreak = 0;
+      _lowRttStreak = 0;
+    }
+  }
 
   ({int width, int height, int maxW, int maxH}) _computeNegotiatedViewport(
     int rawWidth,
@@ -432,23 +647,15 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     ThermalConfig cfg,
   ) {
     final int? rtt = _latencyNotifier.value ?? _connectionSnapshot.latencyMs;
-    final bool autoStepDown = (rtt != null && rtt > 60) ||
-        cfg.targetFps <= 20 ||
-        cfg.isSnapshotOnlyMode;
-
-    final (int capW, int capH) = switch (_qualityPreset) {
-      'low' => (960, 540),
-      'balanced' => (1280, 720),
-      'crisp' => (1920, 1080),
-      _ => autoStepDown ? (1024, 576) : (1440, 810),
-    };
-
-    final int safeRawW = max(1, rawWidth);
-    final int safeRawH = max(1, rawHeight);
-    final double scale = min(1.0, min(capW / safeRawW, capH / safeRawH));
-    final int cappedW = (safeRawW * scale).round().clamp(160, capW);
-    final int cappedH = (safeRawH * scale).round().clamp(90, capH);
-    return (width: cappedW, height: cappedH, maxW: capW, maxH: capH);
+    _updateAutoStepHysteresis(rtt, cfg);
+    return ViewportStreamWidget.computeNegotiatedViewport(
+      rawPhysicalWidth: rawWidth,
+      rawPhysicalHeight: rawHeight,
+      qualityPreset: _qualityPreset,
+      monitorSize: _activeMonitorSize(),
+      autoSteppedDown: _autoSteppedDown,
+      zoomScale: TouchCoordinateMapper.extractScale(_zoomTransform),
+    );
   }
 
   void _negotiateViewportIfReady() {
@@ -607,6 +814,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       certFingerprint: widget.certFingerprint,
     );
     client.retain();
+    client.acquireLiveStream();
     _client = client;
     _retainedClient = client;
 
@@ -736,25 +944,74 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
         _monitors = mons;
         _activeMonitorIdx = client.activeMonitorIndex;
       });
+      _negotiateViewportIfReady();
     });
 
-    _frameSub = client.frameStream.listen((frameBytes) {
+    _frameSub = client.videoFrameStream.listen((DecryptedVideoFrame frame) {
       if (!mounted || !_isAuthenticated) return;
       _frameRecoveryTimer?.cancel();
+      _lastVideoFrameAt = DateTime.now();
+      if (_isStalledNotifier.value) {
+        _isStalledNotifier.value = false;
+      }
+
+      if (frame.decryptTimeUs > 0) {
+        final double decMs = frame.decryptTimeUs / 1000.0;
+        _emaDecryptMs =
+            _emaDecryptMs == 0.0 ? decMs : (_emaDecryptMs * 0.8 + decMs * 0.2);
+      }
+
+      if (frame.receivedAtUs > 0) {
+        if (_lastArrivalUs > 0) {
+          final double intervalMs = (frame.receivedAtUs - _lastArrivalUs) / 1000.0;
+          final int targetFps = max(1, _effectiveTargetFps(ThermalGovernor.instance.currentConfig));
+          final double expectedMs = 1000.0 / targetFps;
+          final double jitterMs = (intervalMs - expectedMs).abs();
+          if (_jitterSamplesMs.length >= 60) {
+            _jitterSamplesMs.removeFirst();
+          }
+          _jitterSamplesMs.add(jitterMs);
+        }
+        _lastArrivalUs = frame.receivedAtUs;
+      }
+
       final cfg = ThermalGovernor.instance.currentConfig;
       final int effectiveFps = _effectiveTargetFps(cfg);
-      final int minIntervalMs = (1000 ~/ effectiveFps).clamp(1, 1000);
-      final now = DateTime.now();
-      if (effectiveFps < 60 &&
-          now.difference(_lastUiFrameAt).inMilliseconds < minIntervalMs) {
-        client.sendFrameAck(client.lastFrameSeq);
-        return; // Respect configured target FPS and thermal throttle ceiling
+      final int nowUs = _fpsGateClock.elapsedMicroseconds;
+      if (effectiveFps < 120) {
+        final int minIntervalUs = (1000000 ~/ effectiveFps).clamp(1000, 1000000);
+        final int jitterSlackUs = (minIntervalUs * 0.80).round();
+        if (_lastUiFrameUs > 0 && (nowUs - _lastUiFrameUs) < jitterSlackUs) {
+          _totalDroppedFrames += frame.droppedDelta + 1;
+          client.sendFrameAckV2(
+            frame.seq,
+            queueDepth: frame.queueDepth,
+            droppedDelta: frame.droppedDelta + 1,
+          );
+          return;
+        }
       }
-      _lastUiFrameAt = now;
-      _fpsCount++;
-      if (!_frameController.isClosed) {
-        _frameController.add(frameBytes);
+      _lastUiFrameUs = nowUs;
+
+      _activeCodecName = FrameCodec.nameOf(frame.codec).toUpperCase();
+      if (frame.codec == FrameCodec.h264AnnexB &&
+          _hwH264Supported &&
+          !_hwH264Failed &&
+          frame.parsed?.mediaBytes != null &&
+          frame.parsed?.envelope != null) {
+        _enqueueH264Frame(frame);
+      } else {
+        if (_activeTextureIdNotifier.value != null) {
+          _activeTextureIdNotifier.value = null;
+          _h264HasKeyframe = false;
+          _h264Queue.clear();
+          unawaited(_hwDecoder.release());
+        }
+        if (!_frameController.isClosed) {
+          _frameController.add(frame);
+        }
       }
+
       if (!_isConnected || _isConnecting || !_hasReceivedFrame) {
         setState(() {
           _hasReceivedFrame = true;
@@ -768,6 +1025,107 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     if (!initialSnap.isVaultEstablished) {
       unawaited(client.ensureConnected().catchError((_) {}));
     }
+  }
+
+  void _enqueueH264Frame(DecryptedVideoFrame frame) {
+    final env = frame.parsed!.envelope!;
+    if (!_h264HasKeyframe && !env.isKeyframe) {
+      _client?.sendFrameAckV2(frame.seq, droppedDelta: 1);
+      _client?.requestKeyframe();
+      return;
+    }
+    if (env.isKeyframe) {
+      _h264HasKeyframe = true;
+      if (_h264Queue.length > 4) {
+        while (_h264Queue.isNotEmpty) {
+          final dropped = _h264Queue.removeFirst();
+          _totalDroppedFrames++;
+          _client?.sendFrameAckV2(dropped.seq, droppedDelta: 1);
+        }
+      }
+    } else if (_h264Queue.length >= 16) {
+      while (_h264Queue.isNotEmpty) {
+        final dropped = _h264Queue.removeFirst();
+        _totalDroppedFrames++;
+        _client?.sendFrameAckV2(dropped.seq, droppedDelta: 1);
+      }
+      _h264HasKeyframe = false;
+      _client?.requestKeyframe();
+    }
+    _h264Queue.add(frame);
+    if (!_isPumpingH264) {
+      unawaited(_pumpH264Queue());
+    }
+  }
+
+  Future<void> _pumpH264Queue() async {
+    if (_isPumpingH264) return;
+    _isPumpingH264 = true;
+    try {
+      while (_h264Queue.isNotEmpty && mounted) {
+        final DecryptedVideoFrame frame = _h264Queue.removeFirst();
+        final env = frame.parsed?.envelope;
+        final bytes = frame.parsed?.mediaBytes;
+        if (env == null || bytes == null) continue;
+
+        final Stopwatch decodeSw = Stopwatch()..start();
+        final int? texId = await _hwDecoder.createOrResize(
+          env.width,
+          env.height,
+          fps: _effectiveTargetFps(ThermalGovernor.instance.currentConfig).toDouble(),
+        );
+        if (!mounted) return;
+        if (texId == null) {
+          _fallbackFromHardwareH264();
+          return;
+        }
+        final bool ok = await _hwDecoder.feedAnnexB(
+          bytes,
+          ptsUs: env.captureTsUs > 0 ? env.captureTsUs : _fpsGateClock.elapsedMicroseconds,
+          isKeyframe: env.isKeyframe,
+          width: env.width,
+          height: env.height,
+        );
+        decodeSw.stop();
+        if (!mounted) return;
+        if (!ok) {
+          _fallbackFromHardwareH264();
+          return;
+        }
+
+        final double decMs = decodeSw.elapsedMicroseconds / 1000.0;
+        _emaDecodeMs =
+            _emaDecodeMs == 0.0 ? decMs : (_emaDecodeMs * 0.8 + decMs * 0.2);
+        _totalDroppedFrames += frame.droppedDelta;
+        _fpsCount++;
+
+        if (_activeTextureIdNotifier.value != texId) {
+          _activeTextureIdNotifier.value = texId;
+        }
+        final Size nextSize = Size(env.width.toDouble(), env.height.toDouble());
+        if (_decodedFrameSize != nextSize) {
+          setState(() => _decodedFrameSize = nextSize);
+        }
+        _client?.sendFrameAckV2(
+          frame.seq,
+          decodeTimeUs: decodeSw.elapsedMicroseconds,
+          queueDepth: _h264Queue.length + frame.queueDepth,
+          droppedDelta: frame.droppedDelta,
+        );
+      }
+    } finally {
+      _isPumpingH264 = false;
+    }
+  }
+
+  void _fallbackFromHardwareH264() {
+    _hwH264Failed = true;
+    _h264HasKeyframe = false;
+    _h264Queue.clear();
+    _activeTextureIdNotifier.value = null;
+    unawaited(_hwDecoder.release());
+    _negotiateViewportIfReady();
+    _client?.requestKeyframe();
   }
 
   void _handleReconnect() {
@@ -795,14 +1153,29 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     final client = _client;
     if (client == null || !client.isVaultEstablished) return;
     final int fps = _effectiveTargetFps(ThermalGovernor.instance.currentConfig);
+    final List<String> codecs = (_hwH264Supported && !_hwH264Failed)
+        ? const <String>['h264', 'webp', 'jpeg']
+        : const <String>['webp', 'jpeg'];
+    final String chroma = (_qualityPreset == 'crisp' || _qualityPreset == 'ultra')
+        ? '444'
+        : (_qualityPreset == 'low' ? '420' : 'auto');
+    final String qualityMode = (_qualityPreset == 'crisp' || _qualityPreset == 'ultra')
+        ? 'sharp'
+        : (_qualityPreset == 'low' ? 'smooth' : 'balanced');
     if (client.sendViewportConfig(
       width: width,
       height: height,
       quality: quality,
       fps: fps,
       frameAck: true,
+      streamEnabled: true,
       maxWidth: maxWidth ?? _lastCapMaxWidth,
       maxHeight: maxHeight ?? _lastCapMaxHeight,
+      codecs: codecs,
+      chroma: chroma,
+      qualityMode: qualityMode,
+      frameEnvelope: true,
+      dirtyRects: true,
     )) {
       _lastSentPhysicalWidth = width;
       _lastSentPhysicalHeight = height;
@@ -810,6 +1183,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       _lastSentCapMaxHeight = maxHeight ?? _lastCapMaxHeight;
       _lastSentQuality = quality;
       _lastSentFps = fps;
+      unawaited(_hwDecoder.setFrameRate(fps.toDouble()));
     }
   }
 
@@ -1657,6 +2031,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   void _openDiagnosticsSheet() {
     _hapticLight();
     _hudAutoHideTimer?.cancel();
+    _updateDiagnosticsMetrics(_fpsNotifier.value);
     unawaited(
       ConnectionDiagnosticsSheet.show(
         context,
@@ -1668,6 +2043,8 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
         currentFps: _fpsNotifier.value,
         frameSize: _decodedFrameSize,
         qualityPreset: _qualityPreset,
+        liveMetrics: _diagnosticsNotifier,
+        stateStream: _client?.stateStream,
         onReconnect: _handleReconnect,
         onRequestKeyframe: () {
           _client?.requestKeyframe();
@@ -1687,6 +2064,10 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     _inputFlushTimer = null;
     _isConnected = false;
     _isAuthenticated = false;
+    _h264HasKeyframe = false;
+    _h264Queue.clear();
+    _activeTextureIdNotifier.value = null;
+    unawaited(_hwDecoder.release());
     unawaited(_frameSub?.cancel());
     unawaited(_telemetrySub?.cancel());
     unawaited(_stateSub?.cancel());
@@ -1699,6 +2080,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     _hitlSub = null;
     _clipSub = null;
     _displaySub = null;
+    _retainedClient?.releaseLiveStream();
     _retainedClient?.release();
     _retainedClient = null;
     _client = null;
@@ -1708,16 +2090,22 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     ThermalGovernor.instance.removeListener(_onThermalConfigChanged);
+    _zoomTransformNotifier.removeListener(_onZoomTransformChanged);
     _hudAutoHideTimer?.cancel();
     _hudAutoHideTimer = null;
     _fpsTimer?.cancel();
     _fpsTimer = null;
     _cleanupSocket();
+    _hwDecoder.dispose();
     _feedbackController.dispose();
     _fpsNotifier.dispose();
     _latencyNotifier.dispose();
     _zoomTransformNotifier.dispose();
     _restorePillOffsetNotifier.dispose();
+    _activeTextureIdNotifier.dispose();
+    _highZoomNotifier.dispose();
+    _isStalledNotifier.dispose();
+    _diagnosticsNotifier.dispose();
     unawaited(_frameController.close());
     _syncWakelock(false);
     super.dispose();
@@ -1772,39 +2160,97 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
                                   transform: matrix,
                                   child: child,
                                 ),
-                                child: ZeroGcVideoRenderer(
-                                  frameStream: _frameController.stream,
-                                  initialFrame: _client?.lastFrame,
-                                  fit: _videoFit,
-                                  showLoadingSpinner: false,
-                                  onFramePresented: () {
-                                    final client = _client;
-                                    if (client != null &&
-                                        client.isVaultEstablished) {
-                                      client.sendFrameAck(client.lastFrameSeq);
-                                    }
-                                  },
-                                  onFrameDropped: () {
-                                    final client = _client;
-                                    if (client != null &&
-                                        client.isVaultEstablished) {
-                                      client.sendFrameAck(client.lastFrameSeq);
-                                    }
-                                  },
-                                  onFrameSizeChanged: (Size frameSize) {
-                                    if (!mounted) return;
-                                    if (_decodedFrameSize != frameSize) {
-                                      setState(
-                                        () => _decodedFrameSize = frameSize,
-                                      );
-                                    }
-                                  },
-                                  onRequestKeyframe: (_) {
-                                    final client = _client;
-                                    if (client != null &&
-                                        client.isVaultEstablished) {
-                                      client.requestKeyframe();
-                                    }
+                                child: ValueListenableBuilder<int?>(
+                                  valueListenable: _activeTextureIdNotifier,
+                                  builder: (_, texId, _) {
+                                    return ValueListenableBuilder<bool>(
+                                      valueListenable: _highZoomNotifier,
+                                      builder: (_, highZoom, _) {
+                                        final FilterQuality fq = highZoom
+                                            ? FilterQuality.high
+                                            : FilterQuality.medium;
+                                        if (texId != null) {
+                                          final double texW =
+                                              _decodedFrameSize?.width ??
+                                                  max(1, _lastPhysicalWidth)
+                                                      .toDouble();
+                                          final double texH =
+                                              _decodedFrameSize?.height ??
+                                                  max(1, _lastPhysicalHeight)
+                                                      .toDouble();
+                                          return RepaintBoundary(
+                                            child: FittedBox(
+                                              fit: _videoFit,
+                                              alignment: Alignment.center,
+                                              clipBehavior: Clip.hardEdge,
+                                              child: SizedBox(
+                                                width: texW,
+                                                height: texH,
+                                                child: Texture(
+                                                  textureId: texId,
+                                                  filterQuality: fq,
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        }
+                                        return ZeroGcVideoRenderer(
+                                          videoFrameStream:
+                                              _frameController.stream,
+                                          initialFrame: _client?.lastFrame,
+                                          fit: _videoFit,
+                                          filterQuality: fq,
+                                          showLoadingSpinner: false,
+                                          onFrameDecoded: (
+                                            int seq,
+                                            int decodeTimeUs,
+                                            int queueDepth,
+                                            int droppedDelta,
+                                          ) {
+                                            final double decMs =
+                                                decodeTimeUs / 1000.0;
+                                            if (decMs > 0) {
+                                              _emaDecodeMs = _emaDecodeMs == 0.0
+                                                  ? decMs
+                                                  : (_emaDecodeMs * 0.8 +
+                                                      decMs * 0.2);
+                                            }
+                                            _totalDroppedFrames += droppedDelta;
+                                            final client = _client;
+                                            if (client != null &&
+                                                client.isVaultEstablished &&
+                                                seq > 0) {
+                                              client.sendFrameAckV2(
+                                                seq,
+                                                decodeTimeUs: decodeTimeUs,
+                                                queueDepth: queueDepth,
+                                                droppedDelta: droppedDelta,
+                                              );
+                                            }
+                                          },
+                                          onFramePresented: () {
+                                            _fpsCount++;
+                                          },
+                                          onFrameSizeChanged: (Size frameSize) {
+                                            if (!mounted) return;
+                                            if (_decodedFrameSize !=
+                                                frameSize) {
+                                              setState(
+                                                () => _decodedFrameSize =
+                                                    frameSize,
+                                              );
+                                            }
+                                          },
+                                          onRequestKeyframe: (_) {
+                                            final client = _client;
+                                            if (client != null &&
+                                                client.isVaultEstablished) {
+                                              client.requestKeyframe();
+                                            }
+                                          },
+                                        );
+                                      },
+                                    );
                                   },
                                 ),
                               ),
@@ -1839,6 +2285,14 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
                           ),
                         ),
                       ),
+                    )
+                  else
+                    _buildMidStreamBanner(
+                      context,
+                      topOffset: safePad.top +
+                          ((!widget.collapsibleHud || _hudVisible)
+                              ? 58.0
+                              : 14.0),
                     ),
 
                   // 3. Top Liquid Glass HUD Bar (collapsible in fullscreen)
@@ -2361,7 +2815,13 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
                     key: const ValueKey('viewport-ask-ai-btn'),
                     onTap: () {
                       _hapticLight();
-                      widget.onAskAiAboutScreen!(_client?.lastFrame);
+                      final DecryptedVideoFrame? vf = _client?.lastVideoFrame;
+                      final bool canReuseLastFrame = vf == null ||
+                          (vf.codec == FrameCodec.jpeg &&
+                              !(vf.parsed?.isDirtyRects ?? false));
+                      widget.onAskAiAboutScreen!(
+                        canReuseLastFrame ? _client?.lastFrame : null,
+                      );
                     },
                     borderRadius: BorderRadius.circular(9),
                     child: Container(
@@ -2492,12 +2952,113 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(15),
-      child: sigma > 0
-          ? BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
-              child: hudBody,
-            )
-          : hudBody,
+      child: hudBody,
+    );
+  }
+
+  Widget _buildMidStreamBanner(
+    BuildContext context, {
+    required double topOffset,
+  }) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _isStalledNotifier,
+      builder: (context, isStalled, _) {
+        final HostConnectionPhase phase = _connectionSnapshot.phase;
+        final bool isReconnecting =
+            phase == HostConnectionPhase.reconnecting ||
+            phase == HostConnectionPhase.connecting ||
+            phase == HostConnectionPhase.authenticating ||
+            phase == HostConnectionPhase.securingVault;
+        final bool hasError = _errorMessage != null && !isReconnecting;
+        if (!isReconnecting && !hasError && !isStalled) {
+          return const SizedBox.shrink();
+        }
+        final palette = context.palette;
+        final Color accent = hasError ? palette.accent : palette.warning;
+        final String text = hasError
+            ? _errorMessage!
+            : (isReconnecting
+                ? ConnectionDiagnosticsSheet.phaseLabel(
+                    phase,
+                    reconnectAttempt: _connectionSnapshot.reconnectAttempt,
+                  )
+                : 'Re-syncing stalled stream...');
+
+        return Positioned(
+          top: topOffset,
+          left: 16,
+          right: 16,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Container(
+                key: const ValueKey('viewport-midstream-banner'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                decoration: BoxDecoration(
+                  color: palette.surfaceElevated.withValues(alpha: 0.94),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: accent.withValues(alpha: 0.65)),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.28),
+                      blurRadius: 12,
+                    ),
+                  ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: hasError
+                          ? Icon(Icons.wifi_off_rounded,
+                              size: 14, color: accent)
+                          : CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: accent,
+                            ),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        text,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    InkWell(
+                      onTap: _handleReconnect,
+                      borderRadius: BorderRadius.circular(999),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 2),
+                        child: Text(
+                          'RETRY',
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            color: palette.primary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -2822,8 +3383,10 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
                           : null,
                       onTap: () {
                         Navigator.of(ctx).pop();
+                        _zoomTransform = Matrix4.identity();
                         setState(() => _activeMonitorIdx = idx);
                         client.requestDisplayEnum(switchMonitorIndex: idx);
+                        _negotiateViewportIfReady();
                       },
                     );
                   }),
@@ -2992,6 +3555,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       'low' => 'LOW',
       'balanced' => 'BAL',
       'crisp' => 'CRISP',
+      'ultra' => 'ULTRA',
       _ => 'AUTO',
     };
   }
@@ -3181,12 +3745,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     );
     return ClipRRect(
       borderRadius: BorderRadius.circular(999),
-      child: sigma > 0
-          ? BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-              child: dock,
-            )
-          : dock,
+      child: dock,
     );
   }
 

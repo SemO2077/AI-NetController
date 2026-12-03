@@ -588,7 +588,7 @@ void main() {
       expect(pooled.lastMonitors.length, equals(2));
       expect(pooled.activeMonitorIndex, equals(2));
 
-      // Tap FPS toggle -> cycles 30 -> 60 -> 15 and negotiates viewport FPS
+      // Tap FPS toggle -> cycles 30 -> 60 -> 90 -> 120 -> 15 and negotiates viewport FPS
       final fpsBtn = find.byKey(const ValueKey('viewport-fps-btn'));
       await tester.ensureVisible(fpsBtn);
       await tester.pump();
@@ -598,8 +598,16 @@ void main() {
 
       await tester.tap(fpsBtn);
       await tester.pump();
+      expect(find.text('FPS:90'), findsOneWidget);
+
+      await tester.tap(fpsBtn);
+      await tester.pump();
+      expect(find.text('FPS:120'), findsOneWidget);
+
+      await tester.tap(fpsBtn);
+      await tester.pump();
       expect(find.text('FPS:15'), findsOneWidget);
-      expect(fpsChanges, equals([60, 15]));
+      expect(fpsChanges, equals([60, 90, 120, 15]));
 
       await tester.runAsync(() async {
         final deadline = DateTime.now().add(const Duration(seconds: 2));

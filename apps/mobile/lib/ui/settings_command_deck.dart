@@ -1899,6 +1899,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
       'low': 'Low',
       'balanced': 'Balanced',
       'crisp': 'Crisp',
+      'ultra': 'Ultra',
     };
     return _buildGlassCardShell(
       context,
@@ -2850,16 +2851,16 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
         id: 'fps',
         category: 'Streaming',
         title: 'Target Stream Frame Rate',
-        subtitle: '15fps, 30fps, 60fps pacing cap',
-        keywords: const ['fps', 'frame', 'rate', '60', '30', '15', 'stream'],
+        subtitle: '15fps, 30fps, 60fps, 90fps, 120fps pacing cap',
+        keywords: const ['fps', 'frame', 'rate', '120', '90', '60', '30', '15', 'stream'],
         builder: (ctx, p, n, pal) => _buildTargetFpsCard(ctx, p, n, pal),
       ),
       _SearchableSettingEntry(
         id: 'quality',
         category: 'Streaming',
         title: 'Stream Visual Quality Preset',
-        subtitle: 'Auto, Low, Balanced, Crisp',
-        keywords: const ['quality', 'preset', 'auto', 'low', 'balanced', 'crisp'],
+        subtitle: 'Auto, Low, Balanced, Crisp, Ultra (up to 4K 4:4:4)',
+        keywords: const ['quality', 'preset', 'auto', 'low', 'balanced', 'crisp', 'ultra', '4k', '1440p'],
         builder: (ctx, p, n, pal) =>
             _buildStreamQualityPresetCard(ctx, p, n, pal),
       ),

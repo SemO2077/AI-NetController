@@ -43,15 +43,15 @@ bool constantTimeEquals(Uint8List a, Uint8List b) {
   return result == 0;
 }
 
-/// RFC 6479 Sliding-Window Anti-Replay Engine (128-bit zero-allocation fast path)
+/// RFC 6479 Sliding-Window Anti-Replay Engine (zero-allocation bitset fast path up to 1024)
 class SlidingWindowReplayGuard {
   final int windowSize;
   int _maxSeq = 0;
-  // Zero-allocation 4x32-bit bitset used for all windowSize <= 128 (including default 128).
-  final Uint32List _words = Uint32List(4);
+  // Zero-allocation 32-bit word bitset used for all windowSize <= 1024 (including default 128).
+  late final Uint32List _words;
   late final int _topWordIndex;
   late final int _topWordMask;
-  // Fallback BigInt bitset only when a caller requests windowSize > 128.
+  // Fallback BigInt bitset only when a caller requests windowSize > 1024.
   BigInt _bitmap = BigInt.zero;
   late final BigInt _bigWindowMask;
   bool _initialized = false;
@@ -60,13 +60,16 @@ class SlidingWindowReplayGuard {
     if (windowSize <= 0) {
       throw ArgumentError.value(windowSize, 'windowSize', 'must be > 0');
     }
-    if (windowSize <= 128) {
-      _topWordIndex = (windowSize - 1) >> 5;
+    if (windowSize <= 1024) {
+      final int wordCount = (windowSize + 31) >> 5;
+      _words = Uint32List(wordCount);
+      _topWordIndex = wordCount - 1;
       final int rem = windowSize & 31;
       _topWordMask = rem == 0 ? 0xFFFFFFFF : ((1 << rem) - 1);
       _bigWindowMask = BigInt.zero;
     } else {
-      _topWordIndex = 3;
+      _words = Uint32List(0);
+      _topWordIndex = 0;
       _topWordMask = 0xFFFFFFFF;
       _bigWindowMask = (BigInt.one << windowSize) - BigInt.one;
     }
@@ -80,7 +83,7 @@ class SlidingWindowReplayGuard {
     if (diff > 0) return true;
     final int absDiff = -diff;
     if (absDiff >= windowSize) return false;
-    if (windowSize <= 128) {
+    if (windowSize <= 1024) {
       return (_words[absDiff >> 5] & (1 << (absDiff & 31))) == 0;
     }
     final BigInt bitMask = BigInt.one << absDiff;
@@ -91,11 +94,11 @@ class SlidingWindowReplayGuard {
     if (seq <= 0) return false;
     if (!_initialized) {
       _maxSeq = seq;
-      if (windowSize <= 128) {
+      if (windowSize <= 1024) {
         _words[0] = 1;
-        _words[1] = 0;
-        _words[2] = 0;
-        _words[3] = 0;
+        for (int i = 1; i < _words.length; i++) {
+          _words[i] = 0;
+        }
       } else {
         _bitmap = BigInt.one;
       }
@@ -104,13 +107,13 @@ class SlidingWindowReplayGuard {
     }
 
     final int diff = seq - _maxSeq;
-    if (windowSize <= 128) {
+    if (windowSize <= 1024) {
       if (diff > 0) {
         if (diff >= windowSize) {
           _words[0] = 1;
-          _words[1] = 0;
-          _words[2] = 0;
-          _words[3] = 0;
+          for (int i = 1; i < _words.length; i++) {
+            _words[i] = 0;
+          }
         } else {
           final int wordShift = diff >> 5;
           final int bitShift = diff & 31;
@@ -803,7 +806,8 @@ class CryptoEngine {
   bool _isEstablished = false;
   bool _disposed = false;
   int _txSeq = 0;
-  final SlidingWindowReplayGuard _replayGuard = SlidingWindowReplayGuard();
+  final SlidingWindowReplayGuard _replayGuard =
+      SlidingWindowReplayGuard(windowSize: 512);
 
   late final Uint8List _clientPrivKey;
   late final Uint8List _clientPubKey;

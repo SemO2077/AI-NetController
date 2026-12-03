@@ -102,10 +102,13 @@ class HostConnectionClient {
   HostConnectionPhase _phase = HostConnectionPhase.disconnected;
   DateTime? _connectedSince;
   Uint8List? _lastFrame;
+  DecryptedVideoFrame? _lastVideoFrame;
   int _lastFrameSeq = 0;
   DateTime _lastInboundAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _aeadDecryptErrors = 0;
   int _retainCount = 0;
+  int _liveStreamCount = 0;
+  Map<String, dynamic> _hostStreamCaps = const <String, dynamic>{};
   final ValueNotifier<int> frameKbPerSecNotifier = ValueNotifier<int>(0);
   final ListQueue<({int tsMs, int bytes})> _throughputSamples =
       ListQueue<({int tsMs, int bytes})>();
@@ -120,6 +123,8 @@ class HostConnectionClient {
 
   final StreamController<Uint8List> _frameCtrl =
       StreamController<Uint8List>.broadcast(sync: true);
+  final StreamController<DecryptedVideoFrame> _videoFrameCtrl =
+      StreamController<DecryptedVideoFrame>.broadcast(sync: true);
   final StreamController<Map<String, dynamic>> _telemetryCtrl =
       StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<ShellResult> _shellCtrl =
@@ -181,7 +186,21 @@ class HostConnectionClient {
   List<Map<String, dynamic>> get lastMonitors =>
       List<Map<String, dynamic>>.unmodifiable(_lastMonitors);
   Uint8List? get lastFrame => _lastFrame;
+  DecryptedVideoFrame? get lastVideoFrame => _lastVideoFrame;
   int get lastFrameSeq => _lastFrameSeq;
+  bool get hasActiveLiveStream => _liveStreamCount > 0;
+  Map<String, dynamic> get hostStreamCaps =>
+      Map<String, dynamic>.unmodifiable(_hostStreamCaps);
+
+  void acquireLiveStream() {
+    _liveStreamCount++;
+  }
+
+  void releaseLiveStream() {
+    if (_liveStreamCount > 0) {
+      _liveStreamCount--;
+    }
+  }
 
   HostConnectionSnapshot get snapshot => HostConnectionSnapshot(
         isConnecting: _isConnecting,
@@ -197,6 +216,7 @@ class HostConnectionClient {
       );
 
   Stream<Uint8List> get frameStream => _frameCtrl.stream;
+  Stream<DecryptedVideoFrame> get videoFrameStream => _videoFrameCtrl.stream;
   Stream<Map<String, dynamic>> get telemetryStream => _telemetryCtrl.stream;
   Stream<ShellResult> get shellResultStream => _shellCtrl.stream;
   Stream<ProtocolPacket> get fileAckStream => _fileAckCtrl.stream;
@@ -335,7 +355,8 @@ class HostConnectionClient {
     return diff == 0;
   }
 
-  /// Opens a `ws://` or `wss://` WebSocket with optional SHA-256 certificate pinning.
+  /// Opens a `ws://` or `wss://` WebSocket with optional SHA-256 certificate pinning
+  /// and `TCP_NODELAY` enabled to eliminate Nagle delays on control/ACK frames.
   static Future<WebSocket> openRawWebSocket(
     Uri uri, {
     String? expectedCertFingerprint,
@@ -343,6 +364,29 @@ class HostConnectionClient {
     Duration timeout = const Duration(seconds: 6),
   }) async {
     final HttpClient httpClient = HttpClient()..connectionTimeout = timeout;
+    httpClient.connectionFactory =
+        (Uri url, String? proxyHost, int? proxyPort) async {
+      final int targetPort = url.hasPort
+          ? url.port
+          : ((url.scheme == 'https' || url.scheme == 'wss') ? 443 : 80);
+      final String connectHost =
+          (proxyHost != null && proxyHost.isNotEmpty) ? proxyHost : url.host;
+      final int connectPort =
+          (proxyHost != null && proxyHost.isNotEmpty && proxyPort != null)
+              ? proxyPort
+              : targetPort;
+      final Future<Socket> sockFuture = Socket.connect(
+        connectHost,
+        connectPort,
+        timeout: timeout,
+      ).then((Socket s) {
+        try {
+          s.setOption(SocketOption.tcpNoDelay, true);
+        } catch (_) {}
+        return s;
+      });
+      return ConnectionTask.fromSocket(sockFuture, () {});
+    };
     final String expectedFp = _normalizeFp(expectedCertFingerprint ?? '');
     if (uri.scheme == 'wss') {
       httpClient.badCertificateCallback =
@@ -955,10 +999,8 @@ class HostConnectionClient {
       return;
     }
 
-    // 2a. Route non-fragmented encrypted OP_FRAME through the persistent decrypt isolate
-    final bool isNonFragmentedFrame = packet.opcode == BinaryOpcode.frame &&
-        (packet.flags & ProtocolFlags.isFragmented) == 0;
-    if (isNonFragmentedFrame && _frameDecryptIsolate != null) {
+    // 2a. Route ALL encrypted OP_FRAME (unfragmented & fragmented) through the persistent decrypt pipeline
+    if (packet.opcode == BinaryOpcode.frame && _frameDecryptIsolate != null) {
       if (packet.payload.length < kNonceSize + kTagSize ||
           raw.length < kHeaderSize + kNonceSize + kTagSize) {
         _recordAeadError(connectCompleter);
@@ -1021,14 +1063,37 @@ class HostConnectionClient {
         }
         break;
       case BinaryOpcode.frame:
-        _deliverVideoFrame(dispatchPayload, dispatchSeq);
+        final ParsedFramePayload? parsed =
+            (dispatchFlags & ProtocolFlags.frameMeta) != 0
+                ? parseFrameEnvelopePayload(dispatchPayload)
+                : null;
+        if ((dispatchFlags & ProtocolFlags.frameMeta) != 0 && parsed == null) {
+          sendFrameAckV2(dispatchSeq, droppedDelta: 1);
+          requestKeyframe();
+        } else {
+          _deliverVideoFrameObject(
+            DecryptedVideoFrame(
+              seq: dispatchSeq,
+              outerFlags: dispatchFlags,
+              plaintext: dispatchPayload,
+              parsed: parsed,
+            ),
+          );
+        }
         break;
       case BinaryOpcode.telemetry:
         try {
           final decoded =
               jsonDecode(utf8.decode(dispatchPayload, allowMalformed: true));
-          if (decoded is Map<String, dynamic> && !_telemetryCtrl.isClosed) {
-            _telemetryCtrl.add(decoded);
+          if (decoded is Map<String, dynamic>) {
+            if (decoded['stream_caps'] is Map) {
+              _hostStreamCaps = Map<String, dynamic>.from(
+                decoded['stream_caps'] as Map,
+              );
+            }
+            if (!_telemetryCtrl.isClosed) {
+              _telemetryCtrl.add(decoded);
+            }
           }
         } catch (_) {}
         break;
@@ -1114,22 +1179,31 @@ class HostConnectionClient {
     if (recvKeyCopy == null) return;
 
     final int activeGen = _connectionGeneration;
+    bool lastNonceCommitted = true;
     try {
       _frameDecryptIsolate = FrameDecryptIsolate(
         recvKey: recvKeyCopy,
-        onFrameDecrypted: (int seq, Uint8List plaintext) {
+        onVerifiedNonce: (int nonceSeq) {
           if (_disposed ||
               activeGen != _connectionGeneration ||
               !_isVaultEstablished) {
             return;
           }
-          final int nonceSeq = _frameDecryptIsolate?.lastVerifiedNonceSeq ?? 0;
-          if (nonceSeq <= 0 || !(_crypto?.commitInboundSeq(nonceSeq) ?? false)) {
+          lastNonceCommitted =
+              nonceSeq > 0 && (_crypto?.commitInboundSeq(nonceSeq) ?? false);
+          if (!lastNonceCommitted) {
             _recordAeadError(null);
+          }
+        },
+        onFrameReady: (DecryptedVideoFrame frame) {
+          if (!lastNonceCommitted ||
+              _disposed ||
+              activeGen != _connectionGeneration ||
+              !_isVaultEstablished) {
             return;
           }
           _aeadDecryptErrors = 0;
-          _deliverVideoFrame(plaintext, seq);
+          _deliverVideoFrameObject(frame);
         },
         onFrameDropped: (int droppedSeq) {
           if (_disposed ||
@@ -1137,7 +1211,7 @@ class HostConnectionClient {
               !_isVaultEstablished) {
             return;
           }
-          sendFrameAck(droppedSeq);
+          sendFrameAckV2(droppedSeq, queueDepth: 1, droppedDelta: 1);
         },
         onDecryptError: (int seq, String reason) {
           if (_disposed ||
@@ -1145,16 +1219,20 @@ class HostConnectionClient {
               !_isVaultEstablished) {
             return;
           }
-          if (reason == 'jpeg') {
-            final int nonceSeq = _frameDecryptIsolate?.lastVerifiedNonceSeq ?? 0;
-            if (nonceSeq > 0) {
-              _crypto?.commitInboundSeq(nonceSeq);
-            }
-            sendFrameAck(seq);
+          if (reason == 'jpeg' || reason == 'envelope') {
+            sendFrameAckV2(seq, droppedDelta: 1);
             requestKeyframe();
           } else {
             _recordAeadError(null);
           }
+        },
+        onFrameSyncRequested: (int syncOpcode) {
+          if (_disposed ||
+              activeGen != _connectionGeneration ||
+              !_isVaultEstablished) {
+            return;
+          }
+          sendEncrypted(syncOpcode, Uint8List(0));
         },
       );
     } finally {
@@ -1171,12 +1249,19 @@ class HostConnectionClient {
     }
   }
 
-  void _deliverVideoFrame(Uint8List frameBytes, int seq) {
-    _lastFrameSeq = seq;
-    _lastFrame = frameBytes;
-    _recordFrameThroughputBytes(frameBytes.length);
-    if (!_frameCtrl.isClosed) {
-      _frameCtrl.add(frameBytes);
+  void _deliverVideoFrameObject(DecryptedVideoFrame frame) {
+    _lastFrameSeq = frame.seq;
+    _lastVideoFrame = frame;
+    _recordFrameThroughputBytes(frame.plaintext.length);
+    final Uint8List? stillBytes = frame.fullStillImageBytes;
+    if (stillBytes != null) {
+      _lastFrame = stillBytes;
+    }
+    if (!_videoFrameCtrl.isClosed) {
+      _videoFrameCtrl.add(frame);
+    }
+    if (stillBytes != null && !_frameCtrl.isClosed) {
+      _frameCtrl.add(stillBytes);
     }
   }
 
@@ -1359,7 +1444,7 @@ class HostConnectionClient {
   bool sendScroll2D(int dx, int dy) =>
       sendEncrypted(BinaryOpcode.input, encodeScroll2D(dx, dy));
 
-  /// Sends an encrypted Client Frame Decode ACK (`0x0E`) containing the 4-byte
+  /// Sends a legacy 4-byte Client Frame Decode ACK (`0x0E`) containing the
   /// big-endian uint32 [frameSeq] to replenish host backpressure credit.
   bool sendFrameAck(int frameSeq) {
     final Uint8List buf = Uint8List(4);
@@ -1370,22 +1455,50 @@ class HostConnectionClient {
     return sendEncrypted(BinaryOpcode.frameAck, buf);
   }
 
-  /// Sends encrypted viewport resolution, JPEG quality, and FPS tuning (`0x0A`).
+  /// Sends an extended 12-byte Protocol v2 Client Frame Decode ACK (`0x0E`, `!IIHH`)
+  /// carrying exact [frameSeq], [decodeTimeUs], [queueDepth], and [droppedDelta].
+  bool sendFrameAckV2(
+    int frameSeq, {
+    int decodeTimeUs = 0,
+    int queueDepth = 0,
+    int droppedDelta = 0,
+  }) {
+    return sendEncrypted(
+      BinaryOpcode.frameAck,
+      encodeFrameAckV2(frameSeq, decodeTimeUs, queueDepth, droppedDelta),
+    );
+  }
+
+  /// Sends encrypted Protocol v2 viewport resolution, quality, FPS, and codec
+  /// capability negotiation (`0x0A`).
   bool sendViewportConfig({
     required int width,
     required int height,
     required int quality,
     required int fps,
     bool frameAck = true,
+    bool streamEnabled = true,
     int? maxWidth,
     int? maxHeight,
+    List<String>? codecs,
+    String chroma = 'auto',
+    String qualityMode = 'balanced',
+    bool frameEnvelope = true,
+    bool dirtyRects = true,
   }) {
     final Map<String, dynamic> payload = <String, dynamic>{
+      'stream_enabled': streamEnabled,
       'width': width.clamp(160, 7680),
       'height': height.clamp(90, 4320),
       'quality': quality.clamp(10, 100),
-      'fps': fps.clamp(5, 60),
+      'fps': fps.clamp(5, 120),
       'frame_ack': frameAck,
+      'cap_v': 2,
+      'frame_envelope': frameEnvelope,
+      'dirty_rects': dirtyRects,
+      'codecs': codecs ?? const <String>['webp', 'jpeg'],
+      'chroma': chroma,
+      'quality_mode': qualityMode,
       if (maxWidth != null) 'max_width': maxWidth.clamp(160, 7680),
       if (maxHeight != null) 'max_height': maxHeight.clamp(90, 4320),
     };
@@ -1989,7 +2102,9 @@ class HostConnectionClient {
     _connectedSince = null;
     _latencyMs = null;
     _lastFrame = null;
+    _lastVideoFrame = null;
     _lastFrameSeq = 0;
+    _hostStreamCaps = const <String, dynamic>{};
     _lastMonitors = const <Map<String, dynamic>>[];
     _resetFrameThroughput();
     _resetReassembler(recreate: !_disposed);
@@ -2035,6 +2150,7 @@ class HostConnectionClient {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _liveStreamCount = 0;
     disconnect();
     _inFlightHitlIds.clear();
     _frameDecryptIsolate?.dispose();
@@ -2042,6 +2158,7 @@ class HostConnectionClient {
     frameKbPerSecNotifier.dispose();
     _resetReassembler(recreate: false);
     unawaited(_frameCtrl.close());
+    unawaited(_videoFrameCtrl.close());
     unawaited(_telemetryCtrl.close());
     unawaited(_shellCtrl.close());
     unawaited(_fileAckCtrl.close());

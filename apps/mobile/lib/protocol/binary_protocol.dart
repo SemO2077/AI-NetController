@@ -46,6 +46,282 @@ class ProtocolFlags {
   static const int isFragmented =
       0x04; // Bit 2: Sub-MTU / 64KB Fragmented Chunk
   static const int isLastFragment = 0x08; // Bit 3: Terminal Fragment of Message
+  static const int frameMeta =
+      0x10; // Bit 4: Protocol v2 18-byte OP_FRAME Metadata Envelope
+}
+
+/// Top-level alias for Protocol v2 frame metadata flag (`0x10`).
+const int kFlagFrameMeta = ProtocolFlags.frameMeta;
+
+/// Protocol v2 frame codec identifiers carried in [FrameEnvelopeHeader.codec].
+class FrameCodec {
+  static const int jpeg = 0;
+  static const int webp = 1;
+  static const int h264AnnexB = 2;
+  static const int hevcAnnexB = 3;
+
+  static bool isValid(int codec) => codec >= jpeg && codec <= hevcAnnexB;
+
+  static String nameOf(int codec) {
+    return switch (codec) {
+      jpeg => 'jpeg',
+      webp => 'webp',
+      h264AnnexB => 'h264',
+      hevcAnnexB => 'hevc',
+      _ => 'unknown',
+    };
+  }
+}
+
+/// Protocol v2 frame envelope bitflags (`!BBHHQHBB` byte 1).
+class FrameFlags {
+  static const int none = 0x00;
+  static const int keyframe = 0x01;
+  static const int dirtyRects = 0x02;
+  static const int chroma444 = 0x04;
+  static const int settling = 0x08;
+}
+
+/// Protocol v2 frame envelope header size in bytes (`!BBHHQHBB`).
+const int kFrameEnvelopeHeaderSize = 18;
+
+/// Protocol v2 dirty-rectangle tile record header size in bytes (`!HHHHI`).
+const int kDirtyRectTileHeaderSize = 12;
+
+/// Maximum dirty-rectangle tile records permitted per frame envelope.
+const int kMaxDirtyRectCount = 64;
+
+/// Decoded 18-byte Protocol v2 `OP_FRAME` metadata envelope (`!BBHHQHBB`).
+class FrameEnvelopeHeader {
+  final int version;
+  final int codec;
+  final int frameFlags;
+  final int width;
+  final int height;
+  final int captureTsUs;
+  final int rectCount;
+  final int quality;
+  final int reserved;
+
+  const FrameEnvelopeHeader({
+    required this.version,
+    required this.codec,
+    required this.frameFlags,
+    required this.width,
+    required this.height,
+    required this.captureTsUs,
+    required this.rectCount,
+    required this.quality,
+    this.reserved = 0,
+  });
+
+  bool get isKeyframe => (frameFlags & FrameFlags.keyframe) != 0;
+  bool get isDirtyRects => (frameFlags & FrameFlags.dirtyRects) != 0;
+  bool get isChroma444 => (frameFlags & FrameFlags.chroma444) != 0;
+  bool get isSettling => (frameFlags & FrameFlags.settling) != 0;
+}
+
+/// One dirty-rectangle tile decoded from a `DIRTY_RECTS` Protocol v2 frame.
+class DirtyRectTile {
+  final int x;
+  final int y;
+  final int width;
+  final int height;
+  final Uint8List data;
+
+  const DirtyRectTile({
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+    required this.data,
+  });
+}
+
+/// Parsed `OP_FRAME` payload (either Protocol v2 envelope or legacy raw JPEG).
+class ParsedFramePayload {
+  final FrameEnvelopeHeader? envelope;
+  final Uint8List? mediaBytes;
+  final List<DirtyRectTile>? tiles;
+  final int codec;
+
+  const ParsedFramePayload({
+    this.envelope,
+    this.mediaBytes,
+    this.tiles,
+    required this.codec,
+  });
+
+  bool get isDirtyRects => tiles != null;
+}
+
+/// Parses a Protocol v2 18-byte frame metadata envelope (`!BBHHQHBB`) + payload.
+///
+/// Returns `null` if the buffer is malformed, out-of-bounds, or violates tile limits.
+ParsedFramePayload? parseFrameEnvelopePayload(Uint8List plaintext) {
+  if (plaintext.length < kFrameEnvelopeHeaderSize) {
+    return null;
+  }
+  final ByteData bd = ByteData.sublistView(plaintext);
+  final int verCodec = bd.getUint8(0);
+  final int version = (verCodec >> 4) & 0x0F;
+  final int codec = verCodec & 0x0F;
+  if (version != 1 || !FrameCodec.isValid(codec)) {
+    return null;
+  }
+
+  final int frameFlags = bd.getUint8(1);
+  final int width = bd.getUint16(2, Endian.big);
+  final int height = bd.getUint16(4, Endian.big);
+  if (width <= 0 || height <= 0) {
+    return null;
+  }
+
+  final int tsHi = bd.getUint32(6, Endian.big);
+  final int tsLo = bd.getUint32(10, Endian.big);
+  final int captureTsUs = (tsHi << 32) | tsLo;
+  final int rectCount = bd.getUint16(14, Endian.big);
+  final int quality = bd.getUint8(16);
+  final int reserved = bd.getUint8(17);
+
+  final FrameEnvelopeHeader header = FrameEnvelopeHeader(
+    version: version,
+    codec: codec,
+    frameFlags: frameFlags,
+    width: width,
+    height: height,
+    captureTsUs: captureTsUs,
+    rectCount: rectCount,
+    quality: quality,
+    reserved: reserved,
+  );
+
+  if (!header.isDirtyRects) {
+    if (plaintext.length <= kFrameEnvelopeHeaderSize) {
+      return null;
+    }
+    final Uint8List mediaBytes = Uint8List.sublistView(
+      plaintext,
+      kFrameEnvelopeHeaderSize,
+    );
+    return ParsedFramePayload(
+      envelope: header,
+      mediaBytes: mediaBytes,
+      codec: codec,
+    );
+  }
+
+  if (codec != FrameCodec.jpeg && codec != FrameCodec.webp) {
+    return null;
+  }
+  if (rectCount <= 0 || rectCount > kMaxDirtyRectCount) {
+    return null;
+  }
+
+  final List<DirtyRectTile> tiles = <DirtyRectTile>[];
+  int offset = kFrameEnvelopeHeaderSize;
+  for (int i = 0; i < rectCount; i++) {
+    if (plaintext.length - offset < kDirtyRectTileHeaderSize) {
+      return null;
+    }
+    final int x = bd.getUint16(offset, Endian.big);
+    final int y = bd.getUint16(offset + 2, Endian.big);
+    final int tileW = bd.getUint16(offset + 4, Endian.big);
+    final int tileH = bd.getUint16(offset + 6, Endian.big);
+    final int tileLen = bd.getUint32(offset + 8, Endian.big);
+    offset += kDirtyRectTileHeaderSize;
+
+    if (tileW <= 0 ||
+        tileH <= 0 ||
+        x + tileW > width ||
+        y + tileH > height ||
+        tileLen <= 0 ||
+        tileLen > plaintext.length - offset) {
+      return null;
+    }
+
+    final Uint8List tileData = Uint8List.sublistView(
+      plaintext,
+      offset,
+      offset + tileLen,
+    );
+    offset += tileLen;
+    tiles.add(
+      DirtyRectTile(
+        x: x,
+        y: y,
+        width: tileW,
+        height: tileH,
+        data: tileData,
+      ),
+    );
+  }
+
+  if (offset != plaintext.length) {
+    return null;
+  }
+
+  return ParsedFramePayload(
+    envelope: header,
+    tiles: List<DirtyRectTile>.unmodifiable(tiles),
+    codec: codec,
+  );
+}
+
+/// Encodes an extended 12-byte big-endian `OP_FRAME_ACK` (`0x0E`) payload (`!IIHH`).
+Uint8List encodeFrameAckV2(
+  int seq,
+  int decodeTimeUs,
+  int queueDepth,
+  int droppedDelta,
+) {
+  final Uint8List buf = Uint8List(12);
+  final ByteData bd = ByteData.sublistView(buf);
+  bd.setUint32(0, seq & 0xFFFFFFFF, Endian.big);
+  bd.setUint32(4, decodeTimeUs.clamp(0, 0xFFFFFFFF), Endian.big);
+  bd.setUint16(8, queueDepth.clamp(0, 0xFFFF), Endian.big);
+  bd.setUint16(10, droppedDelta.clamp(0, 0xFFFF), Endian.big);
+  return buf;
+}
+
+/// Decrypted `OP_FRAME` payload paired with wire metadata & decrypt telemetry.
+class DecryptedVideoFrame {
+  final int seq;
+  final int outerFlags;
+  final Uint8List plaintext;
+  final ParsedFramePayload? parsed;
+  final int decryptTimeUs;
+  final int queueDepth;
+  final int droppedDelta;
+  final int receivedAtUs;
+
+  const DecryptedVideoFrame({
+    required this.seq,
+    required this.outerFlags,
+    required this.plaintext,
+    this.parsed,
+    this.decryptTimeUs = 0,
+    this.queueDepth = 0,
+    this.droppedDelta = 0,
+    this.receivedAtUs = 0,
+  });
+
+  bool get isEnvelope => (outerFlags & ProtocolFlags.frameMeta) != 0;
+  int get codec => parsed?.codec ?? FrameCodec.jpeg;
+
+  /// Returns contiguous still-image bytes (`JPEG` or `WebP`) when this frame
+  /// represents a full non-dirty-rect image, or `null` for video/dirty-rect frames.
+  Uint8List? get fullStillImageBytes {
+    final p = parsed;
+    if (p == null) {
+      return plaintext.isNotEmpty ? plaintext : null;
+    }
+    if (p.isDirtyRects) return null;
+    if (p.codec == FrameCodec.jpeg || p.codec == FrameCodec.webp) {
+      return p.mediaBytes;
+    }
+    return null;
+  }
 }
 
 /// A parsed packet from the binary stream.

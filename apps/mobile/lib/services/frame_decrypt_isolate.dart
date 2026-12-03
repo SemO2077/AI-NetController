@@ -1,31 +1,197 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import '../protocol/binary_protocol.dart';
+import '../protocol/fragmentation_engine.dart';
 import '../security/crypto_engine.dart';
 
 typedef DecryptedFrameCallback = void Function(int seq, Uint8List plaintext);
+typedef DecryptedVideoFrameCallback = void Function(DecryptedVideoFrame frame);
 typedef DroppedFrameCallback = void Function(int droppedSeq);
 typedef FrameDecryptErrorCallback = void Function(int seq, String reason);
+typedef FrameSyncRequestCallback = void Function(int syncOpcode);
+typedef VerifiedNonceCallback = void Function(int nonceSeq);
 
 typedef _DecryptFrameResult = ({
   Uint8List? plaintext,
   String? errorKind,
   int nonceSeq,
+  int outerFlags,
+  int decryptTimeUs,
+  bool isFragmentPending,
 });
 
-/// Shared wire-frame AEAD decryption + JPEG SOI/EOI validation used by both
-/// the background isolate worker and the synchronous fallback path.
+/// Checks whether [bytes] looks like a valid still JPEG (`0xFF 0xD8 ... 0xFF 0xD9`).
+bool isValidJpegBytes(Uint8List bytes) {
+  return bytes.length >= 4 &&
+      bytes[0] == 0xFF &&
+      bytes[1] == 0xD8 &&
+      bytes[bytes.length - 2] == 0xFF &&
+      bytes[bytes.length - 1] == 0xD9;
+}
+
+/// Checks whether [bytes] looks like a valid WebP RIFF container (`RIFF....WEBP`).
+bool isValidWebpBytes(Uint8List bytes) {
+  return bytes.length >= 12 &&
+      bytes[0] == 0x52 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x46 &&
+      bytes[8] == 0x57 &&
+      bytes[9] == 0x45 &&
+      bytes[10] == 0x42 &&
+      bytes[11] == 0x50;
+}
+
+/// Validates a decrypted `OP_FRAME` payload according to [outerFlags]:
+/// - When `outerFlags & ProtocolFlags.frameMeta != 0`: validates the 18B v2 envelope
+///   and dirty-rect tile bounds (if any), and validates JPEG/WebP headers on still frames.
+/// - Otherwise (legacy mode): validates raw JPEG SOI/EOI markers.
+///
+/// Returns `null` when valid, or an error kind (`'envelope'` / `'jpeg'`) when invalid.
+String? validateDecryptedFramePayload(Uint8List plaintext, int outerFlags) {
+  if ((outerFlags & ProtocolFlags.frameMeta) != 0) {
+    final ParsedFramePayload? parsed = parseFrameEnvelopePayload(plaintext);
+    if (parsed == null) {
+      return 'envelope';
+    }
+    if (parsed.isDirtyRects) {
+      final tiles = parsed.tiles!;
+      for (final tile in tiles) {
+        if (parsed.codec == FrameCodec.jpeg && !isValidJpegBytes(tile.data)) {
+          return 'envelope';
+        }
+        if (parsed.codec == FrameCodec.webp && !isValidWebpBytes(tile.data)) {
+          return 'envelope';
+        }
+      }
+      return null;
+    }
+    final Uint8List media = parsed.mediaBytes!;
+    if (parsed.codec == FrameCodec.jpeg && !isValidJpegBytes(media)) {
+      return 'envelope';
+    }
+    if (parsed.codec == FrameCodec.webp && !isValidWebpBytes(media)) {
+      return 'envelope';
+    }
+    return null;
+  }
+
+  if (!isValidJpegBytes(plaintext)) {
+    return 'jpeg';
+  }
+  return null;
+}
+
+/// Optional native Android BoringSSL `ChaCha20-Poly1305` bridge running on a
+/// background `BinaryMessenger.TaskQueue` in `MainActivity.kt` (API 28+).
+///
+/// Falls back cleanly when unavailable (non-Android, tests, or API < 28).
+class NativeAeadBridge {
+  static const MethodChannel _controlChannel = MethodChannel(
+    'com.cst.autonomouslan/native_crypto_ctrl',
+  );
+  static const BasicMessageChannel<ByteData?> _dataChannel =
+      BasicMessageChannel<ByteData?>(
+    'com.cst.autonomouslan/native_crypto',
+    BinaryCodec(),
+  );
+
+  static bool? _supported;
+  static Future<bool>? _probeFuture;
+
+  /// Probes once whether Android BoringSSL `ChaCha20-Poly1305` is available.
+  static Future<bool> checkSupported() {
+    if (_supported != null) {
+      return Future<bool>.value(_supported!);
+    }
+    if (!Platform.isAndroid) {
+      _supported = false;
+      return Future<bool>.value(false);
+    }
+    return _probeFuture ??= _probeInternal();
+  }
+
+  static Future<bool> _probeInternal() async {
+    try {
+      final bool? res =
+          await _controlChannel.invokeMethod<bool>('isChaChaSupported');
+      _supported = res == true;
+    } on MissingPluginException {
+      _supported = false;
+    } catch (_) {
+      _supported = false;
+    }
+    return _supported!;
+  }
+
+  /// Decrypts a canonical encrypted wire packet via native BoringSSL.
+  ///
+  /// Wire request buffer: `[32B recvKey][rawWirePacket]`.
+  /// Wire response buffer: `[1B status (0=ok, 1=aead_fail, 2=unsupported)][plaintext...]`.
+  static Future<({Uint8List? plaintext, String? errorKind})> decryptWirePacket(
+    Uint8List recvKey,
+    Uint8List rawWirePacket,
+  ) async {
+    final Uint8List req = Uint8List(kKeySize + rawWirePacket.length);
+    req.setRange(0, kKeySize, recvKey);
+    req.setRange(kKeySize, req.length, rawWirePacket);
+    try {
+      final ByteData? reply = await _dataChannel.send(ByteData.sublistView(req));
+      if (reply == null || reply.lengthInBytes < 1) {
+        return (plaintext: null, errorKind: 'fallback');
+      }
+      final int status = reply.getUint8(0);
+      if (status == 0) {
+        final int ptLen = reply.lengthInBytes - 1;
+        final Uint8List out = Uint8List(ptLen);
+        if (ptLen > 0) {
+          out.setRange(
+            0,
+            ptLen,
+            reply.buffer.asUint8List(
+              reply.offsetInBytes + 1,
+              ptLen,
+            ),
+          );
+        }
+        return (plaintext: out, errorKind: null);
+      }
+      if (status == 1) {
+        return (plaintext: null, errorKind: 'aead');
+      }
+      return (plaintext: null, errorKind: 'fallback');
+    } on MissingPluginException {
+      _supported = false;
+      return (plaintext: null, errorKind: 'fallback');
+    } catch (_) {
+      return (plaintext: null, errorKind: 'fallback');
+    }
+  }
+}
+
+/// Shared wire-frame AEAD decryption + fragment reassembly + v2/legacy validation.
 _DecryptFrameResult _decryptAndValidateWireFrame(
   Uint8List rawWirePacket,
   Uint8List recvKey,
-  ChaCha20Poly1305Cipher cipher,
-) {
+  ChaCha20Poly1305Cipher cipher, {
+  PacketReassembler? reassembler,
+}) {
   if (rawWirePacket.length < kHeaderSize + kNonceSize + kTagSize) {
-    return (plaintext: null, errorKind: 'header', nonceSeq: 0);
+    return (
+      plaintext: null,
+      errorKind: 'header',
+      nonceSeq: 0,
+      outerFlags: 0,
+      decryptTimeUs: 0,
+      isFragmentPending: false,
+    );
   }
 
   final ProtocolHeader? header = parseHeader(rawWirePacket);
@@ -34,7 +200,14 @@ _DecryptFrameResult _decryptAndValidateWireFrame(
       header.opcode != BinaryOpcode.frame ||
       (header.flags & ProtocolFlags.encrypted) == 0 ||
       header.payloadLength < kNonceSize + kTagSize) {
-    return (plaintext: null, errorKind: 'header', nonceSeq: 0);
+    return (
+      plaintext: null,
+      errorKind: 'header',
+      nonceSeq: 0,
+      outerFlags: 0,
+      decryptTimeUs: 0,
+      isFragmentPending: false,
+    );
   }
 
   final int epoch = (rawWirePacket[kHeaderSize] << 24) |
@@ -42,7 +215,14 @@ _DecryptFrameResult _decryptAndValidateWireFrame(
       (rawWirePacket[kHeaderSize + 2] << 8) |
       rawWirePacket[kHeaderSize + 3];
   if (epoch != 0) {
-    return (plaintext: null, errorKind: 'header', nonceSeq: 0);
+    return (
+      plaintext: null,
+      errorKind: 'header',
+      nonceSeq: 0,
+      outerFlags: header.flags,
+      decryptTimeUs: 0,
+      isFragmentPending: false,
+    );
   }
   final int nonceSeq = (rawWirePacket[kHeaderSize + 4] << 56) |
       (rawWirePacket[kHeaderSize + 5] << 48) |
@@ -59,33 +239,95 @@ _DecryptFrameResult _decryptAndValidateWireFrame(
   final Uint8List ctAndTag =
       Uint8List.sublistView(rawWirePacket, kHeaderSize + kNonceSize);
 
+  final Stopwatch sw = Stopwatch()..start();
   final Uint8List? plaintext =
       cipher.decrypt(recvKey, nonce, ctAndTag, aad: aad);
+  sw.stop();
+  final int decryptUs = sw.elapsedMicroseconds;
   if (plaintext == null) {
-    return (plaintext: null, errorKind: 'aead', nonceSeq: nonceSeq);
+    return (
+      plaintext: null,
+      errorKind: 'aead',
+      nonceSeq: nonceSeq,
+      outerFlags: header.flags,
+      decryptTimeUs: decryptUs,
+      isFragmentPending: false,
+    );
   }
 
-  if (plaintext.length < 4 ||
-      plaintext[0] != 0xFF ||
-      plaintext[1] != 0xD8 ||
-      plaintext[plaintext.length - 2] != 0xFF ||
-      plaintext[plaintext.length - 1] != 0xD9) {
-    return (plaintext: null, errorKind: 'jpeg', nonceSeq: nonceSeq);
+  Uint8List finalPlaintext = plaintext;
+  int finalFlags = header.flags;
+  if ((header.flags & ProtocolFlags.isFragmented) != 0) {
+    if (reassembler == null) {
+      return (
+        plaintext: null,
+        errorKind: 'header',
+        nonceSeq: nonceSeq,
+        outerFlags: header.flags,
+        decryptTimeUs: decryptUs,
+        isFragmentPending: false,
+      );
+    }
+    final ProtocolPacket? completed = reassembler.ingestPacket(
+      header.opcode,
+      header.flags & ~ProtocolFlags.encrypted,
+      header.seq,
+      plaintext,
+    );
+    if (completed == null) {
+      return (
+        plaintext: null,
+        errorKind: null,
+        nonceSeq: nonceSeq,
+        outerFlags: header.flags,
+        decryptTimeUs: decryptUs,
+        isFragmentPending: true,
+      );
+    }
+    finalPlaintext = completed.payload;
+    finalFlags = completed.flags;
   }
 
-  return (plaintext: plaintext, errorKind: null, nonceSeq: nonceSeq);
+  final String? validationError =
+      validateDecryptedFramePayload(finalPlaintext, finalFlags);
+  if (validationError != null) {
+    return (
+      plaintext: null,
+      errorKind: validationError,
+      nonceSeq: nonceSeq,
+      outerFlags: finalFlags,
+      decryptTimeUs: decryptUs,
+      isFragmentPending: false,
+    );
+  }
+
+  return (
+    plaintext: finalPlaintext,
+    errorKind: null,
+    nonceSeq: nonceSeq,
+    outerFlags: finalFlags,
+    decryptTimeUs: decryptUs,
+    isFragmentPending: false,
+  );
 }
 
 void _frameDecryptWorkerEntry((SendPort, TransferableTypedData) initArgs) {
   final SendPort replyPort = initArgs.$1;
   final Uint8List sessionKey = initArgs.$2.materialize().asUint8List();
   final ChaCha20Poly1305Cipher cipher = ChaCha20Poly1305Cipher();
+  final PacketReassembler reassembler = PacketReassembler();
+  final StreamSubscription<int> syncSub =
+      reassembler.onFrameSyncRequested.listen((int syncOpcode) {
+    replyPort.send(('frameSync', syncOpcode));
+  });
   final ReceivePort commandPort = ReceivePort();
 
   replyPort.send(commandPort.sendPort);
 
   commandPort.listen((dynamic message) {
     if (message == null) {
+      unawaited(syncSub.cancel());
+      reassembler.dispose();
       zeroize(sessionKey);
       cipher.dispose();
       commandPort.close();
@@ -99,34 +341,59 @@ void _frameDecryptWorkerEntry((SendPort, TransferableTypedData) initArgs) {
         rawWirePacket,
         sessionKey,
         cipher,
+        reassembler: reassembler,
       );
-      if (result.plaintext != null) {
+      if (result.isFragmentPending) {
+        replyPort.send(('fragPending', seq, result.nonceSeq));
+      } else if (result.plaintext != null) {
         final TransferableTypedData outTtd =
             TransferableTypedData.fromList(<TypedData>[result.plaintext!]);
-        replyPort.send((seq, outTtd));
+        replyPort.send((
+          'ok',
+          seq,
+          result.nonceSeq,
+          result.outerFlags,
+          result.decryptTimeUs,
+          outTtd,
+        ));
       } else {
-        replyPort.send((seq, result.errorKind ?? 'aead'));
+        replyPort.send((
+          'err',
+          seq,
+          result.nonceSeq,
+          result.errorKind ?? 'aead',
+        ));
       }
     }
   });
 }
 
-/// Persistent off-thread `OP_FRAME` ChaCha20-Poly1305 decrypt + JPEG validator.
+/// Persistent off-thread `OP_FRAME` ChaCha20-Poly1305 decrypt + Protocol v2 /
+/// legacy JPEG validator + fragmented `OP_FRAME` reassembler.
 ///
-/// Uses a 1-slot latest-frame-wins overwrite queue when the worker isolate is
-/// busy so stale undecrypted video frames never accumulate latency, and reports
-/// dropped sequence IDs immediately so the transport can send `OP_FRAME_ACK`
-/// and keep backpressure credits flowing. Falls back cleanly to synchronous
-/// local decryption while the isolate is spawning or unavailable.
+/// Uses a 1-slot latest-frame-wins overwrite queue for unfragmented frames so
+/// stale video frames never accumulate latency, plus a bounded FIFO for
+/// fragmented frame chunks so sub-MTU fragments never get torn by overwrite.
+/// On Android API 28+, transparently prefers BoringSSL native AEAD via a
+/// background task queue when available, falling back to the Dart isolate worker
+/// or synchronous fallback cleanly.
 class FrameDecryptIsolate {
+  static const int _maxPendingFragments = 128;
+
   final DecryptedFrameCallback? onFrameDecrypted;
+  final DecryptedVideoFrameCallback? onFrameReady;
   final DroppedFrameCallback? onFrameDropped;
   final FrameDecryptErrorCallback? onDecryptError;
+  final FrameSyncRequestCallback? onFrameSyncRequested;
+  final VerifiedNonceCallback? onVerifiedNonce;
 
   final Uint8List _fallbackKey;
   final ChaCha20Poly1305Cipher _fallbackCipher = ChaCha20Poly1305Cipher();
+  final PacketReassembler _localReassembler = PacketReassembler();
   final Completer<void> _readyCompleter = Completer<void>();
+  final Stopwatch _monotonicClock = Stopwatch()..start();
 
+  StreamSubscription<int>? _localSyncSub;
   ReceivePort? _mainReceivePort;
   StreamSubscription<dynamic>? _mainSub;
   ReceivePort? _exitReceivePort;
@@ -136,20 +403,26 @@ class FrameDecryptIsolate {
 
   bool _disposed = false;
   bool _isolateUnavailable = false;
+  bool _useNativeAead = false;
   bool _isBusy = false;
 
   int? _inflightSeq;
-  int? _inflightNonceSeq;
   Uint8List? _pendingPacket;
   int? _pendingSeq;
   int? _pendingNonceSeq;
+  final ListQueue<({Uint8List raw, int seq, int nonceSeq})> _pendingFragments =
+      ListQueue<({Uint8List raw, int seq, int nonceSeq})>();
+  int _droppedSinceLastDelivery = 0;
   int _lastVerifiedNonceSeq = 0;
 
   FrameDecryptIsolate({
     required Uint8List recvKey,
     this.onFrameDecrypted,
+    this.onFrameReady,
     this.onFrameDropped,
     this.onDecryptError,
+    this.onFrameSyncRequested,
+    this.onVerifiedNonce,
     bool enableIsolate = true,
   }) : _fallbackKey = Uint8List.fromList(recvKey) {
     if (recvKey.length != kKeySize) {
@@ -161,8 +434,14 @@ class FrameDecryptIsolate {
       );
     }
 
+    _localSyncSub = _localReassembler.onFrameSyncRequested.listen((int op) {
+      if (!_disposed) {
+        onFrameSyncRequested?.call(op);
+      }
+    });
+
     if (enableIsolate) {
-      unawaited(_spawnIsolate());
+      unawaited(_initWorker());
     } else {
       _isolateUnavailable = true;
       if (!_readyCompleter.isCompleted) {
@@ -171,11 +450,13 @@ class FrameDecryptIsolate {
     }
   }
 
-  /// Resolves once the background worker handshake finishes (or falls back).
+  /// Resolves once the background worker / native crypto bridge is ready.
   Future<void> get ready => _readyCompleter.future;
 
   bool get isIsolateReady =>
-      !_disposed && !_isolateUnavailable && _workerSendPort != null;
+      !_disposed && (_useNativeAead || (!_isolateUnavailable && _workerSendPort != null));
+
+  bool get isNativeAeadActive => _useNativeAead;
 
   bool get isBusy => _isBusy;
 
@@ -183,6 +464,22 @@ class FrameDecryptIsolate {
 
   /// The 64-bit nonce sequence number of the most recently AEAD-verified frame.
   int get lastVerifiedNonceSeq => _lastVerifiedNonceSeq;
+
+  /// Current queued frame count waiting for decryption.
+  int get pendingQueueDepth =>
+      (_pendingPacket != null ? 1 : 0) + (_pendingFragments.isNotEmpty ? 1 : 0);
+
+  Future<void> _initWorker() async {
+    if (Platform.isAndroid && await NativeAeadBridge.checkSupported()) {
+      if (_disposed) return;
+      _useNativeAead = true;
+      if (!_readyCompleter.isCompleted) {
+        _readyCompleter.complete();
+      }
+      return;
+    }
+    await _spawnIsolate();
+  }
 
   Future<void> _spawnIsolate() async {
     try {
@@ -229,8 +526,6 @@ class FrameDecryptIsolate {
 
   void _handleWorkerExit(dynamic _) {
     if (_disposed) return;
-    // Unexpected worker exit: fall back cleanly to synchronous decryption so
-    // the video pipeline can never deadlock with _isBusy stuck true.
     debugPrint('[FrameDecryptIsolate] Worker exited unexpectedly; switching to sync fallback.');
     final int? droppedInflightSeq = _inflightSeq;
     _isolateUnavailable = true;
@@ -238,7 +533,6 @@ class FrameDecryptIsolate {
     _isolate = null;
     _isBusy = false;
     _inflightSeq = null;
-    _inflightNonceSeq = null;
     unawaited(_mainSub?.cancel());
     _mainSub = null;
     _mainReceivePort?.close();
@@ -257,6 +551,10 @@ class FrameDecryptIsolate {
         debugPrint('[FrameDecryptIsolate] onFrameDropped error on exit: $e');
       }
     }
+    while (_pendingFragments.isNotEmpty && !_disposed) {
+      final frag = _pendingFragments.removeFirst();
+      _decryptSynchronously(frag.raw, frag.seq);
+    }
     final Uint8List? pendingPkt = _pendingPacket;
     final int? pendingSeq = _pendingSeq;
     _pendingPacket = null;
@@ -264,6 +562,73 @@ class FrameDecryptIsolate {
     _pendingNonceSeq = null;
     if (pendingPkt != null && pendingSeq != null && !_disposed) {
       _decryptSynchronously(pendingPkt, pendingSeq);
+    }
+  }
+
+  void _emitSuccess({
+    required int seq,
+    required int nonceSeq,
+    required int outerFlags,
+    required int decryptTimeUs,
+    required Uint8List plaintext,
+  }) {
+    _lastVerifiedNonceSeq = nonceSeq;
+    onVerifiedNonce?.call(nonceSeq);
+    final int droppedDelta = _droppedSinceLastDelivery;
+    _droppedSinceLastDelivery = 0;
+    final int qDepth = pendingQueueDepth;
+
+    if (onFrameReady != null) {
+      final ParsedFramePayload? parsed = (outerFlags & ProtocolFlags.frameMeta) != 0
+          ? parseFrameEnvelopePayload(plaintext)
+          : null;
+      onFrameReady!.call(
+        DecryptedVideoFrame(
+          seq: seq,
+          outerFlags: outerFlags,
+          plaintext: plaintext,
+          parsed: parsed,
+          decryptTimeUs: decryptTimeUs,
+          queueDepth: qDepth,
+          droppedDelta: droppedDelta,
+          receivedAtUs: _monotonicClock.elapsedMicroseconds,
+        ),
+      );
+    }
+    onFrameDecrypted?.call(seq, plaintext);
+  }
+
+  void _emitError({
+    required int seq,
+    required int nonceSeq,
+    required String reason,
+  }) {
+    if (reason == 'jpeg' || reason == 'envelope') {
+      _lastVerifiedNonceSeq = nonceSeq;
+      onVerifiedNonce?.call(nonceSeq);
+    }
+    onDecryptError?.call(seq, reason);
+  }
+
+  void _pumpNextPending() {
+    if (_disposed || _isBusy) return;
+    if (_pendingFragments.isNotEmpty) {
+      final next = _pendingFragments.removeFirst();
+      _isBusy = true;
+      _inflightSeq = next.seq;
+      _dispatchJob(next.raw, next.seq, next.nonceSeq);
+      return;
+    }
+    if (_pendingPacket != null) {
+      final Uint8List nextPkt = _pendingPacket!;
+      final int nextSeq = _pendingSeq!;
+      final int nextNonceSeq = _pendingNonceSeq ?? 0;
+      _pendingPacket = null;
+      _pendingSeq = null;
+      _pendingNonceSeq = null;
+      _isBusy = true;
+      _inflightSeq = nextSeq;
+      _dispatchJob(nextPkt, nextSeq, nextNonceSeq);
     }
   }
 
@@ -285,44 +650,42 @@ class FrameDecryptIsolate {
       return;
     }
 
+    if (msg is (String, int) && msg.$1 == 'frameSync') {
+      onFrameSyncRequested?.call(msg.$2);
+      return;
+    }
+
     _isBusy = false;
     _inflightSeq = null;
-    final int nonceSeq = _inflightNonceSeq ?? 0;
-    _inflightNonceSeq = null;
 
     try {
-      if (msg is (int, TransferableTypedData)) {
-        final int seq = msg.$1;
-        final Uint8List plaintext = msg.$2.materialize().asUint8List();
-        _lastVerifiedNonceSeq = nonceSeq;
-        if (!_disposed) {
-          onFrameDecrypted?.call(seq, plaintext);
-        }
-      } else if (msg is (int, String)) {
-        final int seq = msg.$1;
-        final String reason = msg.$2;
-        if (reason == 'jpeg') {
+      if (msg is (String, int, int) && msg.$1 == 'fragPending') {
+        final int nonceSeq = msg.$3;
+        if (nonceSeq > 0) {
           _lastVerifiedNonceSeq = nonceSeq;
+          onVerifiedNonce?.call(nonceSeq);
         }
-        if (!_disposed) {
-          onDecryptError?.call(seq, reason);
-        }
+      } else if (msg is (String, int, int, int, int, TransferableTypedData) &&
+          msg.$1 == 'ok') {
+        final int seq = msg.$2;
+        final int nonceSeq = msg.$3;
+        final int outerFlags = msg.$4;
+        final int decryptUs = msg.$5;
+        final Uint8List plaintext = msg.$6.materialize().asUint8List();
+        _emitSuccess(
+          seq: seq,
+          nonceSeq: nonceSeq,
+          outerFlags: outerFlags,
+          decryptTimeUs: decryptUs,
+          plaintext: plaintext,
+        );
+      } else if (msg is (String, int, int, String) && msg.$1 == 'err') {
+        _emitError(seq: msg.$2, nonceSeq: msg.$3, reason: msg.$4);
       }
     } catch (e) {
       debugPrint('[FrameDecryptIsolate] Frame callback error: $e');
     } finally {
-      if (!_disposed && _pendingPacket != null && _workerSendPort != null) {
-        final Uint8List nextPkt = _pendingPacket!;
-        final int nextSeq = _pendingSeq!;
-        final int nextNonceSeq = _pendingNonceSeq ?? 0;
-        _pendingPacket = null;
-        _pendingSeq = null;
-        _pendingNonceSeq = null;
-        _isBusy = true;
-        _inflightSeq = nextSeq;
-        _inflightNonceSeq = nextNonceSeq;
-        _dispatchToWorker(nextPkt, nextSeq);
-      }
+      _pumpNextPending();
     }
   }
 
@@ -338,6 +701,135 @@ class FrameDecryptIsolate {
         rawWirePacket[kHeaderSize + 11];
   }
 
+  void _dispatchJob(Uint8List rawWirePacket, int seq, int nonceSeq) {
+    if (_useNativeAead) {
+      unawaited(_runNativeDecrypt(rawWirePacket, seq, nonceSeq));
+      return;
+    }
+    _dispatchToWorker(rawWirePacket, seq);
+  }
+
+  Future<void> _runNativeDecrypt(
+    Uint8List rawWirePacket,
+    int seq,
+    int nonceSeq,
+  ) async {
+    final Stopwatch sw = Stopwatch()..start();
+    final ProtocolHeader? header = parseHeader(rawWirePacket);
+    if (header == null ||
+        rawWirePacket.length != kHeaderSize + header.payloadLength ||
+        header.opcode != BinaryOpcode.frame ||
+        (header.flags & ProtocolFlags.encrypted) == 0 ||
+        header.payloadLength < kNonceSize + kTagSize) {
+      _finishNativeJob(() {
+        _emitError(seq: seq, nonceSeq: 0, reason: 'header');
+      });
+      return;
+    }
+
+    final nativeRes =
+        await NativeAeadBridge.decryptWirePacket(_fallbackKey, rawWirePacket);
+    sw.stop();
+    if (_disposed) return;
+
+    if (nativeRes.errorKind == 'fallback') {
+      // Native AEAD failed/unavailable: fall back cleanly to Dart isolate/sync
+      _useNativeAead = false;
+      final _DecryptFrameResult syncRes = _decryptAndValidateWireFrame(
+        rawWirePacket,
+        _fallbackKey,
+        _fallbackCipher,
+        reassembler: _localReassembler,
+      );
+      _finishNativeJob(() {
+        if (syncRes.isFragmentPending) {
+          if (syncRes.nonceSeq > 0) {
+            _lastVerifiedNonceSeq = syncRes.nonceSeq;
+            onVerifiedNonce?.call(syncRes.nonceSeq);
+          }
+        } else if (syncRes.plaintext != null) {
+          _emitSuccess(
+            seq: seq,
+            nonceSeq: syncRes.nonceSeq,
+            outerFlags: syncRes.outerFlags,
+            decryptTimeUs: syncRes.decryptTimeUs,
+            plaintext: syncRes.plaintext!,
+          );
+        } else {
+          _emitError(
+            seq: seq,
+            nonceSeq: syncRes.nonceSeq,
+            reason: syncRes.errorKind ?? 'aead',
+          );
+        }
+      });
+      unawaited(_spawnIsolate());
+      return;
+    }
+
+    if (nativeRes.plaintext == null) {
+      _finishNativeJob(() {
+        _emitError(
+          seq: seq,
+          nonceSeq: nonceSeq,
+          reason: nativeRes.errorKind ?? 'aead',
+        );
+      });
+      return;
+    }
+
+    Uint8List finalPlaintext = nativeRes.plaintext!;
+    int finalFlags = header.flags;
+    if ((header.flags & ProtocolFlags.isFragmented) != 0) {
+      final ProtocolPacket? completed = _localReassembler.ingestPacket(
+        header.opcode,
+        header.flags & ~ProtocolFlags.encrypted,
+        header.seq,
+        finalPlaintext,
+      );
+      if (completed == null) {
+        _finishNativeJob(() {
+          if (nonceSeq > 0) {
+            _lastVerifiedNonceSeq = nonceSeq;
+            onVerifiedNonce?.call(nonceSeq);
+          }
+        });
+        return;
+      }
+      finalPlaintext = completed.payload;
+      finalFlags = completed.flags;
+    }
+
+    final String? validationError =
+        validateDecryptedFramePayload(finalPlaintext, finalFlags);
+    _finishNativeJob(() {
+      if (validationError != null) {
+        _emitError(seq: seq, nonceSeq: nonceSeq, reason: validationError);
+      } else {
+        _emitSuccess(
+          seq: seq,
+          nonceSeq: nonceSeq,
+          outerFlags: finalFlags,
+          decryptTimeUs: sw.elapsedMicroseconds,
+          plaintext: finalPlaintext,
+        );
+      }
+    });
+  }
+
+  void _finishNativeJob(VoidCallback deliver) {
+    if (_disposed) return;
+    _isBusy = false;
+    _inflightSeq = null;
+    try {
+      deliver();
+    } catch (e) {
+      debugPrint('[FrameDecryptIsolate] Native frame callback error: $e');
+    } finally {
+      _pumpNextPending();
+    }
+  }
+
   void _dispatchToWorker(Uint8List rawWirePacket, int seq) {
     final SendPort? port = _workerSendPort;
     if (port == null || _disposed) return;
@@ -351,25 +843,41 @@ class FrameDecryptIsolate {
       rawWirePacket,
       _fallbackKey,
       _fallbackCipher,
+      reassembler: _localReassembler,
     );
     if (_disposed) return;
 
-    if (result.plaintext != null) {
-      _lastVerifiedNonceSeq = result.nonceSeq;
-      onFrameDecrypted?.call(seq, result.plaintext!);
-    } else {
-      final String err = result.errorKind ?? 'aead';
-      if (err == 'jpeg') {
+    if (result.isFragmentPending) {
+      if (result.nonceSeq > 0) {
         _lastVerifiedNonceSeq = result.nonceSeq;
+        onVerifiedNonce?.call(result.nonceSeq);
       }
-      onDecryptError?.call(seq, err);
+      return;
+    }
+
+    if (result.plaintext != null) {
+      _emitSuccess(
+        seq: seq,
+        nonceSeq: result.nonceSeq,
+        outerFlags: result.outerFlags,
+        decryptTimeUs: result.decryptTimeUs,
+        plaintext: result.plaintext!,
+      );
+    } else {
+      _emitError(
+        seq: seq,
+        nonceSeq: result.nonceSeq,
+        reason: result.errorKind ?? 'aead',
+      );
     }
   }
 
   /// Enqueues an encrypted `OP_FRAME` wire packet for decryption.
   ///
-  /// When the isolate is busy, a newer frame overwrites any pending stale frame
-  /// and notifies [onFrameDropped] with the dropped frame's sequence number.
+  /// - Unfragmented packets use a 1-slot latest-frame-wins overwrite queue and
+  ///   notify [onFrameDropped] when an older pending frame is superseded.
+  /// - Fragmented packets are queued in order (bounded FIFO) so sub-MTU chunks
+  ///   are decrypted and reassembled off the UI thread without tearing.
   void enqueueEncryptedFrame(Uint8List rawWirePacket, int seq) {
     if (_disposed) return;
 
@@ -379,11 +887,25 @@ class FrameDecryptIsolate {
     }
 
     final int nonceSeq = _extractNonceSeq(rawWirePacket);
+    final bool isFragmented = rawWirePacket.length >= kHeaderSize &&
+        (rawWirePacket[3] & ProtocolFlags.isFragmented) != 0;
+
     if (!_isBusy) {
       _isBusy = true;
       _inflightSeq = seq;
-      _inflightNonceSeq = nonceSeq;
-      _dispatchToWorker(rawWirePacket, seq);
+      _dispatchJob(rawWirePacket, seq, nonceSeq);
+      return;
+    }
+
+    if (isFragmented) {
+      if (_pendingFragments.length >= _maxPendingFragments) {
+        // Drop oldest stale fragment burst and ask host for a clean keyframe
+        final dropped = _pendingFragments.removeFirst();
+        _droppedSinceLastDelivery++;
+        onFrameDropped?.call(dropped.seq);
+        onFrameSyncRequested?.call(BinaryOpcode.frameSync);
+      }
+      _pendingFragments.add((raw: rawWirePacket, seq: seq, nonceSeq: nonceSeq));
       return;
     }
 
@@ -392,6 +914,7 @@ class FrameDecryptIsolate {
       _pendingPacket = rawWirePacket;
       _pendingSeq = seq;
       _pendingNonceSeq = nonceSeq;
+      _droppedSinceLastDelivery++;
       onFrameDropped?.call(droppedSeq);
     } else {
       _pendingPacket = rawWirePacket;
@@ -408,8 +931,12 @@ class FrameDecryptIsolate {
     _pendingPacket = null;
     _pendingSeq = null;
     _pendingNonceSeq = null;
+    _pendingFragments.clear();
     _inflightSeq = null;
-    _inflightNonceSeq = null;
+
+    unawaited(_localSyncSub?.cancel());
+    _localSyncSub = null;
+    _localReassembler.dispose();
 
     final SendPort? port = _workerSendPort;
     _workerSendPort = null;

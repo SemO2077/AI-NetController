@@ -88,7 +88,11 @@ void main() {
       final box = await Hive.openBox(kAppPrefsBoxName);
       final notifier = AppPreferencesNotifier(boxOverride: box);
 
-      await notifier.setTargetFps(120); // unsupported value -> default 60
+      await notifier.setTargetFps(120);
+      expect(notifier.state.targetFps, equals(120));
+      await notifier.setTargetFps(90);
+      expect(notifier.state.targetFps, equals(90));
+      await notifier.setTargetFps(240); // unsupported value -> default 60
       await notifier.setCustomScanPort(0); // invalid -> unchanged 8765
       await notifier.setCustomScanPort(70000); // invalid -> unchanged 8765
 

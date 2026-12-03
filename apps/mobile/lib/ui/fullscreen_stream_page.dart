@@ -69,7 +69,7 @@ class FullscreenStreamPage extends StatefulWidget {
     this.sharedSecret = '',
     this.useTls = false,
     this.certFingerprint,
-    this.targetFps = 30,
+    this.targetFps = 60,
     this.keepScreenAwake = true,
     this.initialInputMode = RemoteInputMode.touchscreen,
     this.autoLandscape = true,

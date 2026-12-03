@@ -632,11 +632,18 @@ void main() {
         expect(
           vpJson,
           equals({
+            'stream_enabled': true,
             'width': 1920,
             'height': 1080,
             'quality': 82,
             'fps': 60,
             'frame_ack': true,
+            'cap_v': 2,
+            'frame_envelope': true,
+            'dirty_rects': true,
+            'codecs': ['webp', 'jpeg'],
+            'chroma': 'auto',
+            'quality_mode': 'balanced',
           }),
         );
 
