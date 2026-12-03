@@ -26,6 +26,7 @@ Frames whose magic bytes do not equal `0xC5 0x71`, whose `length > 10 * 1024 * 1
 | `0x02` | `ENCRYPTED` | Payload encrypted and authenticated with ChaCha20-Poly1305 AEAD |
 | `0x04` | `IS_FRAGMENTED` | Sub-MTU / 64 KiB fragment chunk |
 | `0x08` | `IS_LAST_FRAGMENT` | Final fragment of a multi-part message |
+| `0x10` | `FLAG_FRAME_META` | Protocol v2 `OP_FRAME` carries an 18-byte `FrameEnvelope` header inside its plaintext payload (AEAD binds the exact 12-byte outer header as AAD) |
 
 ## 2. Canonical Opcode Registry
 
@@ -71,3 +72,74 @@ Commands submitted on `OP_SHELL` are parsed by [`agent/command_ast_firewall.py`]
 
 - **Blocked**: Destructive wipe/credential patterns are unconditionally rejected without an override prompt.
 - **Requires Confirmation (`OP_HITL`)**: Elevated or state-mutating operations generate an unpredictable `approval_id` and `challenge_nonce`. Standard remote profiles require an explicit `HMAC-SHA256` signed approval bound to the originating WebSocket session; `strict` host policy accepts local host-UI confirmation only.
+
+## 5. Streaming Protocol v2 Extensions (Adaptive Codecs, Dirty-Rects & Telemetry ACKs)
+
+Protocol v2 extends screen streaming without changing the outer 12-byte header or breaking legacy v1 clients. Legacy clients that omit `cap_v >= 2` and `frame_envelope: true` continue receiving raw JPEG frames (`flags & 0x10 == 0`).
+
+### 5.1 Capability Negotiation (`OP_VIEWPORT_RESIZE` `0x0A` & `OP_TELEMETRY` `0x02`)
+
+Clients advertise v2 capabilities via additive JSON fields in `OP_VIEWPORT_RESIZE (0x0A)`:
+
+| Field | Type / Range | Description |
+| :--- | :--- | :--- |
+| `stream_enabled` | `bool` | Enables or pauses live video streaming for this session |
+| `width`, `height` | `int` (`160..7680` × `90..4320`) | Requested target stream dimensions (snapshot-only requests must not overwrite live stream targets) |
+| `quality` | `int` (`10..100`) | Target encoder quality |
+| `fps` | `int` (`5..120`) | Target capture/stream frame rate |
+| `frame_ack` | `bool` | Enables `OP_FRAME_ACK` decode credit pacing |
+| `cap_v` | `int >= 2` | Protocol capability version |
+| `frame_envelope` | `bool` | Requests 18-byte `FrameEnvelope` frames (`flags & 0x10`) |
+| `dirty_rects` | `bool` | Enables `DIRTY_RECTS` tile-batch frames (`JPEG` / `WebP`) |
+| `codecs` | `list[str]` | Ordered client-supported codecs, e.g. `["h264", "webp", "jpeg"]` |
+| `chroma` | `"auto" \| "444" \| "420"` | Chroma subsampling preference (`"444"` for crisp text/UI) |
+| `quality_mode` | `"sharp" \| "balanced" \| "smooth"` | Client preference between sharp still-text encoding and smooth video motion |
+
+The host responds in `OP_TELEMETRY (0x02)` with an additive `"stream_caps"` object:
+
+```json
+{
+  "cap_v": 2,
+  "codecs": ["h264", "webp", "jpeg"],
+  "dirty_rects": true,
+  "max_fps": 120,
+  "max_width": 5120,
+  "max_height": 2160,
+  "capture_backend": "dxgi",
+  "hw_encoder": "mf_h264",
+  "active_codec": "h264",
+  "workstation_locked": false
+}
+```
+
+### 5.2 Frame Metadata Envelope (`OP_FRAME` `0x03`, `flags & 0x10 != 0`)
+
+When `FLAG_FRAME_META (0x10)` is set in the outer 12-byte header (and bound into the AEAD AAD), the plaintext `OP_FRAME` payload begins with an **18-byte big-endian `FrameEnvelope` (`!BBHHQHBB`)**:
+
+| Offset | Size | Field | Format | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `0` | `1` | `ver_codec` | `uint8` | `(1 << 4) \| codec_id` (`0=JPEG`, `1=WEBP`, `2=H264_ANNEXB`, `3=HEVC_ANNEXB`) |
+| `1` | `1` | `frame_flags` | `uint8` | `0x01=KEYFRAME`, `0x02=DIRTY_RECTS`, `0x04=CHROMA_444`, `0x08=SETTLING` |
+| `2` | `2` | `width` | `uint16 BE` | Logical frame width (`1..7680`) |
+| `4` | `2` | `height` | `uint16 BE` | Logical frame height (`1..4320`) |
+| `6` | `8` | `capture_ts_us` | `uint64 BE` | Host monotonic capture timestamp in microseconds |
+| `14` | `2` | `rect_count` | `uint16 BE` | `0` when `(frame_flags & 0x02) == 0`; `1..64` when `DIRTY_RECTS` |
+| `16` | `1` | `quality` | `uint8` | Encoder quality (`0..100`) |
+| `17` | `1` | `reserved` | `uint8` | Reserved (`0`) |
+
+- **Full-Frame / Video (`(frame_flags & 0x02) == 0`)**: Remaining bytes are raw `JPEG`, `WebP`, or `H.264/HEVC Annex-B` NALUs. All H.264 IDR keyframes (`frame_flags & 0x01`) MUST prepend `SPS (0x67)` + `PPS (0x68)` + `IDR (0x65)` using `00 00 00 01` Annex-B start codes.
+- **Dirty-Rect Tile Batch (`(frame_flags & 0x02) != 0`)**: Remaining bytes contain `rect_count` (`1..64`) sequential tile records, each starting with a **12-byte big-endian tile header (`!HHHHI`)**:
+  - `x` (`uint16 BE`), `y` (`uint16 BE`), `tile_w` (`uint16 BE`), `tile_h` (`uint16 BE`), `tile_len` (`uint32 BE`), followed immediately by `tile_len` encoded `JPEG` or `WebP` bytes.
+  - Strict bounds: `x + tile_w <= width`, `y + tile_h <= height`, `1 <= rect_count <= 64`, `tile_len > 0`, and exact total payload length match. Clients missing a prior base frame or encountering a dimension mismatch request `OP_FRAME_SYNC (0xED)`.
+
+### 5.3 Extended Decode Feedback (`OP_FRAME_ACK` `0x0E`)
+
+In addition to legacy 4-byte `!I` (`ack_seq`) and JSON `{"ack_seq": ...}`, v2 clients emit a **12-byte big-endian `!IIHH` payload** immediately upon frame decode completion (before vsync paint):
+
+| Offset | Size | Field | Format | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `0` | `4` | `ack_seq` | `uint32 BE` | Outer wire `seq` of the decoded `OP_FRAME` |
+| `4` | `4` | `decode_time_us` | `uint32 BE` | Client decode duration in microseconds |
+| `8` | `2` | `queue_depth` | `uint16 BE` | Pending client decode/render queue depth |
+| `10` | `2` | `dropped_delta` | `uint16 BE` | Frames dropped on client since previous ACK |
+
