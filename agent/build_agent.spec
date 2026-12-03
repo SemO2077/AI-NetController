@@ -17,10 +17,21 @@ block_cipher = None
 if not os.path.isfile(MANIFEST_PATH):
     raise FileNotFoundError(f"Missing required Windows manifest: {MANIFEST_PATH}")
 
+_SPEC_BINARIES = []
+for _tj_cand in (
+    os.path.join(SPEC_DIR, 'turbojpeg.dll'),
+    r'C:\libjpeg-turbo64\bin\turbojpeg.dll',
+    r'C:\libjpeg-turbo\bin\turbojpeg.dll',
+    os.path.join(os.environ.get('PROGRAMFILES', r'C:\Program Files'), 'libjpeg-turbo', 'bin', 'turbojpeg.dll'),
+):
+    if os.path.isfile(_tj_cand):
+        _SPEC_BINARIES.append((_tj_cand, '.'))
+        break
+
 a = Analysis(
     [os.path.join(SPEC_DIR, 'agent_daemon.py')],
     pathex=[SPEC_DIR, os.path.dirname(SPEC_DIR)],
-    binaries=[],
+    binaries=_SPEC_BINARIES,
     datas=[
         (os.path.join(SPEC_DIR, '__init__.py'), '.'),
         (os.path.join(SPEC_DIR, 'crypto_vault.py'), '.'),
@@ -37,6 +48,10 @@ a = Analysis(
         (os.path.join(SPEC_DIR, 'host_file_writer.py'), '.'),
         (os.path.join(SPEC_DIR, 'network_fuzzer_shield.py'), '.'),
         (os.path.join(SPEC_DIR, 'ai_host_companion.py'), '.'),
+        (os.path.join(SPEC_DIR, 'protocol_v2.py'), '.'),
+        (os.path.join(SPEC_DIR, 'stream_abr.py'), '.'),
+        (os.path.join(SPEC_DIR, 'dxgi_capture.py'), '.'),
+        (os.path.join(SPEC_DIR, 'hw_video_encoder.py'), '.'),
         (os.path.join(SPEC_DIR, 'app_manifest.xml'), '.'),
         (os.path.join(SPEC_DIR, 'icon.ico'), '.'),
         (os.path.join(SPEC_DIR, 'icon.png'), '.'),
@@ -74,6 +89,14 @@ a = Analysis(
         'agent.network_fuzzer_shield',
         'ai_host_companion',
         'agent.ai_host_companion',
+        'protocol_v2',
+        'agent.protocol_v2',
+        'stream_abr',
+        'agent.stream_abr',
+        'dxgi_capture',
+        'agent.dxgi_capture',
+        'hw_video_encoder',
+        'agent.hw_video_encoder',
         'tkinter',
         'tkinter.ttk',
         'tkinter.messagebox',
