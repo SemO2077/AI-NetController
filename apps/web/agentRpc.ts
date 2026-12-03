@@ -45,6 +45,7 @@ export interface AgentRpcSessionCallbacks<T> {
   targetHost: string;
   port?: number;
   secret: string;
+  useTls?: boolean;
   timeoutMs: number;
   probeTimeoutMs?: number;
   closeReason?: string;
@@ -93,6 +94,8 @@ export async function runEncryptedAgentRpc<T>(opts: AgentRpcSessionCallbacks<T>)
     let vault: WebCryptoVault | null = null;
     let vaultReady = false;
     let readyCallbackFired = false;
+    let currentScheme: 'ws' | 'wss' = opts.useTls === true ? 'wss' : 'ws';
+    let tlsFallbackAttempted = opts.useTls !== undefined;
 
     const finish = (result: T) => {
       if (settled) return;
@@ -152,17 +155,32 @@ export async function runEncryptedAgentRpc<T>(opts: AgentRpcSessionCallbacks<T>)
       finish(opts.onTimeout(wsHost, safePort));
     }, opts.timeoutMs);
 
-    try {
-      ws = new WebSocket(`ws://${wsHost}:${safePort}`);
-      ws.binaryType = 'arraybuffer';
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'WebSocket connection initialization failed';
-      finish(opts.onError(msg));
-      return;
-    }
+    const openSocket = (scheme: 'ws' | 'wss') => {
+      currentScheme = scheme;
+      authenticated = false;
+      challengeResponded = false;
+      try {
+        vault?.close();
+      } catch {
+        // ignore
+      }
+      vault = null;
+      vaultReady = false;
+      readyCallbackFired = false;
 
-    ws.addEventListener('message', (ev) => {
-      if (settled) return;
+      let sock: WebSocket;
+      try {
+        sock = new WebSocket(`${scheme}://${wsHost}:${safePort}`);
+        sock.binaryType = 'arraybuffer';
+        ws = sock;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'WebSocket connection initialization failed';
+        finish(opts.onError(msg));
+        return;
+      }
+
+      sock.addEventListener('message', (ev) => {
+        if (settled || ws !== sock) return;
 
       if (ev.data instanceof ArrayBuffer || ArrayBuffer.isView(ev.data)) {
         const bytes =
@@ -282,18 +300,36 @@ export async function runEncryptedAgentRpc<T>(opts: AgentRpcSessionCallbacks<T>)
       finish(opts.onError('Rejected unauthenticated plaintext JSON frame (binary OP_AUTH + ECDH AEAD vault required)'));
     });
 
-    ws.addEventListener('error', () => {
-      finish(opts.onError(`Socket error contacting Host Agent at ${wsHost}:${safePort}`));
-    });
+      sock.addEventListener('error', () => {
+        if (settled || ws !== sock) return;
+        if (!authenticated && !tlsFallbackAttempted && currentScheme === 'ws') {
+          tlsFallbackAttempted = true;
+          try {
+            sock.close();
+          } catch {
+            // ignore
+          }
+          openSocket('wss');
+          return;
+        }
+        finish(opts.onError(`Socket error contacting Host Agent at ${currentScheme}://${wsHost}:${safePort}`));
+      });
 
-    ws.addEventListener('close', (ev) => {
-      if (!settled) {
+      sock.addEventListener('close', (ev) => {
+        if (settled || ws !== sock) return;
+        if (!authenticated && !tlsFallbackAttempted && currentScheme === 'ws') {
+          tlsFallbackAttempted = true;
+          openSocket('wss');
+          return;
+        }
         if (opts.onCloseBeforeFinish) {
           finish(opts.onCloseBeforeFinish(ev.code, ev.reason || ''));
         } else {
           finish(opts.onError(ev.reason || `Host Agent closed connection (code ${ev.code})`));
         }
-      }
-    });
+      });
+    };
+
+    openSocket(currentScheme);
   });
 }

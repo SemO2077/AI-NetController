@@ -7,7 +7,18 @@ import {
   RiskLevel,
 } from '../types';
 import { logStore } from '../store/logStore';
-import { publishScreenFrame, clearScreenFrames, useScreenStore } from '../store/screenStore';
+import {
+  publishScreenFrame,
+  publishScreenTiles,
+  publishScreenBitmap,
+  publishStreamStats,
+  publishStreamDimensions,
+  publishFirstFrameReady,
+  publishCodecCaps,
+  isScreenViewerActive,
+  clearScreenFrames,
+  useScreenStore,
+} from '../store/screenStore';
 import { useUIStore } from '../store/uiStore';
 import { triggerHapticFeedback } from '../services/hapticService';
 import {
@@ -62,6 +73,7 @@ export function useWorkerEngine({
   const [isVaultEncrypted, setIsVaultEncrypted] = useState(false);
 
   const workerRef = useRef<Worker | null>(null);
+  const snapshotResolversRef = useRef<Map<string, (buf: ArrayBuffer | null) => void>>(new Map());
   const lastThumbnailSyncRef = useRef<number>(0);
   const targetIdRef = useRef(targetId);
   const wsUrlRef = useRef(wsUrl);
@@ -228,17 +240,89 @@ export function useWorkerEngine({
 
         case 'SCREEN_FRAME': {
           if (buffer) {
-            // Deliver zero-overhead raw JPEG bytes directly to active canvas renderers at full FPS
-            publishScreenFrame(buffer);
-            // Update 1 FPS thumbnail store for secondary widgets (CommandTerminal) without 60Hz React churn
-            const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-            if (now - lastThumbnailSyncRef.current >= 1000 || !useScreenStore.getState().screenBase64) {
-              lastThumbnailSyncRef.current = now;
-              const blob = new Blob([buffer], { type: 'image/jpeg' });
-              const url = URL.createObjectURL(blob);
-              useScreenStore.getState().setScreenBase64(url);
+            const { seq, width, height, codec, mime } = e.data;
+            // Deliver raw JPEG/WebP bytes directly to fallback canvas renderers
+            publishScreenFrame(buffer, {
+              seq: Number(seq || 0),
+              width: Number(width || 0),
+              height: Number(height || 0),
+              codec: codec || 'jpeg',
+              mime: mime || 'image/jpeg',
+            });
+            // Skip 1 Hz Blob + React thumbnail churn while ScreenViewerModal is open
+            if (!isScreenViewerActive()) {
+              const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              if (now - lastThumbnailSyncRef.current >= 1000 || !useScreenStore.getState().screenBase64) {
+                lastThumbnailSyncRef.current = now;
+                const blob = new Blob([buffer], { type: mime || 'image/jpeg' });
+                const url = URL.createObjectURL(blob);
+                useScreenStore.getState().setScreenBase64(url);
+              }
+              if (seq) {
+                worker.postMessage({
+                  type: 'FRAME_ACK_MAIN',
+                  payload: { seq, decodeTimeUs: 0, queueDepth: 0, droppedDelta: 0, skipStatsCount: true },
+                });
+              }
             }
             setIsCapturingScreen((prev) => (prev ? false : prev));
+          }
+          break;
+        }
+
+        case 'SCREEN_FRAME_TILES': {
+          publishScreenTiles(e.data);
+          setIsCapturingScreen((prev) => (prev ? false : prev));
+          break;
+        }
+
+        case 'SCREEN_BITMAP': {
+          if (e.data.bitmap) {
+            publishScreenBitmap(e.data);
+            setIsCapturingScreen((prev) => (prev ? false : prev));
+          }
+          break;
+        }
+
+        case 'STREAM_STATS': {
+          if (e.data.stats) {
+            publishStreamStats(e.data.stats);
+          }
+          break;
+        }
+
+        case 'STREAM_DIMENSIONS': {
+          if (typeof e.data.width === 'number' && typeof e.data.height === 'number') {
+            publishStreamDimensions(e.data.width, e.data.height);
+          }
+          break;
+        }
+
+        case 'FIRST_FRAME_READY': {
+          publishFirstFrameReady(
+            Number(e.data.width || 0),
+            Number(e.data.height || 0),
+            e.data.codec || 'jpeg'
+          );
+          setIsCapturingScreen((prev) => (prev ? false : prev));
+          break;
+        }
+
+        case 'CODEC_CAPS': {
+          publishCodecCaps({
+            h264Supported: Boolean(e.data.h264Supported),
+            webpSupported: e.data.webpSupported !== false,
+            secureContext: Boolean(e.data.secureContext),
+          });
+          break;
+        }
+
+        case 'SNAPSHOT_RESULT': {
+          const reqId = String(e.data.reqId || '');
+          const resolver = snapshotResolversRef.current.get(reqId);
+          if (resolver) {
+            snapshotResolversRef.current.delete(reqId);
+            resolver((e.data.buffer as ArrayBuffer | null) ?? null);
           }
           break;
         }
@@ -376,7 +460,34 @@ export function useWorkerEngine({
       );
     };
 
+    const handleOnline = () => {
+      worker.postMessage({ type: 'NETWORK_ONLINE' });
+    };
+    const handleVisibilityOrFocus = () => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        worker.postMessage({ type: 'PAGE_VISIBLE' });
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnline);
+      window.addEventListener('focus', handleVisibilityOrFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    }
+
     return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline);
+        window.removeEventListener('focus', handleVisibilityOrFocus);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      }
+      for (const resolver of snapshotResolversRef.current.values()) {
+        resolver(null);
+      }
+      snapshotResolversRef.current.clear();
       worker.onmessage = null;
       worker.onerror = null;
       worker.onmessageerror = null;
@@ -737,6 +848,55 @@ export function useWorkerEngine({
     []
   );
 
+  const attachOffscreenCanvas = useCallback((canvas: OffscreenCanvas) => {
+    workerRef.current?.postMessage({ type: 'ATTACH_CANVAS', payload: { canvas } }, [canvas]);
+  }, []);
+
+  const detachOffscreenCanvas = useCallback(() => {
+    workerRef.current?.postMessage({ type: 'DETACH_CANVAS' });
+  }, []);
+
+  const sendFrameAckFromMain = useCallback(
+    (seq: number, decodeTimeUs: number, queueDepth: number, droppedDelta = 0) => {
+      workerRef.current?.postMessage({
+        type: 'FRAME_ACK_MAIN',
+        payload: { seq, decodeTimeUs, queueDepth, droppedDelta },
+      });
+    },
+    []
+  );
+
+  const sendBinaryInput = useCallback((bytes: Uint8Array): boolean => {
+    if (!isConnectedRef.current || !workerRef.current) {
+      return false;
+    }
+    const copy = bytes.slice().buffer;
+    workerRef.current.postMessage(
+      { type: 'SEND_OPCODE_BYTES', payload: { opcode: 0x08, buffer: copy } },
+      [copy]
+    );
+    return true;
+  }, []);
+
+  const captureOffscreenSnapshot = useCallback((quality = 0.92): Promise<ArrayBuffer | null> => {
+    const worker = workerRef.current;
+    if (!worker) return Promise.resolve(null);
+    const reqId = `snap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    return new Promise<ArrayBuffer | null>((resolve) => {
+      const timer = setTimeout(() => {
+        if (snapshotResolversRef.current.has(reqId)) {
+          snapshotResolversRef.current.delete(reqId);
+          resolve(null);
+        }
+      }, 2000);
+      snapshotResolversRef.current.set(reqId, (buf) => {
+        clearTimeout(timer);
+        resolve(buf);
+      });
+      worker.postMessage({ type: 'CAPTURE_SNAPSHOT', payload: { reqId, quality } });
+    });
+  }, []);
+
   const clearUnreachableAlert = useCallback(() => setUnreachableAlert(null), []);
   const clearSecurityAlert = useCallback(() => setSecurityAlert(null), []);
 
@@ -772,8 +932,13 @@ export function useWorkerEngine({
       disconnect,
       sendCommand,
       sendInputOpcode,
+      sendBinaryInput,
       resolveHitl,
       requestScreenRefresh,
+      attachOffscreenCanvas,
+      detachOffscreenCanvas,
+      sendFrameAckFromMain,
+      captureOffscreenSnapshot,
     }),
     [
       isConnected,
@@ -805,8 +970,13 @@ export function useWorkerEngine({
       disconnect,
       sendCommand,
       sendInputOpcode,
+      sendBinaryInput,
       resolveHitl,
       requestScreenRefresh,
+      attachOffscreenCanvas,
+      detachOffscreenCanvas,
+      sendFrameAckFromMain,
+      captureOffscreenSnapshot,
     ]
   );
 }

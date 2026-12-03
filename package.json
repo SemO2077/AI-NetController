@@ -30,7 +30,7 @@
     "preview": "vite preview --config apps/web/vite.config.ts apps/web",
     "clean": "node -e \"require('node:fs').rmSync('apps/web/dist', { recursive: true, force: true })\"",
     "lint": "tsc --noEmit -p apps/web/tsconfig.json",
-    "test": "tsx apps/web/src/tests/verifyPillars.ts && tsx apps/web/src/tests/stressTest.ts && tsx apps/web/src/tests/verifyCryptoAndSecurity.ts && tsx apps/web/src/tests/verifyAiCompanion.ts"
+    "test": "tsx apps/web/src/tests/verifyPillars.ts && tsx apps/web/src/tests/stressTest.ts && tsx apps/web/src/tests/verifyCryptoAndSecurity.ts && tsx apps/web/src/tests/verifyAiCompanion.ts && tsx apps/web/src/tests/verifyStreamingPipeline.ts"
   },
   "dependencies": {
     "@google/genai": "^3.3.0",

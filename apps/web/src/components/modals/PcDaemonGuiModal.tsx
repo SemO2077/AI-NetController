@@ -91,7 +91,7 @@ interface DaemonStateSnapshot {
   autoBanIntrusion?: boolean;
   subnetGeofenceOnly?: boolean;
   autoStartOnBoot?: boolean;
-  targetFps?: 60 | 30 | 15;
+  targetFps?: 120 | 60 | 30 | 15;
   setupCompleted?: boolean;
   securityProfile?: 'zero_trust' | 'balanced' | 'view_only';
   pairingPin?: string;
@@ -786,7 +786,7 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
                     {isBg ? 'Целеви стрийм FPS' : 'Stream Target FPS'}
                   </div>
                   <div className="flex items-center gap-1 mt-2">
-                    {([60, 30, 15] as const).map((fpsOpt) => (
+                    {([120, 60, 30, 15] as const).map((fpsOpt) => (
                       <button
                         key={fpsOpt}
                         type="button"

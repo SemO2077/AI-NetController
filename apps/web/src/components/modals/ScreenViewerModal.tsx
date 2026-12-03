@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   X,
   Maximize2,
@@ -36,9 +36,29 @@ import {
   EyeOff,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { HostDevice } from '../../types';
+import {
+  HostDevice,
+  StreamFpsOption,
+  StreamQualityMode,
+  StreamQualityPreset,
+  StreamStats,
+} from '../../types';
 import { ScreenAspectPreset, computeContainedScreenRect } from '../../utils/viewportScale';
-import { subscribeScreenFrames, getLatestScreenFrame } from '../../store/screenStore';
+import { packAbsMouseMove } from '../../utils/binaryFramer';
+import {
+  subscribeScreenFrames,
+  subscribeScreenTiles,
+  subscribeScreenBitmaps,
+  subscribeFirstFrameReady,
+  subscribeStreamDimensions,
+  subscribeStreamStats,
+  subscribeCodecCaps,
+  getLatestScreenFrame,
+  getLatestStreamStats,
+  getLatestCodecCaps,
+  setScreenViewerActive,
+  ScreenTilesPayload,
+} from '../../store/screenStore';
 import { useUIStore } from '../../store/uiStore';
 import { triggerHapticFeedback } from '../../services/hapticService';
 import { buildHostWsUri, getStoredAuthToken, pairHostWithPin } from '../../services/securityService';
@@ -60,7 +80,67 @@ export interface ScreenViewerModalProps {
   onOpenConnection?: () => void;
   onRefreshFrame?: (dimensions?: { width: number; height: number }, silent?: boolean) => void;
   onSendInputOpcode?: (opcode: number, payload: Record<string, any> | string) => boolean;
+  onSendBinaryInput?: (bytes: Uint8Array) => boolean;
+  onAttachOffscreenCanvas?: (canvas: OffscreenCanvas) => void;
+  onDetachOffscreenCanvas?: () => void;
+  onSendFrameAck?: (seq: number, decodeTimeUs: number, queueDepth: number, droppedDelta?: number) => void;
+  onCaptureOffscreenSnapshot?: (quality?: number) => Promise<ArrayBuffer | null>;
 }
+
+const QUALITY_PRESETS: Record<StreamQualityPreset, { label: string; maxW: number; maxH: number; q: number }> = {
+  '4k': { label: '4K', maxW: 3840, maxH: 2160, q: 90 },
+  '1440p': { label: '1440p', maxW: 2560, maxH: 1440, q: 88 },
+  '1080p': { label: '1080p', maxW: 1920, maxH: 1080, q: 85 },
+  '720p': { label: '720p', maxW: 1280, maxH: 720, q: 72 },
+  '480p': { label: '480p', maxW: 854, maxH: 480, q: 52 },
+};
+
+const StreamStatusHudPill = React.memo(function StreamStatusHudPill({
+  isBg,
+}: {
+  isBg: boolean;
+}) {
+  const [stats, setStats] = useState<StreamStats>(() => getLatestStreamStats());
+  useEffect(() => {
+    setStats(getLatestStreamStats());
+    return subscribeStreamStats(setStats);
+  }, []);
+
+  const codecLabel = stats.activeCodec !== 'none' ? stats.activeCodec.toUpperCase() : 'JPEG';
+  return (
+    <>
+      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border border-emerald-500/40 tabular-nums">
+        LIVE · {stats.presentedFps} FPS
+      </span>
+      <span
+        className="hidden lg:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold liquid-control-pill ink-secondary tabular-nums"
+        title={
+          isBg
+            ? `Кодек ${codecLabel} · Битрейт ${stats.bitrateMbps} Mbps · Декодиране ${stats.decodeMs}ms · Крипто ${stats.decryptMs}ms · p95 Джитър ${stats.p95JitterMs}ms · Изпуснати ${stats.droppedFrames}`
+            : `Codec ${codecLabel} · Bitrate ${stats.bitrateMbps} Mbps · Decode ${stats.decodeMs}ms · Decrypt ${stats.decryptMs}ms · p95 Jitter ${stats.p95JitterMs}ms · Dropped ${stats.droppedFrames}`
+        }
+      >
+        <span>{codecLabel}</span>
+        <span>·</span>
+        <span>{stats.bitrateMbps.toFixed(1)} Mbps</span>
+        <span>·</span>
+        <span>{stats.decodeMs.toFixed(1)}ms</span>
+        {stats.p95JitterMs > 0 && (
+          <>
+            <span>·</span>
+            <span>p95 {stats.p95JitterMs.toFixed(1)}ms</span>
+          </>
+        )}
+        {stats.droppedFrames > 0 && (
+          <>
+            <span>·</span>
+            <span className="text-amber-600 dark:text-amber-300">{stats.droppedFrames} drop</span>
+          </>
+        )}
+      </span>
+    </>
+  );
+});
 
 interface ClickRipple {
   id: number;
@@ -91,24 +171,34 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
   onConnectWs,
   onOpenConnection,
   onRefreshFrame,
-  onSendInputOpcode
+  onSendInputOpcode,
+  onSendBinaryInput,
+  onAttachOffscreenCanvas,
+  onDetachOffscreenCanvas,
+  onSendFrameAck,
+  onCaptureOffscreenSnapshot,
 }) => {
   const { language } = useTranslation();
   const isBg = language === 'bg';
   const selectedModel = useUIStore((s) => s.selectedModel);
 
-  const [quality, setQuality] = useState<'High' | 'Medium' | 'Low'>('High');
-  const [targetFps, setTargetFps] = useState<60 | 30 | 15>(60);
+  const [quality, setQuality] = useState<StreamQualityPreset>('1080p');
+  const [qualityMode, setQualityMode] = useState<StreamQualityMode>('balanced');
+  const [targetFps, setTargetFps] = useState<StreamFpsOption>(60);
   const [aspectPreset, setAspectPreset] = useState<ScreenAspectPreset>('fit');
   const [zoomFactor, setZoomFactor] = useState<number>(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [localCapturing, setLocalCapturing] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [isTabHidden, setIsTabHidden] = useState(
+    () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  );
+  const [codecCaps, setCodecCaps] = useState(() => getLatestCodecCaps());
+  const [canvasEpoch, setCanvasEpoch] = useState(0);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [streamResolution, setStreamResolution] = useState<{ width: number; height: number } | null>(null);
   const [streamTimedOut, setStreamTimedOut] = useState(false);
   const [hasFrame, setHasFrame] = useState(false);
-  const [liveFps, setLiveFps] = useState(0);
   const [inlinePin, setInlinePin] = useState('');
   const [isPairingInline, setIsPairingInline] = useState(false);
   const [inlinePairError, setInlinePairError] = useState<string | null>(null);
@@ -154,15 +244,33 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
   const canvasNatSizeRef = useRef<{ width: number; height: number }>({ width: 1920, height: 1080 });
   const hasFrameRef = useRef(false);
   const isPausedRef = useRef(isPaused);
-  const pendingFrameRef = useRef<ArrayBuffer | null>(null);
+  const isTabHiddenRef = useRef(isTabHidden);
+  const usingOffscreenRef = useRef(false);
+  const pendingFrameRef = useRef<{
+    buffer: ArrayBuffer;
+    seq: number;
+    mime: 'image/jpeg' | 'image/webp';
+  } | null>(null);
+  const pendingTilesQueueRef = useRef<ScreenTilesPayload[]>([]);
   const decodingRef = useRef(false);
+  const readyBitmapRef = useRef<ImageBitmap | null>(null);
   const rafIdRef = useRef<number | null>(null);
-  const frameCountRef = useRef(0);
   const onRefreshFrameRef = useRef(onRefreshFrame);
   const onSendInputOpcodeRef = useRef(onSendInputOpcode);
+  const onSendBinaryInputRef = useRef(onSendBinaryInput);
+  const onAttachOffscreenCanvasRef = useRef(onAttachOffscreenCanvas);
+  const onDetachOffscreenCanvasRef = useRef(onDetachOffscreenCanvas);
+  const onSendFrameAckRef = useRef(onSendFrameAck);
+  const onCaptureOffscreenSnapshotRef = useRef(onCaptureOffscreenSnapshot);
   onRefreshFrameRef.current = onRefreshFrame;
   onSendInputOpcodeRef.current = onSendInputOpcode;
+  onSendBinaryInputRef.current = onSendBinaryInput;
+  onAttachOffscreenCanvasRef.current = onAttachOffscreenCanvas;
+  onDetachOffscreenCanvasRef.current = onDetachOffscreenCanvas;
+  onSendFrameAckRef.current = onSendFrameAck;
+  onCaptureOffscreenSnapshotRef.current = onCaptureOffscreenSnapshot;
   isPausedRef.current = isPaused;
+  isTabHiddenRef.current = isTabHidden;
   const aiInputRef = useRef<HTMLInputElement>(null);
   const keyboardInputRef = useRef<HTMLInputElement>(null);
   const lastMouseMoveSentRef = useRef<number>(0);
@@ -688,23 +796,30 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
     if (!device || !isDeviceOnline || !isWsReady || isPaused) return;
     const { xPct, yPct } = computePointerPercentages(e.clientX, e.clientY);
 
+    const dispatchAbsMove = () => {
+      if (onSendBinaryInputRef.current?.(packAbsMouseMove(xPct / 100, yPct / 100))) {
+        return;
+      }
+      const { width: natW, height: natH } = getNativeScreenDimensions();
+      onSendInputOpcodeRef.current?.(0x08, {
+        type: 'mouse_move',
+        x: Math.round((xPct / 100) * natW),
+        y: Math.round((yPct / 100) * natH),
+      });
+    };
+
     if (pointerDownInfoRef.current) {
       const dx = Math.abs(e.clientX - pointerDownInfoRef.current.startX);
       const dy = Math.abs(e.clientY - pointerDownInfoRef.current.startY);
 
-      // If user drags finger more than 14px, cancel long-press right click and move cursor smoothly
+      // If user drags finger more than 14px, cancel long-press right click and move cursor smoothly at 60 Hz
       if (dx > 14 || dy > 14) {
         clearHoldTimer();
         updateCursorDom(xPct, yPct);
-        const now = Date.now();
-        if (onSendInputOpcode && now - lastMouseMoveSentRef.current >= 55) {
+        const now = performance.now();
+        if (now - lastMouseMoveSentRef.current >= 16) {
           lastMouseMoveSentRef.current = now;
-          const { width: natW, height: natH } = getNativeScreenDimensions();
-          onSendInputOpcode(0x08, {
-            type: 'mouse_move',
-            x: Math.round((xPct / 100) * natW),
-            y: Math.round((yPct / 100) * natH),
-          });
+          dispatchAbsMove();
         }
       }
       return;
@@ -712,15 +827,10 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
 
     if (e.pointerType === 'mouse' && hasFrame) {
       updateCursorDom(xPct, yPct);
-      const now = Date.now();
-      if (onSendInputOpcode && now - lastMouseMoveSentRef.current >= 75) {
+      const now = performance.now();
+      if (now - lastMouseMoveSentRef.current >= 16) {
         lastMouseMoveSentRef.current = now;
-        const { width: natW, height: natH } = getNativeScreenDimensions();
-        onSendInputOpcode(0x08, {
-          type: 'mouse_move',
-          x: Math.round((xPct / 100) * natW),
-          y: Math.round((yPct / 100) * natH),
-        });
+        dispatchAbsMove();
       }
     }
   };
@@ -797,195 +907,358 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
     };
   }, [isOpen, isFullscreen]);
 
-  // Zero-bufferbloat 60 FPS hardware canvas decoder (createImageBitmap + requestAnimationFrame)
+  // Track tab visibility and worker codec capabilities cleanly
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      setIsTabHidden(document.visibilityState === 'hidden');
+    };
+    onVisibilityChange();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    const unsubCaps = subscribeCodecCaps(setCodecCaps);
+    setCodecCaps(getLatestCodecCaps());
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      unsubCaps();
+    };
+  }, []);
+
+  // OffscreenCanvas worker rendering (preferred) + decoupled main-thread ImageBitmap double-buffer fallback
   useEffect(() => {
     if (!isOpen || !device || !isDeviceOnline || !isWsReady) {
+      setScreenViewerActive(false);
       hasFrameRef.current = false;
+      usingOffscreenRef.current = false;
       setHasFrame(false);
-      setLiveFps(0);
       setStreamResolution(null);
       setStreamTimedOut(false);
       return;
     }
 
+    setScreenViewerActive(true);
     let cancelled = false;
-    let activeBitmap: ImageBitmap | null = null;
     hasFrameRef.current = false;
     setHasFrame(false);
-    setLiveFps(0);
     setStreamTimedOut(false);
-    frameCountRef.current = 0;
     pendingFrameRef.current = null;
+    pendingTilesQueueRef.current.length = 0;
     decodingRef.current = false;
 
-    const paintBitmapToCanvas = (bitmap: ImageBitmap) => {
-      activeBitmap = bitmap;
+    const canvasEl = canvasRef.current;
+    const canOffscreen =
+      Boolean(canvasEl) &&
+      typeof HTMLCanvasElement !== 'undefined' &&
+      typeof HTMLCanvasElement.prototype.transferControlToOffscreen === 'function' &&
+      Boolean(onAttachOffscreenCanvasRef.current);
+
+    if (canOffscreen && canvasEl && onAttachOffscreenCanvasRef.current) {
+      try {
+        const offscreen = canvasEl.transferControlToOffscreen();
+        usingOffscreenRef.current = true;
+        onAttachOffscreenCanvasRef.current(offscreen);
+
+        const unsubFirst = subscribeFirstFrameReady(({ width, height }) => {
+          if (cancelled) return;
+          if (width > 0 && height > 0) {
+            canvasNatSizeRef.current = { width, height };
+            setStreamResolution((prev) =>
+              prev && prev.width === width && prev.height === height ? prev : { width, height }
+            );
+          }
+          if (!hasFrameRef.current) {
+            hasFrameRef.current = true;
+            setHasFrame(true);
+            setStreamTimedOut(false);
+          }
+        });
+
+        const unsubDims = subscribeStreamDimensions(({ width, height }) => {
+          if (cancelled || width <= 0 || height <= 0) return;
+          canvasNatSizeRef.current = { width, height };
+          setStreamResolution((prev) =>
+            prev && prev.width === width && prev.height === height ? prev : { width, height }
+          );
+          if (!hasFrameRef.current) {
+            hasFrameRef.current = true;
+            setHasFrame(true);
+            setStreamTimedOut(false);
+          }
+        });
+
+        return () => {
+          cancelled = true;
+          usingOffscreenRef.current = false;
+          setScreenViewerActive(false);
+          unsubFirst();
+          unsubDims();
+          onDetachOffscreenCanvasRef.current?.();
+          // Fresh DOM <canvas> on next open since transferControlToOffscreen() can only run once per element
+          setCanvasEpoch((c) => c + 1);
+        };
+      } catch {
+        usingOffscreenRef.current = false;
+      }
+    }
+
+    // Fallback: Main-thread decoupled ImageBitmap double-buffered rAF canvas render
+    usingOffscreenRef.current = false;
+    let fallbackBaseReady = false;
+    let fallbackDroppedDelta = 0;
+
+    const ensureFallbackCtx = (w: number, h: number): CanvasRenderingContext2D | null => {
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      if (canvasElForCtxRef.current !== canvas) {
+        canvasElForCtxRef.current = canvas;
+        canvasCtxRef.current = canvas.getContext('2d', { alpha: false, desynchronized: true } as any) as CanvasRenderingContext2D | null;
+      }
+      if (w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h)) {
+        canvas.width = w;
+        canvas.height = h;
+        canvasNatSizeRef.current = { width: w, height: h };
+        setStreamResolution((prev) =>
+          prev && prev.width === w && prev.height === h ? prev : { width: w, height: h }
+        );
+        if (canvasCtxRef.current) {
+          canvasCtxRef.current.imageSmoothingEnabled = true;
+          canvasCtxRef.current.imageSmoothingQuality = 'high';
+        }
+      }
+      return canvasCtxRef.current;
+    };
+
+    const scheduleBitmapPaint = (bitmap: ImageBitmap) => {
+      if (readyBitmapRef.current) {
+        try {
+          readyBitmapRef.current.close();
+        } catch {
+          // ignore
+        }
+        fallbackDroppedDelta++;
+      }
+      readyBitmapRef.current = bitmap;
+      if (rafIdRef.current !== null) return;
       rafIdRef.current = window.requestAnimationFrame(() => {
         rafIdRef.current = null;
-        const bmp = activeBitmap;
-        activeBitmap = null;
+        const bmp = readyBitmapRef.current;
+        readyBitmapRef.current = null;
+        if (!bmp) return;
         try {
-          if (cancelled || isPausedRef.current || !bmp) return;
-          const canvas = canvasRef.current;
-          if (canvas) {
-            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-              canvas.width = bmp.width;
-              canvas.height = bmp.height;
-              setStreamResolution((prev) =>
-                prev && prev.width === bmp.width && prev.height === bmp.height
-                  ? prev
-                  : { width: bmp.width, height: bmp.height }
-              );
-            }
-            canvasNatSizeRef.current = { width: bmp.width, height: bmp.height };
-            if (canvasElForCtxRef.current !== canvas) {
-              canvasElForCtxRef.current = canvas;
-              canvasCtxRef.current = canvas.getContext('2d', { alpha: false });
-            }
-            const ctx = canvasCtxRef.current;
-            if (ctx) {
-              ctx.drawImage(bmp, 0, 0);
-            }
+          if (cancelled || isPausedRef.current || isTabHiddenRef.current) return;
+          const ctx = ensureFallbackCtx(bmp.width, bmp.height);
+          if (ctx) {
+            ctx.drawImage(bmp, 0, 0);
+            fallbackBaseReady = true;
           }
-          frameCountRef.current += 1;
           if (!hasFrameRef.current) {
             hasFrameRef.current = true;
             setHasFrame(true);
             setStreamTimedOut(false);
           }
         } finally {
-          if (bmp) {
-            try {
-              bmp.close();
-            } catch {
-              // ignore
-            }
-          }
-          decodingRef.current = false;
-          if (!cancelled && !isPausedRef.current && pendingFrameRef.current) {
-            void pumpNextFrame();
+          try {
+            bmp.close();
+          } catch {
+            // ignore
           }
         }
       });
     };
 
-    const pumpNextFrame = async () => {
-      if (cancelled || decodingRef.current || isPausedRef.current) return;
-      const buf = pendingFrameRef.current;
-      if (!buf) return;
+    const pumpFallbackDecode = async () => {
+      if (cancelled || decodingRef.current || isPausedRef.current || isTabHiddenRef.current) return;
+
+      if (pendingTilesQueueRef.current.length > 0) {
+        const tileJob = pendingTilesQueueRef.current.shift()!;
+        const nat = canvasNatSizeRef.current;
+        if (!fallbackBaseReady || tileJob.width !== nat.width || tileJob.height !== nat.height) {
+          onSendFrameAckRef.current?.(tileJob.seq, 0, pendingTilesQueueRef.current.length, 1);
+          onSendInputOpcodeRef.current?.(0xed, {});
+          if (pendingTilesQueueRef.current.length > 0 || pendingFrameRef.current) {
+            void pumpFallbackDecode();
+          }
+          return;
+        }
+        decodingRef.current = true;
+        const t0 = performance.now();
+        try {
+          const bitmaps = await Promise.all(
+            tileJob.tiles.map((t) => createImageBitmap(new Blob([t.buffer], { type: tileJob.mime })))
+          );
+          const decodeUs = Math.round((performance.now() - t0) * 1000);
+          onSendFrameAckRef.current?.(tileJob.seq, decodeUs, pendingTilesQueueRef.current.length, fallbackDroppedDelta);
+          fallbackDroppedDelta = 0;
+
+          if (!cancelled && !isPausedRef.current && !isTabHiddenRef.current) {
+            const ctx = ensureFallbackCtx(tileJob.width, tileJob.height);
+            if (ctx) {
+              for (let i = 0; i < bitmaps.length; i++) {
+                const tile = tileJob.tiles[i];
+                ctx.drawImage(bitmaps[i], tile.x, tile.y, tile.width, tile.height);
+              }
+            }
+          }
+          for (const b of bitmaps) {
+            try {
+              b.close();
+            } catch {
+              // ignore
+            }
+          }
+        } catch {
+          onSendInputOpcodeRef.current?.(0xed, {});
+        } finally {
+          decodingRef.current = false;
+          if (!cancelled && !isPausedRef.current && !isTabHiddenRef.current) {
+            if (pendingFrameRef.current || pendingTilesQueueRef.current.length > 0) {
+              void pumpFallbackDecode();
+            }
+          }
+        }
+        return;
+      }
+
+      const item = pendingFrameRef.current;
+      if (!item) return;
       pendingFrameRef.current = null;
       decodingRef.current = true;
+      const t0 = performance.now();
 
       try {
-        const blob = new Blob([buf], { type: 'image/jpeg' });
+        const blob = new Blob([item.buffer], { type: item.mime });
         if (typeof createImageBitmap === 'function') {
           const bitmap = await createImageBitmap(blob);
-          if (cancelled || isPausedRef.current) {
+          const decodeUs = Math.round((performance.now() - t0) * 1000);
+          const qDepth = pendingFrameRef.current ? 1 : 0;
+          if (item.seq > 0) {
+            onSendFrameAckRef.current?.(item.seq, decodeUs, qDepth, fallbackDroppedDelta);
+            fallbackDroppedDelta = 0;
+          }
+          decodingRef.current = false;
+          if (cancelled || isPausedRef.current || isTabHiddenRef.current) {
             try {
               bitmap.close();
             } catch {
               // ignore
             }
-            decodingRef.current = false;
             return;
           }
-          paintBitmapToCanvas(bitmap);
+          scheduleBitmapPaint(bitmap);
+          if (pendingFrameRef.current || pendingTilesQueueRef.current.length > 0) {
+            void pumpFallbackDecode();
+          }
           return;
         }
 
-        // Fallback decoder if createImageBitmap is unavailable
+        // Legacy Image element fallback
         const url = URL.createObjectURL(blob);
         const img = new Image();
         img.onload = () => {
           URL.revokeObjectURL(url);
-          if (cancelled || isPausedRef.current) {
-            decodingRef.current = false;
-            return;
+          const decodeUs = Math.round((performance.now() - t0) * 1000);
+          if (item.seq > 0) {
+            onSendFrameAckRef.current?.(item.seq, decodeUs, pendingFrameRef.current ? 1 : 0, fallbackDroppedDelta);
+            fallbackDroppedDelta = 0;
           }
-          rafIdRef.current = window.requestAnimationFrame(() => {
-            rafIdRef.current = null;
-            try {
-              const canvas = canvasRef.current;
-              if (canvas) {
-                const nw = img.naturalWidth || 1920;
-                const nh = img.naturalHeight || 1080;
-                if (canvas.width !== nw || canvas.height !== nh) {
-                  canvas.width = nw;
-                  canvas.height = nh;
-                  setStreamResolution((prev) =>
-                    prev && prev.width === nw && prev.height === nh
-                      ? prev
-                      : { width: nw, height: nh }
-                  );
-                }
-                canvasNatSizeRef.current = { width: nw, height: nh };
-                const ctx = canvas.getContext('2d', { alpha: false });
-                ctx?.drawImage(img, 0, 0);
-              }
-              frameCountRef.current += 1;
-              if (!hasFrameRef.current) {
-                hasFrameRef.current = true;
-                setHasFrame(true);
-                setStreamTimedOut(false);
-              }
-            } finally {
-              decodingRef.current = false;
-              if (!cancelled && !isPausedRef.current && pendingFrameRef.current) {
-                void pumpNextFrame();
-              }
+          decodingRef.current = false;
+          if (!cancelled && !isPausedRef.current && !isTabHiddenRef.current) {
+            const nw = img.naturalWidth || 1920;
+            const nh = img.naturalHeight || 1080;
+            const ctx = ensureFallbackCtx(nw, nh);
+            if (ctx) {
+              ctx.drawImage(img, 0, 0);
+              fallbackBaseReady = true;
             }
-          });
+            if (!hasFrameRef.current) {
+              hasFrameRef.current = true;
+              setHasFrame(true);
+              setStreamTimedOut(false);
+            }
+            if (pendingFrameRef.current || pendingTilesQueueRef.current.length > 0) {
+              void pumpFallbackDecode();
+            }
+          }
         };
         img.onerror = () => {
           URL.revokeObjectURL(url);
           decodingRef.current = false;
           if (!cancelled && !isPausedRef.current && pendingFrameRef.current) {
-            void pumpNextFrame();
+            void pumpFallbackDecode();
           }
         };
         img.src = url;
       } catch {
         decodingRef.current = false;
         if (!cancelled && !isPausedRef.current && pendingFrameRef.current) {
-          void pumpNextFrame();
+          void pumpFallbackDecode();
         }
       }
     };
 
-    const unsubscribe = subscribeScreenFrames((bytes) => {
-      if (cancelled || isPausedRef.current) return;
-      pendingFrameRef.current = bytes;
-      void pumpNextFrame();
+    const unsubFrames = subscribeScreenFrames((bytes, meta) => {
+      if (cancelled || isPausedRef.current || isTabHiddenRef.current) return;
+      if (pendingFrameRef.current) {
+        fallbackDroppedDelta++;
+      }
+      pendingTilesQueueRef.current.length = 0;
+      pendingFrameRef.current = {
+        buffer: bytes,
+        seq: meta?.seq ?? 0,
+        mime: meta?.mime ?? 'image/jpeg',
+      };
+      void pumpFallbackDecode();
+    });
+
+    const unsubTiles = subscribeScreenTiles((tilePayload) => {
+      if (cancelled || isPausedRef.current || isTabHiddenRef.current) return;
+      if (pendingTilesQueueRef.current.length >= 3) {
+        fallbackDroppedDelta += pendingTilesQueueRef.current.length + 1;
+        pendingTilesQueueRef.current.length = 0;
+        onSendInputOpcodeRef.current?.(0xed, {});
+        return;
+      }
+      pendingTilesQueueRef.current.push(tilePayload);
+      void pumpFallbackDecode();
+    });
+
+    const unsubBitmaps = subscribeScreenBitmaps(({ bitmap }) => {
+      if (cancelled || isPausedRef.current || isTabHiddenRef.current) {
+        try {
+          bitmap.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      scheduleBitmapPaint(bitmap);
     });
 
     const initialBuf = getLatestScreenFrame();
-    if (initialBuf && !isPausedRef.current) {
-      pendingFrameRef.current = initialBuf;
-      void pumpNextFrame();
+    if (initialBuf && !isPausedRef.current && !isTabHiddenRef.current) {
+      pendingFrameRef.current = { buffer: initialBuf, seq: 0, mime: 'image/jpeg' };
+      void pumpFallbackDecode();
     }
-
-    const fpsTimer = window.setInterval(() => {
-      setLiveFps(frameCountRef.current);
-      frameCountRef.current = 0;
-    }, 1000);
 
     return () => {
       cancelled = true;
-      unsubscribe();
-      window.clearInterval(fpsTimer);
+      setScreenViewerActive(false);
+      unsubFrames();
+      unsubTiles();
+      unsubBitmaps();
       if (rafIdRef.current !== null) {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
-      if (activeBitmap) {
+      if (readyBitmapRef.current) {
         try {
-          activeBitmap.close();
+          readyBitmapRef.current.close();
         } catch {
           // ignore
         }
-        activeBitmap = null;
+        readyBitmapRef.current = null;
       }
       pendingFrameRef.current = null;
+      pendingTilesQueueRef.current.length = 0;
       decodingRef.current = false;
     };
   }, [isOpen, device?.id, isDeviceOnline, isWsReady]);
@@ -1004,56 +1277,130 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
     clearHoldTimer();
   }, [device?.id, isOpen, clearHoldTimer]);
 
-  // Trigger initial push-stream sync, display enumeration, and single 2.5s recovery keyframe request
+  const buildViewportNegotiationPayload = useCallback(() => {
+    const preset = QUALITY_PRESETS[quality];
+    const activeDisp =
+      availableDisplays.find((d) => (d.index ?? d.id) === activeDisplayIndex) || availableDisplays[0];
+    const srcW = activeDisp?.width || canvasNatSizeRef.current.width || 1920;
+    const srcH = activeDisp?.height || canvasNatSizeRef.current.height || 1080;
+    const srcAspect = srcW > 0 && srcH > 0 ? srcW / srcH : 16 / 9;
+
+    // Preserve host monitor aspect ratio within the selected preset ceiling,
+    // and boost resolution on HiDPI (dpr <= 3) + zoom instead of clamping to non-fullscreen modal CSS box.
+    const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 3);
+    const stageBoostW = stageSize.width > 0 ? Math.round(stageSize.width * dpr * zoomFactor) : 0;
+    const zoomTargetW = Math.round(preset.maxW * (zoomFactor > 1 ? Math.min(zoomFactor, 2) : 1));
+    const maxAllowedW = Math.min(3840, Math.max(preset.maxW, zoomTargetW, Math.min(stageBoostW, 3840)));
+    const maxAllowedH = Math.min(2160, Math.round(maxAllowedW / Math.max(0.25, srcAspect)));
+
+    let targetW = maxAllowedW;
+    let targetH = Math.round(targetW / srcAspect);
+    if (targetH > maxAllowedH) {
+      targetH = maxAllowedH;
+      targetW = Math.round(targetH * srcAspect);
+    }
+    targetW = Math.max(320, Math.min(3840, targetW & ~1));
+    targetH = Math.max(180, Math.min(2160, targetH & ~1));
+
+    const effectiveQuality =
+      qualityMode === 'sharp'
+        ? Math.min(95, preset.q + 4)
+        : qualityMode === 'smooth'
+        ? Math.max(45, preset.q - 6)
+        : preset.q;
+
+    const codecs = codecCaps.h264Supported ? ['h264', 'webp', 'jpeg'] : ['webp', 'jpeg'];
+    const chroma = qualityMode === 'sharp' ? '444' : qualityMode === 'smooth' ? '420' : 'auto';
+
+    return {
+      stream_enabled: true,
+      width: targetW,
+      height: targetH,
+      quality: effectiveQuality,
+      fps: targetFps,
+      frame_ack: true,
+      cap_v: 2,
+      frame_envelope: true,
+      dirty_rects: true,
+      codecs,
+      chroma,
+      quality_mode: qualityMode,
+    };
+  }, [quality, qualityMode, targetFps, zoomFactor, stageSize.width, availableDisplays, activeDisplayIndex, codecCaps.h264Supported]);
+
+  const streamWasActiveRef = useRef(false);
+  const buildViewportPayloadRef = useRef(buildViewportNegotiationPayload);
+  buildViewportPayloadRef.current = buildViewportNegotiationPayload;
+
+  // Unified stream lifecycle: merged initial 0x0A (stream_enabled + v2 caps + dims) & clean pause on hidden/unmount
   useEffect(() => {
-    if (!isOpen || !device || !isDeviceOnline || !isWsReady) return;
-    onSendInputOpcodeRef.current?.(0x0a, { stream_enabled: !isPaused });
-    if (!isPaused) {
+    const canStream = Boolean(isOpen && device && isDeviceOnline && isWsReady && !isPaused && !isTabHidden);
+    if (!canStream) {
+      if (streamWasActiveRef.current) {
+        streamWasActiveRef.current = false;
+        onSendInputOpcodeRef.current?.(0x0a, { stream_enabled: false });
+      }
+      return;
+    }
+
+    const wasActive = streamWasActiveRef.current;
+    streamWasActiveRef.current = true;
+
+    if (!wasActive) {
+      // Immediate merged negotiation on open/resume (eliminates 180ms low-res startup flash)
+      onSendInputOpcodeRef.current?.(0x0a, buildViewportPayloadRef.current());
+      onSendInputOpcodeRef.current?.(0x0d, {});
       onRefreshFrameRef.current?.(undefined, true);
     }
-    onSendInputOpcodeRef.current?.(0x0d, {});
+
     const recoveryTimer = window.setTimeout(() => {
-      if (!hasFrameRef.current && !isPausedRef.current) {
+      if (!hasFrameRef.current && !isPausedRef.current && !isTabHiddenRef.current) {
         onRefreshFrameRef.current?.(undefined, true);
       }
     }, 2500);
-    return () => window.clearTimeout(recoveryTimer);
-  }, [isOpen, device?.id, isDeviceOnline, isWsReady, isPaused]);
 
-  // Stop the remote host's 60 FPS video capture stream immediately when closing or unmounting
+    return () => {
+      window.clearTimeout(recoveryTimer);
+    };
+  }, [isOpen, device?.id, isDeviceOnline, isWsReady, isPaused, isTabHidden]);
+
+  // Stop the remote host's stream immediately on modal close, host switch, or unmount
   useEffect(() => {
     if (!isOpen || !device || !isDeviceOnline || !isWsReady) return;
     return () => {
+      streamWasActiveRef.current = false;
       onSendInputOpcodeRef.current?.(0x0a, { stream_enabled: false });
     };
   }, [isOpen, device?.id, isDeviceOnline, isWsReady]);
 
-  // Negotiate optimal viewport dimensions, quality & target FPS with 180ms debounce
+  // Debounced renegotiation when user changes quality preset, quality mode, FPS, zoom, or display while streaming
   useEffect(() => {
-    if (!isOpen || !device || !isDeviceOnline || !isWsReady) return;
-    if (stageSize.width <= 0 || stageSize.height <= 0) return;
-
-    const qualityMap: Record<'High' | 'Medium' | 'Low', { maxW: number; maxH: number; q: number }> = {
-      High: { maxW: 1920, maxH: 1080, q: 82 },
-      Medium: { maxW: 1280, maxH: 720, q: 65 },
-      Low: { maxW: 854, maxH: 480, q: 45 },
-    };
-    const preset = qualityMap[quality];
-    const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
-    const width = Math.max(320, Math.min(preset.maxW, Math.round(stageSize.width * dpr)));
-    const height = Math.max(180, Math.min(preset.maxH, Math.round(stageSize.height * dpr)));
+    if (!isOpen || !device || !isDeviceOnline || !isWsReady || isPaused || isTabHidden) return;
+    if (!streamWasActiveRef.current) return;
 
     const timer = window.setTimeout(() => {
-      onSendInputOpcodeRef.current?.(0x0a, {
-        width,
-        height,
-        quality: preset.q,
-        fps: targetFps,
-      });
-    }, 180);
+      onSendInputOpcodeRef.current?.(0x0a, buildViewportNegotiationPayload());
+    }, 150);
 
     return () => window.clearTimeout(timer);
-  }, [isOpen, device?.id, isDeviceOnline, isWsReady, stageSize.width, stageSize.height, quality, targetFps]);
+  }, [isOpen, device?.id, isDeviceOnline, isWsReady, isPaused, isTabHidden, buildViewportNegotiationPayload]);
+
+  // Mid-stream 1.5s stall watchdog -> triggers OP_FRAME_SYNC recovery cleanly (5s cooldown until next frame)
+  useEffect(() => {
+    if (!isOpen || !device || !isDeviceOnline || !isWsReady || isPaused || isTabHidden) return;
+    let lastAutoSyncAt = 0;
+    const watchdog = window.setInterval(() => {
+      if (!hasFrameRef.current || isPausedRef.current || isTabHiddenRef.current) return;
+      const stats = getLatestStreamStats();
+      if (stats.lastFrameAtMs <= 0) return;
+      const now = Date.now();
+      if (now - stats.lastFrameAtMs >= 1500 && now - lastAutoSyncAt >= 5000) {
+        lastAutoSyncAt = now;
+        onRefreshFrameRef.current?.(undefined, true);
+      }
+    }, 500);
+    return () => window.clearInterval(watchdog);
+  }, [isOpen, device?.id, isDeviceOnline, isWsReady, isPaused, isTabHidden]);
 
   // Avoid infinite spinner if WebSocket is connected but no JPEG frame arrives within 10s
   useEffect(() => {
@@ -1151,7 +1498,7 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, isFullscreen, contextMenu, inputMode, isBg, onClose, showFeedback]);
 
-  const handleCapture = () => {
+  const handleCapture = async () => {
     const canvas = canvasRef.current;
     if (!device || !hasFrame || !canvas || canvas.width <= 0 || canvas.height <= 0) return;
     const safeName = (device.name || device.id || 'host').replace(/\s+/g, '_');
@@ -1160,13 +1507,31 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
     setLocalCapturing(true);
 
     try {
-      const snapshotHref = canvas.toDataURL('image/jpeg', 0.92);
+      let snapshotHref = '';
+      let revokeAfter = false;
+      if (usingOffscreenRef.current && onCaptureOffscreenSnapshotRef.current) {
+        const snapBuf = await onCaptureOffscreenSnapshotRef.current(0.92);
+        if (snapBuf && snapBuf.byteLength > 0) {
+          snapshotHref = URL.createObjectURL(new Blob([snapBuf], { type: 'image/jpeg' }));
+          revokeAfter = true;
+        }
+      } else {
+        snapshotHref = canvas.toDataURL('image/jpeg', 0.92);
+      }
+
+      if (!snapshotHref) {
+        throw new Error('Empty snapshot');
+      }
+
       const a = document.createElement('a');
       a.href = snapshotHref;
       a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
+      if (revokeAfter) {
+        window.setTimeout(() => URL.revokeObjectURL(snapshotHref), 1000);
+      }
       showFeedback(isBg ? `Снимката е запазена (${filename})` : `Screenshot saved (${filename})`);
     } catch {
       showFeedback(isBg ? 'Грешка при запазване на снимката' : 'Failed to export screenshot');
@@ -1184,7 +1549,8 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
   };
 
   // Common PC Quick Actions
-  const commonQuickActions = [
+  const commonQuickActions = useMemo(
+    () => [
     {
       id: 'taskmgr',
       label: isBg ? 'Диспечер на задачи' : 'Task Manager',
@@ -1371,7 +1737,7 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
         );
       }
     }
-  ];
+  ], [device?.os, dispatchPcAction, isBg]);
 
   const aiSuggestions = isBg
     ? [
@@ -1404,7 +1770,9 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
               onClose();
             }
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center backdrop-blur-md p-2 sm:p-4 modal-backdrop-scrim"
+          className={`fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 modal-backdrop-scrim ${
+            isFullscreen ? '' : 'backdrop-blur-md'
+          }`}
         >
         <motion.div
           role="dialog"
@@ -1442,9 +1810,7 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                       {isBg ? 'ПАУЗА' : 'PAUSED'}
                     </span>
                   ) : hasFrame ? (
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border border-emerald-500/40 tabular-nums">
-                      LIVE · {liveFps} FPS
-                    </span>
+                    <StreamStatusHudPill isBg={isBg} />
                   ) : !isWsReady ? (
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/45">
                       {isBg ? 'НЕ Е СВЪРЗАН' : 'WS DISCONNECTED'}
@@ -1573,13 +1939,15 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
             <div
               className="flex items-center gap-0.5 liquid-terminal-entry border border-[var(--surface-border-subtle)] rounded-full p-0.5 shrink-0"
               role="group"
-              aria-label={isBg ? 'Качество на потока' : 'Stream quality'}
+              aria-label={isBg ? 'Резолюция на потока' : 'Stream resolution'}
             >
               {(
                 [
-                  { id: 'High', label: '1080p' },
-                  { id: 'Medium', label: '720p' },
-                  { id: 'Low', label: '480p' },
+                  { id: '4k', label: '4K' },
+                  { id: '1440p', label: '1440p' },
+                  { id: '1080p', label: '1080p' },
+                  { id: '720p', label: '720p' },
+                  { id: '480p', label: '480p' },
                 ] as const
               ).map((q) => (
                 <button
@@ -1614,9 +1982,44 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
             <div
               className="flex items-center gap-0.5 liquid-terminal-entry border border-[var(--surface-border-subtle)] rounded-full p-0.5 shrink-0"
               role="group"
+              aria-label={isBg ? 'Режим на картината' : 'Picture mode'}
+            >
+              {(
+                [
+                  { id: 'sharp', label: isBg ? 'Остър 4:4:4' : 'Sharp Text' },
+                  { id: 'balanced', label: isBg ? 'Баланс' : 'Balanced' },
+                  { id: 'smooth', label: isBg ? 'Плавен' : 'Smooth' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    triggerHapticFeedback('selection');
+                    setQualityMode(m.id);
+                    if (isDeviceOnline) {
+                      showFeedback(
+                        isBg ? `Режим: ${m.label}` : `Picture mode: ${m.label}`
+                      );
+                    }
+                  }}
+                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
+                    qualityMode === m.id
+                      ? 'liquid-hero-btn preserve-white'
+                      : 'ink-secondary hover:ink-primary'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            <div
+              className="flex items-center gap-0.5 liquid-terminal-entry border border-[var(--surface-border-subtle)] rounded-full p-0.5 shrink-0"
+              role="group"
               aria-label={isBg ? 'Целева честота (FPS)' : 'Target frame rate'}
             >
-              {([60, 30, 15] as const).map((fpsOpt) => (
+              {([120, 60, 30, 15] as const).map((fpsOpt) => (
                 <button
                   key={fpsOpt}
                   type="button"
@@ -1865,9 +2268,13 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                   </div>
                 ) : (
                   (() => {
+                    const sourceAspect =
+                      canvasNatSizeRef.current.width > 0 && canvasNatSizeRef.current.height > 0
+                        ? canvasNatSizeRef.current.width / canvasNatSizeRef.current.height
+                        : undefined;
                     const fittedRect =
                       stageSize.width > 0 && stageSize.height > 0 && aspectPreset !== 'fit'
-                        ? computeContainedScreenRect(stageSize.width, stageSize.height, aspectPreset, 1)
+                        ? computeContainedScreenRect(stageSize.width, stageSize.height, aspectPreset, 1, sourceAspect)
                         : null;
                     return (
                       <div
@@ -1884,6 +2291,7 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                           }}
                         >
                           <canvas
+                            key={canvasEpoch}
                             ref={canvasRef}
                             className={`pointer-events-none transition-opacity duration-150 ${
                               aspectPreset === 'fill'
@@ -2434,9 +2842,12 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
+                      onClick={async () => {
                         triggerHapticFeedback('medium');
-                        const rawFrame = getLatestScreenFrame();
+                        let rawFrame = getLatestScreenFrame();
+                        if ((!rawFrame || rawFrame.byteLength === 0) && usingOffscreenRef.current && onCaptureOffscreenSnapshotRef.current) {
+                          rawFrame = await onCaptureOffscreenSnapshotRef.current(0.85);
+                        }
                         let base64 = '';
                         if (rawFrame && rawFrame.byteLength > 0) {
                           const bytes = new Uint8Array(rawFrame);

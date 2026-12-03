@@ -99,14 +99,19 @@ export function computeContainedScreenRect(
   containerWidth: number,
   containerHeight: number,
   preset: ScreenAspectPreset,
-  zoom: number = 1
+  zoom: number = 1,
+  sourceAspect?: number
 ): { width: number; height: number; targetAspect: number; resolutionLabel: string } {
   const safeW = Number.isFinite(containerWidth) && containerWidth > 0 ? containerWidth : 800;
   const safeH = Number.isFinite(containerHeight) && containerHeight > 0 ? containerHeight : 450;
   const safeZoom = Number.isFinite(zoom) ? Math.min(3, Math.max(0.5, zoom)) : 1;
+  const effectiveFitAspect =
+    typeof sourceAspect === 'number' && Number.isFinite(sourceAspect) && sourceAspect > 0.1
+      ? sourceAspect
+      : 16 / 9;
 
   const presetMap: Record<ScreenAspectPreset, { aspect: number; label: string }> = {
-    fit: { aspect: 16 / 9, label: '1920×1080 (16:9)' },
+    fit: { aspect: effectiveFitAspect, label: 'Auto Fit' },
     fill: { aspect: safeW / Math.max(1, safeH), label: 'Adaptive Fill' },
     '16:9': { aspect: 16 / 9, label: '1920×1080 (16:9)' },
     '16:10': { aspect: 16 / 10, label: '2560×1600 (16:10)' },

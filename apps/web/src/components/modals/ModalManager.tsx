@@ -87,6 +87,11 @@ interface ModalManagerProps {
   onSelectTarget?: (targetId: string) => void;
   onViewScreen?: (host: HostDevice) => void;
   onSendInputOpcode?: (opcode: number, payload: Record<string, unknown> | string) => boolean;
+  onSendBinaryInput?: (bytes: Uint8Array) => boolean;
+  onAttachOffscreenCanvas?: (canvas: OffscreenCanvas) => void;
+  onDetachOffscreenCanvas?: () => void;
+  onSendFrameAck?: (seq: number, decodeTimeUs: number, queueDepth: number, droppedDelta?: number) => void;
+  onCaptureOffscreenSnapshot?: (quality?: number) => Promise<ArrayBuffer | null>;
   onRescanMdns?: () => void;
   onToast?: (msg: string) => void;
 }
@@ -188,6 +193,11 @@ export const ModalManager: React.FC<ModalManagerProps> = (props) => {
           onOpenConnection={() => useUIStore.getState().openModal('wsConfig')}
           onRefreshFrame={(dims, silent) => liveScreenDevice && props.onRequestScreenRefresh(liveScreenDevice.id, dims, silent)}
           onSendInputOpcode={props.onSendInputOpcode}
+          onSendBinaryInput={props.onSendBinaryInput}
+          onAttachOffscreenCanvas={props.onAttachOffscreenCanvas}
+          onDetachOffscreenCanvas={props.onDetachOffscreenCanvas}
+          onSendFrameAck={props.onSendFrameAck}
+          onCaptureOffscreenSnapshot={props.onCaptureOffscreenSnapshot}
         />
       )}
 

@@ -154,3 +154,30 @@ export interface HeartbeatMetrics {
   avgLatencyMs: number;
   status: 'idle' | 'healthy' | 'warning' | 'unreachable';
 }
+
+export type StreamCodecName = 'jpeg' | 'webp' | 'h264' | 'hevc' | 'none';
+
+export type StreamQualityPreset = '4k' | '1440p' | '1080p' | '720p' | '480p';
+
+export type StreamQualityMode = 'sharp' | 'balanced' | 'smooth';
+
+export type StreamFpsOption = 120 | 60 | 30 | 15;
+
+export interface StreamStats {
+  presentedFps: number;
+  droppedFrames: number;
+  decodeMs: number;
+  decryptMs: number;
+  p95JitterMs: number;
+  bitrateMbps: number;
+  activeCodec: StreamCodecName;
+  width: number;
+  height: number;
+  lastFrameAtMs: number;
+}
+
+export interface StreamCodecCapabilities {
+  h264Supported: boolean;
+  webpSupported: boolean;
+  secureContext: boolean;
+}
