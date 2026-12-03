@@ -1,6 +1,6 @@
 # Setup Guide
 
-This guide covers configuring and running **AI NetController** (`v0.110.0` / Beta `0.110.00`) on Windows, Linux/macOS, and Android.
+This guide covers configuring and running **AI NetController** (`v0.120.0` / Beta `0.120.00`) on Windows, Linux/macOS, and Android.
 
 ## 1. System Requirements
 
@@ -67,7 +67,7 @@ The host daemon listens on WebSocket port `8765`, advertises via mDNS (`_cst-age
 
 ### Pre-Built Windows Binary
 
-1. Download `AI_NetController_HostAgent_v0.110.0_win64.exe` (or the portable `.zip` archive) from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.110.0) or [GitLab Releases](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.110.0).
+1. Download `AI_NetController_HostAgent_v0.120.0_win64.exe` (or the portable `.zip` archive) from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.120.0) or [GitLab Releases](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.120.0).
 2. Run the executable to open the desktop Control Center, 4-step Guided Setup wizard (with live QR code & 6-digit PIN), and tray service.
 
 ### Run from Source
@@ -97,8 +97,8 @@ Configuration is persisted to `%LOCALAPPDATA%\AI NetController\config.json` (Win
 
 ## 5. Android Companion App
 
-1. Download `AI_NetController_v0.110.0_arm64-v8a.apk` (or the universal APK) from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.110.0) or [GitLab Releases](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.110.0).
-2. Install via ADB (`adb install -r AI_NetController_v0.110.0_arm64-v8a.apk`) or directly on device.
+1. Download `AI_NetController_v0.120.0_arm64-v8a.apk` (or the universal APK) from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.120.0) or [GitLab Releases](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.120.0).
+2. Install via ADB (`adb install -r AI_NetController_v0.120.0_arm64-v8a.apk`) or directly on device.
 3. Connect the phone to the same LAN subnet, follow the 5-step Quick Setup Tour to pick your theme and tap **Scan Wi-Fi**, then open the **AI Companion** tab to configure an API key or scan for local Ollama / LM Studio models.
 
 ## 6. Running Tests

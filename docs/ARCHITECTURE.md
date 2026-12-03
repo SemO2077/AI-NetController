@@ -60,5 +60,5 @@ On Windows, child shell processes are bound to a single `WindowsJobSupervisor` J
 
 - **Unified CLI (`scripts/ainet.py`)**: Cross-platform Python entrypoint (`start`, `test`, `verify`, `build`, `sign`, `msix`, `publish`, `manifest`, `benchmark`) also wired into `package.json` `npm run` commands.
 - **Windows Host Agent (`scripts/build_release_binaries.py` + `agent/packaging.py`)**: Builds `--onedir` + standalone launcher artifacts via PyInstaller (`upx=False`), embeds manifests and icons, performs pure-Python Authenticode signing and MSIX packaging, and writes `SHA256SUMS.txt` and `RELEASE_MANIFEST.json`.
-- **Android APK (`scripts/build_android_app.py`)**: Compiles and signs native Flutter split/universal APKs aligned across version code `1100` (`0.110.00-beta`) with embedded 3D Cyber-Glass launcher mipmaps.
+- **Android APK (`scripts/build_android_app.py`)**: Compiles and signs native Flutter split/universal APKs aligned across version code `1200` (`0.120.00-beta`) with embedded 3D Cyber-Glass launcher mipmaps.
 - **Automated Tests**: Independently verified suites across Node/TypeScript (`npm test`, `npm run lint`), Python unittest (`agent/tests/`), and Flutter (`apps/mobile/test/`, including live Python daemon E2E loopback tests).

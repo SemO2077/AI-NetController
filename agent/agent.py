@@ -477,7 +477,7 @@ OP_ERR = 0xEE             # 238: Structured Error Packet
 DEFAULT_DISCOVERY_UDP_PORT = 8766
 DISCOVERY_PROTOCOL_TOKEN = "CST_DISCOVER_V1"
 DISCOVERY_PROBE_BYTES = b"CST_DISCOVER_V1"
-AGENT_DISCOVERY_VERSION = "0.110.0"
+AGENT_DISCOVERY_VERSION = "0.120.0"
 
 # Explicit environment secret override (optional, never hardcoded)
 _env_secret_raw = os.environ.get("AI_AGENT_SECRET") or os.environ.get("CST_AGENT_SECRET") or ""
@@ -3988,7 +3988,7 @@ class HostAgentDaemon:
         self.loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
         self._stream_wake_event = asyncio.Event()
-        logger.info("Initializing AI NetController Host Agent & OS Bridge (v0.110.0)...")
+        logger.info("Initializing AI NetController Host Agent & OS Bridge (v0.120.0)...")
 
         # Initialize TLS BEFORE mDNS so TXT records accurately advertise tls=1 and full SHA-256 fp
         ssl_ctx = None
@@ -4281,7 +4281,7 @@ class HostAgentDaemon:
 
             desc = {
                 'os': platform.system(),
-                'version': '0.110.0',
+                'version': '0.120.0',
                 'ai': 'ollama-bridge',
                 'hostname': hostname,
                 'tls': '1' if self.tls_fingerprint else '0',
@@ -4498,7 +4498,7 @@ class HostAgentDaemon:
                 pystray.MenuItem("Open Control Center", _show_gui, default=True),
                 pystray.MenuItem("Install / Customize PC Features...", _install),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem("AI NetController Beta 0.110.00", lambda: None, enabled=False),
+                pystray.MenuItem("AI NetController Beta 0.120.00", lambda: None, enabled=False),
                 pystray.MenuItem(lambda text: f"Active Clients: {len(self.authenticated_clients)}", lambda: None, enabled=False),
                 pystray.MenuItem(lambda text: f"Endpoint: {self._get_local_ip()}:{self._get_effective_ws_port()}", lambda: None, enabled=False),
                 pystray.MenuItem("Copy LAN Endpoint", _copy_endpoint_tray),
@@ -8159,7 +8159,7 @@ class HostAgentDaemon:
         return {
             "hostname": self._hostname,
             "os": self._os_name,
-            "version": "0.110.0",
+            "version": "0.120.0",
             "is_running": self.is_running,
             "is_paused": self.is_paused,
             "is_locked": bool(self._lock_check_cache[1]),
@@ -8263,7 +8263,7 @@ class HostAgentDaemon:
                     "capture_backend": cap_backend,
                     "jpeg_encoder": jpeg_enc,
                     "os": self._os_name,
-                    "version": "0.110.0",
+                    "version": "0.120.0",
                     "protocol": "CST/3.0",
                     "local_ip": self._get_local_ip(),
                     "mac": self._get_primary_mac(),

@@ -172,22 +172,16 @@ python agent/packaging.py build --clean
     "filename": "PATCH_NOTES.md",
     "language": "markdown",
     "category": "docs",
-    "description": "Beta v0.110.00 Release Patch Notes — Guided First-Run Onboarding, AI Companion & Persistent Per-PC Memory, Full Codebase Hardening & QOL Refinement",
-    "code": `# Patch Notes — AI NetController v0.110.0 (Beta 0.110.00)
+    "description": "Beta v0.120.00 Release Patch Notes — Ultra-Smooth High-Resolution Streaming Overhaul (DXGI, Hardware H.264, Dirty-Rects, 120 FPS Pacing, Zero-GC AEAD)",
+    "code": `# Patch Notes — AI NetController v0.120.0 (Beta 0.120.00)
 
-**Version:** Beta 0.110.00 (v0.110.0)
-**Protocol Version:** AI-NET/3.0-SECURE
+**Version:** Beta 0.120.00 (v0.120.0)
+**Protocol Version:** AI-NET/3.0-SECURE (Wire Protocol v2 Extensions)
 
-## 1. AI Companion & Multi-PC Control (Web, Mobile & Host Agent)
-- Added dedicated AI Companion tab with bring-your-own API keys (OpenAI, Anthropic, Gemini) and free open-source/self-hosted options (Ollama, LM Studio, OpenAI-compatible).
-- Added Broadcast (all PCs), Target Selection (subset of PCs), and Single-PC execution scopes with HITL confirmation & persistent per-PC memory (e.g., preferred browser/app per host).
-
-## 2. Guided First-Run Onboarding & Cross-Platform QOL
-- Overhauled onboarding across the Web Console (6-step auto-launched live wizard), Flutter Mobile App (5-step interactive walkthrough), and Python Host Agent (4-step setup wizard with scannable QR).
-- Added 1-click ainet:// pairing link paste, inline AI readiness strips, starter prompt chips, and Daylight high-contrast readability fixes.
-
-## 3. Codebase Hardening & Language Consolidation (agent/, apps/)
-- Completed line-by-line security and performance hardening across WebSocket framing, DPAPI/Keystore encryption, AST firewall guards, and single-source-of-truth versioning.
+## 1. Ultra-Smooth, High-Resolution Streaming Pipeline (Host, Mobile & Web)
+- Added native Windows DXGI Desktop Duplication (\`DxgiDesktopDuplicator\`), Media Foundation hardware H.264 (\`MediaFoundationH264Encoder\`), \`WinTimerPeriodGuard\` precision deadline pacing up to 120 FPS, Pillow BOX/BILINEAR/LANCZOS downscaling, and crisp 4:4:4 settling upgrades.
+- Upgraded Mobile with portrait/20:9 aspect negotiation fixes, Crisp (1440p) & Ultra (4K) + 90/120 FPS presets, BoringSSL ChaCha20-Poly1305, GPU dirty-rect compositing, Android MediaCodec SurfaceProducer H.264, live-stream snapshot isolation, and ThermalGovernor wiring.
+- Upgraded Web with zero-BigInt 26-bit limb Poly1305, OffscreenCanvas worker decode/render, WebCodecs VideoDecoder, 12B OP_FRAME_ACK, 4K/1440p/120 FPS presets, and 60 Hz binary input.
 `
   }
 ];

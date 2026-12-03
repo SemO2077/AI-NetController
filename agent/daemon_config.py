@@ -247,7 +247,7 @@ def _generate_default_config() -> Dict[str, Any]:
     pairing_pin = _generate_strong_pin()
 
     return {
-        "version": "0.110.0",
+        "version": "0.120.0",
         "protocol": "AI-NET/3.0-SECURE",
         "bind_host": DEFAULT_HOST,
         "port": DEFAULT_PORT,
@@ -445,7 +445,7 @@ def _validate_and_sanitize_config(
     if unprot_pin and len(unprot_pin.strip()) == 6 and unprot_pin.strip().isdigit():
         merged["pairing_pin"] = unprot_pin.strip()
 
-    merged["version"] = "0.110.0"
+    merged["version"] = "0.120.0"
     return merged
 
 

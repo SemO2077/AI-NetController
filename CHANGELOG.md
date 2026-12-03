@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v0.120.0] (Beta 0.120.00) - 2026-12-03
+
+### Ultra-Smooth, High-Resolution Streaming Overhaul (`agent/`, `apps/mobile/`, `apps/web/`, `docs/`)
+- **Wire Protocol v2 (`docs/PROTOCOL.md`, `agent/protocol_v2.py`, `binary_protocol.dart`, `binaryFramer.ts`)**:
+  - Added backwards-compatible `OP_VIEWPORT_RESIZE` (`0x0A`) capability negotiation (`cap_v: 2`, `frame_envelope`, `dirty_rects`, `codecs`, `chroma`, `quality_mode`, `fps` up to `120`), `OP_TELEMETRY.stream_caps`, 18-byte `FLAG_FRAME_META` (`0x10`) frame envelopes (JPEG / WebP / H.264 Annex-B / 12-byte dirty-rect tiles), and 12-byte `OP_FRAME_ACK` (`0x0E`, `!IIHH`).
+- **Windows Host Agent (`agent/agent.py`, `agent/dxgi_capture.py`, `agent/hw_video_encoder.py`, `agent/stream_abr.py`, `agent/daemon_config.py`, `agent/multi_monitor_streamer.py`)**:
+  - Added `DxgiDesktopDuplicator` (in-process `dxgi.dll`/`d3d11.dll` COM capture, multi-adapter Optimus matching, hardware dirty rects, 2.0s self-healing cooldown, 3-slot triple-buffer producer + MSS/SIMD block-diff fallback) and `MediaFoundationH264Encoder` (`mfplat.dll` Intel QSV hardware async MFT + sync fallback + `VideoProcessorMFT` SIMD ARGB32→NV12).
+  - Added `WinTimerPeriodGuard` (`winmm.timeBeginPeriod(1)`), monotonic deadline pacing up to `120 FPS`, `1920×1080 Q80` defaults (up to `5120×2160`), Pillow `BOX`/`BILINEAR`/`LANCZOS` scaling, crisp `4:4:4` settling frames, proportional cursor scaling, `1 MiB` WS/socket buffers, per-client 1-slot latest-frame-wins sender tasks, isolated snapshot executor, and per-client `StreamAbrManager`.
+- **Flutter Mobile Companion (`apps/mobile/`)**:
+  - Fixed portrait/20:9 aspect-ratio viewport crushing; added `Crisp` (`1440p Q88 4:4:4`), `Ultra` (`4K Q92 4:4:4`), `90/120` FPS presets, zoom resolution boost, and `'auto'` RTT hysteresis.
+  - Upgraded to `FilterQuality.medium`/`high`, `ImmutableBuffer`, vsync presentation latch, jitter-tolerant `Stopwatch` FPS gate, GPU dirty-rect tile compositing, off-UI fragmented decryption + Android BoringSSL `ChaCha20-Poly1305`, Android `MediaCodec` + `SurfaceProducer` H.264 decoding, `120Hz/60Hz` refresh-rate alignment, wired `ThermalGovernor`, live diagnostics HUD, `TCP_NODELAY`, `HostSnapshotPreview` live-stream isolation, and mid-stream stall watchdog.
+- **Web Dashboard (`apps/web/`)**:
+  - Replaced BigInt Poly1305 with 26-bit limb integer math + `Uint32Array` ChaCha20, added `PacketReassembler`, 12B `OP_FRAME_ACK`, worker `OffscreenCanvas` rendering + dirty-rect compositing, `[SecureContext]` `WebCodecs VideoDecoder` H.264 support, `4K/1440p/1080p` + `Sharp Text (4:4:4)` + `120 FPS` presets, 60 Hz binary mouse moves, isolated HUD memoization, stall watchdog, and `wss://` TLS support in `agentRpc.ts`.
+- **Unified `v0.120.0` Release Alignment**:
+  - Updated all version strings, manifests, Windows PE (`0.120.0.0`), and Android `versionCode 1200` (`0.120.00-beta`) to `v0.120.0`.
+
+---
+
 ## [v0.110.0] (Beta 0.110.00) - 2026-12-02
 
 ### Guided First-Run Onboarding & Cross-Platform QOL (`apps/web/`, `apps/mobile/`, `agent/`, `docs/`)

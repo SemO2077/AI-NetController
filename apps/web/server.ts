@@ -19,8 +19,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../..');
 const RELEASES_PUBLIC_DIR = path.resolve(ROOT_DIR, 'public/releases');
-const APP_VERSION = '0.110.0';
-const APP_VERSION_LABEL = '0.110.00-beta';
+const APP_VERSION = '0.120.0';
+const APP_VERSION_LABEL = '0.120.00-beta';
 const PROTOCOL_VERSION = 'AI-NET/3.0-SECURE';
 
 const app = express();

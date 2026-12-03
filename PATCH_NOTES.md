@@ -1,43 +1,49 @@
-# AI NetController Beta 0.110.00 (`v0.110.0`) — Patch Notes
+# AI NetController Beta 0.120.00 (`v0.120.0`) — Patch Notes
 
-**AI NetController Beta 0.110.00 (`v0.110.0`)** delivers three major milestones across the **Python Host Agent (`agent/`)**, **Flutter Mobile Companion (`apps/mobile/`)**, and **React + Express Web Console (`apps/web/`)**: the **AI Companion with multi-PC orchestration & per-PC persistent memory**, a **complete line-by-line security/performance hardening & language consolidation pass**, and a **ground-up Guided Onboarding & QOL overhaul** built for first-time users.
-
----
-
-## What's New & Changed in Update `0.110.00` (`v0.110.0`)
-
-### 1. Guided First-Run Onboarding & Cross-Platform QOL Overhaul
-- **Web Control Console 6-Step Guided Setup (`apps/web/src/components/modals/OnboardingModal.tsx`, `App.tsx`, `QuickSetupModal.tsx`, `FleetDashboard.tsx`, `AddHostModal.tsx`)**:
-  - Automatically launches on genuine first visit (after session auth settles and without colliding with deep-link setup/pairing URLs), plus remains accessible anytime from Quick Setup (`Guided Tour`) and Fleet (`Guided Wizard`).
-  - Interactive steps cover: **1) Bilingual Language (`EN`/`BG`) + Obsidian/Daylight Theme + Accent Swatches**, **2) Live Local Host Agent Detection + 1-Click `Pair This PC Now` + Download `.EXE` + LAN mDNS Scan + Inline IP/PIN Form**, **3) Dual Phone QR (`Android App` & `Phone Web Console`) + Live 6-Digit PIN Copy + APK Download**, **4) Live AI Provider Key Storage / Local Ollama & LM Studio Scan + Safety Preset**, **5) 4-Tab Tour + Broadcast & Per-PC Memory Example**, and **6) Live Readiness Checklist**.
-  - Promoted standalone Windows `.EXE` to Option A in `QuickSetupModal.tsx`, added **1-Click `ainet://` Pair Link Auto-Fill** and clearer optional WoL MAC / PIN hints in `AddHostModal.tsx`, added a dismissible **Getting Started Checklist** + **1-2-3 Empty-State Guide** in `FleetDashboard.tsx`, added an inline **AI Setup Readiness Strip** + **4 1-Tap Starter Prompt Chips** in `AiCompanionTab.tsx`, and fixed Daylight contrast across badges and status pills.
-- **Flutter Mobile Companion 5-Step Interactive Onboarding & Simplified Pairing (`apps/mobile/lib/ui/onboarding_sheet.dart`, `main.dart`, `ai_companion_tab.dart`)**:
-  - Rebuilt `AdaptiveOnboardingSheet` as a reactive `ConsumerStatefulWidget` featuring live Obsidian/Daylight theme and accent switching, actionable **Scan Wi-Fi Now** and **Add PC / Paste Link** buttons, compact gesture cheat-sheet cards, AI Companion + per-PC memory walkthrough, and a live readiness summary.
-  - Upgraded the Fleet onboarding banner into a live progress card, added a 1-2-3 checklist to the empty fleet card, simplified `_HostEditorDialog` with **1-Tap Paste `ainet://` Link** upfront and Port / Optional WoL MAC / WSS TLS tucked inside an expandable `Advanced & Wake-on-LAN (Optional)` section, and added an inline AI setup banner + horizontal starter prompt chips inside `AiCompanionTab`.
-- **PC Host Agent 4-Step Guided Setup & Documentation (`agent/agent_gui.py`, `README.md`, `docs/`)**:
-  - Overhauled `_open_setup_wizard()` with plain-English explanations, live Dark/Light theme hot-swap inside Step 1, an embedded scannable **`ainet://pair` QR code** + **Copy PIN / Copy Pair Link / New PIN** buttons inside Step 2, everyday feature toggles in Step 3, and 3 clear safety presets (**Balanced (Recommended)**, **Strict Security**, **View-Only Screen**) in Step 4.
-  - Added a **"Start in 60 Seconds"** quick start guide in `README.md`.
-
-### 2. Multi-PC AI Companion & Per-PC Persistent Memory
-- **Dedicated AI Companion Tab (`AiCompanionTab.tsx`, `ai_companion_tab.dart`, `server.ts`, `agent/ai_host_companion.py`)**:
-  - Supports **Bring-Your-Own API Keys** (Gemini, OpenAI, Anthropic) stored encrypted (Windows DPAPI / Android Keystore) plus **Open-Source Free-Tier & Self-Hosted Engines** (Ollama, LM Studio, llama.cpp, Host-PC Relay, and custom OpenAI-compatible endpoints).
-  - Supports **Single PC**, **Selected Subset**, **All PCs (Broadcast)**, and **Saved Host Groups** scopes with confirmation plans and AST/HITL safety gates.
-  - Persists **Per-PC Memory** (`ai_memory.json` synced to each Host Agent + local offline cache) so each PC remembers its own default browser (e.g., Zen Browser on Desktop, Chrome on Laptop), custom app aliases, and persistent instructions.
-  - Includes **See Screen (Vision)**, **Health Audit**, **Saved AI Routines**, and **Cross-PC Smart Clipboard Relay**.
-
-### 3. Codebase Line-by-Line Hardening & Consolidation
-- Hardened protocol framing, anti-downgrade mutual ECDH verification, SSRF LAN validation guards, DPAPI buffer zeroization, Windows Job Object process sandboxing, command AST evasion normalization, isolated runtime packaging (`test_standalone_import_isolation.py`), and single-source-of-truth `v0.110.0` version constants (`apps/web/src/constants/version.ts`).
+**AI NetController Beta 0.120.00 (`v0.120.0`)** delivers an end-to-end **Ultra-Smooth, High-Resolution Streaming Overhaul** across the **Windows Host Agent (`agent/`)**, **Flutter Android Mobile Companion (`apps/mobile/`)**, **React + Express Web Console (`apps/web/`)**, and **Wire Protocol v2 (`docs/PROTOCOL.md`)** — unlocking native 1080p/1440p/4K clarity, crisp 4:4:4 desktop text, locked 60–120 FPS pacing, DXGI Desktop Duplication, dirty-rect delta tiles, hardware H.264 video transport, and rock-solid stream recovery.
 
 ---
 
-## Release Deliverables (`v0.110.0` / `0.110.00`)
+## What's New & Changed in Update `0.120.00` (`v0.120.0`)
+
+### 1. Windows Host Agent Streaming Engine (`agent/`)
+- **Native Windows DXGI Desktop Duplication & Pipelined Capture (`agent/dxgi_capture.py`, `agent/agent.py`, `agent/multi_monitor_streamer.py`)**:
+  - Added pure-`ctypes`/COM `DxgiDesktopDuplicator` (`dxgi.dll` + `d3d11.dll`) with multi-adapter Optimus output matching, zero-CPU timeout detection, hardware `GetFrameDirtyRects` extraction & coalescing, 2.0s self-healing cooldown on `DXGI_ERROR_ACCESS_LOST`/UAC/lock transitions, and automatic `mss` + SIMD numpy 64×64 block-diff fallback.
+  - Decoupled capture into a 3-slot triple-buffer producer thread overlapping capture `N+1` with encode/send `N`.
+- **Hardware H.264 Encoder (`agent/hw_video_encoder.py`)**:
+  - Added in-process Windows Media Foundation H.264 MFT encoder (`mfplat.dll`, auto-selecting `Intel Quick Sync Video H.264 Encoder MFT` hardware async MFT or sync MFT fallback + `VideoProcessorMFT` SIMD ARGB32→NV12), dynamic ABR bitrate control, and instant `SPS + PPS + IDR` Annex-B keyframes on `OP_FRAME_SYNC`.
+- **Precision Frame Pacing & 120 FPS Ceiling (`agent/agent.py`, `agent/daemon_config.py`)**:
+  - Scoped `WinTimerPeriodGuard` (`winmm.timeBeginPeriod(1)`) while clients are actively streaming, paired with a monotonic deadline accumulator (`next_deadline += 1 / eff_fps`) and lifted FPS caps from `60` to `120` (default `60`).
+- **Crisp Resolution, Chroma & 1-Slot Latest-Frame-Wins Sender (`agent/stream_abr.py`, `agent/agent.py`)**:
+  - Raised default target resolution to `1920×1080` (up to `5120×2160`) and default `jpeg_quality` to `80` (snapshots up to `2560×1440` on an isolated executor).
+  - Replaced nearest-neighbor downscaling with Pillow `BOX`/`BILINEAR`/`LANCZOS`, added adaptive `4:4:4` chroma + accurate DCT on crisp/settling frames, real quality-boosted `FRAME_FLAG_SETTLING` frames, and proportional cursor scaling.
+  - Raised WebSocket `write_limit=(1_048_576, 262_144)` and socket buffers (`SO_SNDBUF=1 MiB`, `SO_RCVBUF=512 KiB`), replaced silent drops with per-client 1-slot latest-frame-wins sender tasks (guaranteeing final-frame delivery before idle), split `_ws_crypto_locks` from `_ws_write_locks`, and added per-client `StreamAbrManager` congestion control & snapshot isolation.
+
+### 2. Flutter Android Mobile Companion (`apps/mobile/`)
+- **Resolution, Sharpness & Refresh Alignment (`viewport_stream_widget.dart`, `zero_gc_video_pipeline.dart`, `app_preferences.dart`, `MainActivity.kt`)**:
+  - Fixed portrait & 20:9 aspect-ratio viewport negotiation crushing, added `Crisp` (`2560×1440 Q88 4:4:4`) & `Ultra` (`3840×2160 Q92 4:4:4`) presets, `90/120` FPS toggles, zoom-aware resolution boost (`>1.5x`), and `'auto'` RTT hysteresis.
+  - Switched `RawImage` to `FilterQuality.medium` (`high` when zoomed `>1.5x`), `ImmutableBuffer.fromUint8List` + `ImageDescriptor.encoded`, vsync presentation latch, jitter-tolerant `Stopwatch` FPS gate, and `ZeroGcVideoRenderer` inside `PipStreamViewer`; removed `BackdropFilter` blur over 60 FPS video.
+  - Added Android `120Hz/60Hz` integer refresh-rate selection + `Surface.setFrameRate` (API 30+).
+- **Hardware H.264, BoringSSL AEAD, Dirty-Rects & Reliability (`MainActivity.kt`, `frame_decrypt_isolate.dart`, `host_connection_client.dart`, `host_snapshot_preview.dart`, `thermal_governor.dart`, `connection_diagnostics_sheet.dart`)**:
+  - Added Kotlin `MediaCodec` (`KEY_LOW_LATENCY=1`) + `SurfaceProducer` (`Texture`) H.264 decoder with seamless `ZeroGcVideoRenderer` fallback, Android BoringSSL `ChaCha20-Poly1305` background decryption, GPU dirty-rect tile compositing, wired `PowerManager`/`BatteryManager` thermal governor (`60 → 45 → 30 → 15`), and live diagnostics HUD metrics.
+  - Isolated `HostSnapshotPreview` via `acquireLiveStream()`/`releaseLiveStream()` + `TickerMode` guards so background cards never clobber live streams; enabled `TCP_NODELAY`; added 2.5s keyframe + 6s soft-reconnect stall watchdog.
+
+### 3. Web Console & Wire Protocol v2 (`apps/web/`, `docs/PROTOCOL.md`)
+- **Zero-BigInt AEAD, `OffscreenCanvas` & `WebCodecs` (`cryptoVault.ts`, `binaryFramer.ts`, `networkWorker.ts`, `ScreenViewerModal.tsx`, `agentRpc.ts`)**:
+  - Rewrote `poly1305AeadTag` using 26-bit limb integer math + `Uint32Array` ChaCha20 (`~1.49 ms/frame` @ 200KB, zero GC churn, plain HTTP compatible).
+  - Added `PacketReassembler`, 12B `OP_FRAME_ACK` (`!IIHH`), worker `OffscreenCanvas` rendering (`desynchronized: true`, `imageSmoothingQuality = 'high'`) + dirty-rect compositing, `[SecureContext]` `WebCodecs VideoDecoder` H.264 support (auto-falling back on plain HTTP LAN), `4K/1440p/1080p` + `Sharp Text (4:4:4)` + `120 FPS` presets, 60 Hz binary mouse moves, isolated HUD memoization, stall watchdog, and `wss://` TLS support in `agentRpc.ts`.
+  - Added backwards-compatible Protocol v2 negotiation (`OP_VIEWPORT_RESIZE` `0x0A`, `OP_TELEMETRY.stream_caps`, and 18B `FLAG_FRAME_META` `0x10` frame envelopes).
+
+---
+
+## Release Deliverables (`v0.120.0` / `0.120.00`)
 
 | File | Target Platform | Description |
 | :--- | :--- | :--- |
-| `AI_NetController_HostAgent_v0.110.0_win64.exe` | Windows 10/11 x64 | Standalone signed Host Agent executable with GUI, tray & 4-step Guided Setup |
-| `AI_NetController_HostAgent_v0.110.0_win64_portable.zip` | Windows x64 | Signed `--onedir` archive containing Host Agent build, source, and MSIX manifest |
-| `AI_NetController_v0.110.0_arm64-v8a.apk` | Android 7.0–16 (`arm64-v8a`) | Compact 64-bit native Flutter Android APK (`0.110.00-beta`, `versionCode 1100`) |
-| `AI_NetController_v0.110.0.apk` | Android Universal (`arm64-v8a`, `armeabi-v7a`, `x86_64`) | Multi-ABI universal native Flutter Android APK (`0.110.00-beta`, `versionCode 1100`) |
+| `AI_NetController_HostAgent_v0.120.0_win64.exe` | Windows 10/11 x64 | Standalone signed Host Agent executable with DXGI, MF H.264 & 120 FPS streaming |
+| `AI_NetController_HostAgent_v0.120.0_win64_portable.zip` | Windows x64 | Signed `--onedir` archive containing Host Agent build, source, and MSIX manifest |
+| `AI_NetController_v0.120.0_arm64-v8a.apk` | Android 7.0–16 (`arm64-v8a`) | Compact 64-bit native Flutter Android APK (`0.120.00-beta`, `versionCode 1200`) |
+| `AI_NetController_v0.120.0.apk` | Android Universal (`arm64-v8a`, `armeabi-v7a`, `x86_64`) | Multi-ABI universal native Flutter Android APK (`0.120.00-beta`, `versionCode 1200`) |
 | `SHA256SUMS.txt` | All Platforms | Authoritative SHA-256 cryptographic digests for release validation |
 | `RELEASE_MANIFEST.json` | All Platforms | Machine-readable release metadata, file sizes, and SHA-256 asset manifest |
-| `PATCH_NOTES.md` | All Platforms | Detailed changelog and release notes for `v0.110.0` (`Beta 0.110.00`) |
+| `PATCH_NOTES.md` | All Platforms | Detailed changelog and release notes for `v0.120.0` (`Beta 0.120.00`) |

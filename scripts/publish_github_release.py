@@ -5,7 +5,7 @@ Creates/updates a GitHub Release and uploads verified standalone binaries via `g
 or Python stdlib `urllib.request` using `GITHUB_TOKEN` / `GH_TOKEN` / git credential helper.
 
 Usage:
-    python scripts/publish_github_release.py [--tag v0.110.0] [--repo SemO2077/AI-NetController] [--prerelease]
+    python scripts/publish_github_release.py [--tag v0.120.0] [--repo SemO2077/AI-NetController] [--prerelease]
 """
 
 from __future__ import annotations
@@ -96,7 +96,7 @@ def main() -> None:
         default=os.environ.get("GITHUB_REPOSITORY", "SemO2077/AI-NetController"),
         help="GitHub repo (owner/name)",
     )
-    parser.add_argument("--tag", default=None, help="Target release tag (e.g. v0.110.0)")
+    parser.add_argument("--tag", default=None, help="Target release tag (e.g. v0.120.0)")
     parser.add_argument("--title", default=None, help="Release title override")
     parser.add_argument("--prerelease", action="store_true", help="Mark GitHub release as prerelease (beta)")
     parser.add_argument("--skip-checksum-verify", action="store_true", help="Skip pre-upload SHA256SUMS.txt validation")

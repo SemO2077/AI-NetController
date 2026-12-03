@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to build and publish (defaults to package.json version, e.g. v0.110.0)"
+        description: "Release tag to build and publish (defaults to package.json version, e.g. v0.120.0)"
         required: false
         default: ""
 

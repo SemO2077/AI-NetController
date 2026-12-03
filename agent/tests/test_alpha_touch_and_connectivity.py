@@ -506,7 +506,7 @@ class TestUdpDiscoveryAndConnectivity(unittest.IsolatedAsyncioTestCase):
             self.assertIs(parsed["tls"], False)
             self.assertEqual(parsed["os"], platform.system())
             self.assertEqual(parsed["version"], agent_mod.AGENT_DISCOVERY_VERSION)
-            self.assertEqual(parsed["version"], "0.110.0")
+            self.assertEqual(parsed["version"], "0.120.0")
 
             # Strict zero-secret verification
             self.assertEqual(set(parsed.keys()), {"protocol", "hostname", "ws_port", "tls", "os", "version"})
@@ -724,7 +724,7 @@ class TestUdpDiscoveryAndConnectivity(unittest.IsolatedAsyncioTestCase):
             self.assertIs(disc_json["tls"], True)
             self.assertEqual(disc_json["ws_port"], 8765)
             self.assertEqual(disc_json["version"], agent_mod.AGENT_DISCOVERY_VERSION)
-            self.assertEqual(disc_json["version"], "0.110.0")
+            self.assertEqual(disc_json["version"], "0.120.0")
 
             mock_mm = MagicMock()
             mock_mm.enumerate_monitors.return_value = [

@@ -2526,7 +2526,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
       title: 'AI NetController Mobile',
       subtitle: 'Impeller Hardware Engine • AI-NET/3.0-SECURE Protocol',
       trailing: Text(
-        'v0.110.0-beta',
+        'v0.120.0-beta',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(

@@ -5,7 +5,7 @@ Forwards release publishing calls to GitHub (default), GitLab, or both (`all`/`b
 filtering platform-specific CLI flags so combined invocations never fail.
 
 Usage:
-    python scripts/publish_release.py [--tag v0.110.0] [--platform github|gitlab|all] [--dry-run]
+    python scripts/publish_release.py [--tag v0.120.0] [--platform github|gitlab|all] [--dry-run]
 """
 
 from __future__ import annotations

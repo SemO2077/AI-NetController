@@ -5,7 +5,7 @@ Uploads SHA-256 verified standalone release binaries to GitLab Generic Packages 
 creates or updates a GitLab Release with permanent direct asset download links.
 
 Usage:
-    python scripts/publish_gitlab_release.py [--project <id|group/project>] [--tag v0.110.0] [--title "..."] [--packages-only] [--dry-run]
+    python scripts/publish_gitlab_release.py [--project <id|group/project>] [--tag v0.120.0] [--title "..."] [--packages-only] [--dry-run]
 """
 
 from __future__ import annotations
@@ -92,7 +92,7 @@ def main() -> None:
         default=os.environ.get("CI_SERVER_URL", "https://gitlab.com"),
         help="GitLab HTTPS host base URL",
     )
-    parser.add_argument("--tag", default=None, help="Target release tag (e.g. v0.110.0)")
+    parser.add_argument("--tag", default=None, help="Target release tag (e.g. v0.120.0)")
     parser.add_argument("--title", default=None, help="Release title override")
     parser.add_argument(
         "--packages-only",

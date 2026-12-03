@@ -1,6 +1,6 @@
 # Compilation & Release Packaging Guide
 
-Instructions for building the **AI NetController** (`v0.110.0` / Beta `0.110.00`) web bundle, Windows Host Agent binaries, and Android APKs from source using the unified pure-Python toolchain (`scripts/ainet.py` and `agent/packaging.py`).
+Instructions for building the **AI NetController** (`v0.120.0` / Beta `0.120.00`) web bundle, Windows Host Agent binaries, and Android APKs from source using the unified pure-Python toolchain (`scripts/ainet.py` and `agent/packaging.py`).
 
 ## 1. Web Production Bundle (`apps/web/`)
 
@@ -33,7 +33,7 @@ python scripts/ainet.py sign agent/dist/AI_NetController_HostAgent
 python scripts/ainet.py msix
 ```
 
-This packages the agent via PyInstaller (`agent/build_agent.spec`, warm incremental cache by default, `--onedir` + standalone EXE, `upx=False`, PerMonitorV2 manifest, 3D Cyber-Glass icons, and incremental Authenticode signing via `agent/packaging.py`), outputs `AI_NetController_HostAgent_v0.110.0_win64.exe` and `AI_NetController_HostAgent_v0.110.0_win64_portable.zip` to `public/releases/v0.110.0/`, and updates `SHA256SUMS.txt` and `RELEASE_MANIFEST.json`. Pass `--onedir-only` or `--fast` for rapid local dev iteration, or `--clean` to rebuild from a cold PyInstaller cache.
+This packages the agent via PyInstaller (`agent/build_agent.spec`, warm incremental cache by default, `--onedir` + standalone EXE, `upx=False`, PerMonitorV2 manifest, 3D Cyber-Glass icons, and incremental Authenticode signing via `agent/packaging.py`), outputs `AI_NetController_HostAgent_v0.120.0_win64.exe` and `AI_NetController_HostAgent_v0.120.0_win64_portable.zip` to `public/releases/v0.120.0/`, and updates `SHA256SUMS.txt` and `RELEASE_MANIFEST.json`. Pass `--onedir-only` or `--fast` for rapid local dev iteration, or `--clean` to rebuild from a cold PyInstaller cache.
 
 ## 3. Android Companion Application (`apps/mobile/`)
 
@@ -52,7 +52,7 @@ python scripts/ainet.py build --apk --fast --install
 npm run build:apk -- --fast --install
 ```
 
-Generated APKs are placed under `apps/mobile/build/app/outputs/flutter-apk/` and staged to `public/releases/v0.110.0/AI_NetController_v0.110.0_arm64-v8a.apk` and `public/releases/v0.110.0/AI_NetController_v0.110.0.apk` with updated `SHA256SUMS.txt` and `RELEASE_MANIFEST.json`.
+Generated APKs are placed under `apps/mobile/build/app/outputs/flutter-apk/` and staged to `public/releases/v0.120.0/AI_NetController_v0.120.0_arm64-v8a.apk` and `public/releases/v0.120.0/AI_NetController_v0.120.0.apk` with updated `SHA256SUMS.txt` and `RELEASE_MANIFEST.json`.
 
 ## 4. Unified Daemon Launcher & Live E2E Test Orchestrator
 
@@ -70,14 +70,14 @@ npm run verify:daemon
 
 ## 5. Checksum Verification
 
-Verify release artifact integrity against `public/releases/v0.110.0/SHA256SUMS.txt`:
+Verify release artifact integrity against `public/releases/v0.120.0/SHA256SUMS.txt`:
 
 ```powershell
-Get-FileHash public\releases\v0.110.0\* -Algorithm SHA256
+Get-FileHash public\releases\v0.120.0\* -Algorithm SHA256
 ```
 
 ```bash
-sha256sum -c public/releases/v0.110.0/SHA256SUMS.txt
+sha256sum -c public/releases/v0.120.0/SHA256SUMS.txt
 ```
 
 ## 6. Publishing Releases (GitHub & GitLab)
@@ -89,12 +89,12 @@ Publish SHA-256 verified release artifacts and checksums from `public/releases/<
 python scripts/ainet.py publish --platform all --dry-run
 
 # Publish to both GitHub Releases and GitLab Releases + Generic Packages
-python scripts/ainet.py publish --platform all --tag v0.110.0
+python scripts/ainet.py publish --platform all --tag v0.120.0
 ```
 
 You can also target a single mirror directly:
 
 ```bash
-python scripts/publish_github_release.py --tag v0.110.0
-python scripts/publish_gitlab_release.py --tag v0.110.0
+python scripts/publish_github_release.py --tag v0.120.0
+python scripts/publish_gitlab_release.py --tag v0.120.0
 ```

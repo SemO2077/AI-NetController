@@ -282,7 +282,7 @@ class _AdaptiveOnboardingSheetState
         children: [
           _buildHeroIcon(Icons.devices_other_rounded, palette.primary),
           const SizedBox(height: 10),
-          _buildBadge('v0.110.0 Beta', palette.primary),
+          _buildBadge('v0.120.0 Beta', palette.primary),
           const SizedBox(height: 10),
           Text(
             'Your Phone, Now Your PC Command Deck',

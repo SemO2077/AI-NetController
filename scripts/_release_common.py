@@ -20,7 +20,7 @@ SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A
 GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
-def get_release_tag(default: str = "v0.110.0") -> str:
+def get_release_tag(default: str = "v0.120.0") -> str:
     """Read package.json version and normalize to a leading-'v' tag."""
     pkg_json = ROOT_DIR / "package.json"
     if pkg_json.is_file():

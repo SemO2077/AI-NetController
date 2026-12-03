@@ -2,8 +2,8 @@
 
 [![CI](https://github.com/SemO2077/AI-NetController/actions/workflows/ci.yml/badge.svg)](https://github.com/SemO2077/AI-NetController/actions/workflows/ci.yml)
 [![GitLab Pipeline](https://gitlab.com/ryu-group7483245/ai-netcontroller/badges/main/pipeline.svg)](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/pipelines)
-[![Release v0.110.0](https://img.shields.io/badge/release-v0.110.0--beta-00f0ff)](https://github.com/SemO2077/AI-NetController/releases/tag/v0.110.0)
-[![GitLab Release v0.110.0](https://img.shields.io/badge/gitlab_release-v0.110.0--beta-fc6d26)](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.110.0)
+[![Release v0.120.0](https://img.shields.io/badge/release-v0.120.0--beta-00f0ff)](https://github.com/SemO2077/AI-NetController/releases/tag/v0.120.0)
+[![GitLab Release v0.120.0](https://img.shields.io/badge/gitlab_release-v0.120.0--beta-fc6d26)](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.120.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 Low-latency workstation fleet manager, Wake-on-LAN orchestrator, **AI Companion**, and authenticated remote desktop controller built with three focused runtimes: a **Python** host daemon & CLI toolchain (`agent/`, `scripts/`), a **Dart/Flutter** Android companion (`apps/mobile/`), and a **TypeScript** React + Express local web console (`apps/web/`).
@@ -12,8 +12,8 @@ Low-latency workstation fleet manager, Wake-on-LAN orchestrator, **AI Companion*
 
 ## Start in 60 Seconds (For New Users)
 
-1. **Run the PC Host Agent on your computer**: Download `AI_NetController_HostAgent_v0.110.0_win64.exe` from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.110.0) (or run `python scripts/ainet.py start`). The 4-step Guided Setup opens with your **6-digit PIN** and **QR code**.
-2. **Connect your browser or Android phone**: Open the Web Console (`http://localhost:3000` — its 6-step Guided Onboarding opens automatically) or install `AI_NetController_v0.110.0_arm64-v8a.apk`, tap **Scan Wi-Fi**, or scan/paste your `ainet://pair` link & 6-digit PIN.
+1. **Run the PC Host Agent on your computer**: Download `AI_NetController_HostAgent_v0.120.0_win64.exe` from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.120.0) (or run `python scripts/ainet.py start`). The 4-step Guided Setup opens with your **6-digit PIN** and **QR code**.
+2. **Connect your browser or Android phone**: Open the Web Console (`http://localhost:3000` — its 6-step Guided Onboarding opens automatically) or install `AI_NetController_v0.120.0_arm64-v8a.apk`, tap **Scan Wi-Fi**, or scan/paste your `ainet://pair` link & 6-digit PIN.
 3. **Ask the AI Companion**: Open the **AI Companion** tab, add your own API key (Gemini, OpenAI, Anthropic) or detect free self-hosted **Ollama / LM Studio**, pick **Single PC**, **Selected PCs**, or **All PCs**, and tell it which browser/apps to remember per PC (e.g., *Zen Browser* on Desktop, *Chrome* on Laptop).
 
 ## Capabilities
@@ -94,7 +94,7 @@ By default, the Express server binds `127.0.0.1:3000` (`ALLOW_LAN_WEB=true` expo
 
 ### 3. Mobile Companion (`apps/mobile/`)
 
-Requires Flutter 3.29+ / Dart 3.7+ to develop or test from source. Pre-built signed APKs and Windows binaries are published under [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.110.0) and [GitLab Releases](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.110.0).
+Requires Flutter 3.29+ / Dart 3.7+ to develop or test from source. Pre-built signed APKs and Windows binaries are published under [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.120.0) and [GitLab Releases](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.120.0).
 
 ```bash
 cd apps/mobile
@@ -148,7 +148,7 @@ AI-NetController/
 ├── .github/                    # GitHub Actions CI/Release workflows, Dependabot & templates
 ├── .gitlab/                    # GitLab issue/MR templates
 ├── .gitlab-ci.yml              # GitLab CI/CD pipeline
-├── PATCH_NOTES.md              # v0.110.0 (Beta 0.110.00) changelog
+├── PATCH_NOTES.md              # v0.120.0 (Beta 0.120.00) changelog
 └── package.json                # Node scripts & version metadata
 ```
 
@@ -159,7 +159,7 @@ AI-NetController/
 - [Setup & Pairing Guide](docs/SETUP_GUIDE.md)
 - [Compilation & Release Packaging Guide](docs/COMPILATION_GUIDE.md)
 - [Contributing Guide](CONTRIBUTING.md)
-- [v0.110.0 Release Notes](PATCH_NOTES.md)
+- [v0.120.0 Release Notes](PATCH_NOTES.md)
 
 ## License
 
