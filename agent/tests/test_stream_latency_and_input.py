@@ -182,51 +182,61 @@ class TestFrameAckAndViewportSnapshot(unittest.IsolatedAsyncioTestCase):
         daemon = self._make_daemon()
         ws = _FakeWebSocket()
         daemon._ws_write_locks[ws] = asyncio.Lock()
+        daemon._ws_crypto_locks[ws] = asyncio.Lock()
         daemon.authenticated_clients.add(ws)
-        daemon._send_frame_guarded = AsyncMock()
         daemon._client_ack_capable.add(ws)
+        daemon.loop = asyncio.get_running_loop()
+        daemon._loop_thread_id = threading.get_ident()
+        daemon._stream_wake_event = asyncio.Event()
 
-        # Tighten write buffer threshold to 131_072 (128 KiB)
-        ws.transport.get_write_buffer_size.return_value = 131_073
-        self.assertEqual(daemon._dispatch_frame_to_clients([ws], b"f0"), 0)
+        try:
+            # High write buffer > 524_288 pauses sending without discarding the 1-slot mailbox
+            ws.transport.get_write_buffer_size.return_value = 600_000
+            self.assertEqual(daemon._dispatch_frame_to_clients([ws], b"f0"), 1)
+            await asyncio.sleep(0.03)
+            self.assertEqual(len(ws.sent), 0)
 
-        ws.transport.get_write_buffer_size.return_value = 131_072
-        fake_now = [100.0]
-        with patch.object(agent_mod.time, "monotonic", side_effect=lambda: fake_now[0]):
-            # Frame 1 & 2 consume the 2-frame credit window
-            self.assertEqual(daemon._dispatch_frame_to_clients([ws], b"f1"), 1)
+            # Dropping buffer below 524_288 immediately drains pending f0 and consumes 1 credit
+            ws.transport.get_write_buffer_size.return_value = 131_072
+            await asyncio.sleep(0.04)
+            self.assertEqual(len(ws.sent), 1)
             self.assertEqual(daemon._client_unacked_frames[ws], 1)
-            self.assertEqual(daemon._dispatch_frame_to_clients([ws], b"f2"), 1)
-            self.assertEqual(daemon._client_unacked_frames[ws], 2)
 
-            # Frame 3 within <0.35s is skipped due to backpressure credit limit
-            fake_now[0] = 100.20
-            self.assertEqual(daemon._dispatch_frame_to_clients([ws], b"f3"), 0)
+            # Determine active credit window (2..4 from StreamAbrManager) and saturate it
+            ctrl = daemon.abr_manager.get_controller(ws)
+            credit_win = ctrl.credit_window(daemon.target_fps)
+            for idx in range(1, credit_win):
+                daemon._dispatch_frame_to_clients([ws], f"f{idx}".encode("ascii"))
+                await asyncio.sleep(0.02)
+            self.assertEqual(len(ws.sent), credit_win)
+            self.assertEqual(daemon._client_unacked_frames[ws], credit_win)
+
+            # Next frame blocks on credit limit while staying safely buffered in 1-slot mailbox
+            daemon._dispatch_frame_to_clients([ws], b"f_blocked")
+            await asyncio.sleep(0.03)
+            self.assertEqual(len(ws.sent), credit_win)
             self.assertIn(ws, daemon._client_credit_waiting)
 
-            # Binary OP_FRAME_ACK releases credit and wakes stream immediately
-            daemon.loop = asyncio.get_running_loop()
-            daemon._loop_thread_id = threading.get_ident()
-            daemon._stream_wake_event = asyncio.Event()
+            # Binary OP_FRAME_ACK releases 1 credit, drains buffered frame, and wakes stream
             daemon.screen_pipeline.consecutive_static = 8
             await daemon._process_frame_ack(ws, struct.pack("!I", 12))
-            self.assertEqual(daemon._client_unacked_frames[ws], 1)
+            await asyncio.sleep(0.03)
             self.assertTrue(daemon._stream_wake_event.is_set())
             self.assertEqual(daemon.screen_pipeline.consecutive_static, 0)
+            self.assertEqual(len(ws.sent), credit_win + 1)
 
-            # Refill to 2 unacked frames and advance >=0.35s without ACK -> stall recovery resets unacked
-            self.assertEqual(daemon._dispatch_frame_to_clients([ws], b"f4"), 1)
-            self.assertEqual(daemon._client_unacked_frames[ws], 2)
-            fake_now[0] = 100.25
-            self.assertEqual(daemon._dispatch_frame_to_clients([ws], b"f5_blocked"), 0)
-            fake_now[0] = 100.62  # >= 0.35s since 100.20
-            self.assertEqual(daemon._dispatch_frame_to_clients([ws], b"f5_recovered"), 1)
-            self.assertEqual(daemon._client_unacked_frames[ws], 1)
+            # Advancing >=0.35s without ACK triggers stall recovery (resetting unacked count so stream never deadlocks)
+            daemon._client_last_frame_sent_ts[ws] = time.monotonic() - 0.50
+            daemon._dispatch_frame_to_clients([ws], b"f_recovered")
+            await asyncio.sleep(0.04)
+            self.assertEqual(len(ws.sent), credit_win + 2)
 
             # JSON {"ack_seq": N} clamps unacked >= 0
-            await daemon._process_frame_ack(ws, json.dumps({"ack_seq": 99}).encode("utf-8"))
-            await daemon._process_frame_ack(ws, json.dumps({"ack_seq": 100}).encode("utf-8"))
+            for seq_val in range(100, 100 + credit_win + 2):
+                await daemon._process_frame_ack(ws, json.dumps({"ack_seq": seq_val}).encode("utf-8"))
             self.assertEqual(daemon._client_unacked_frames[ws], 0)
+        finally:
+            await daemon.async_stop()
 
     async def test_02_encrypted_op_frame_ack_replay_and_disconnect_cleanup(self):
         self.assertEqual(agent_mod.OP_FRAME_ACK, 0x0E)
@@ -382,7 +392,7 @@ class TestFastCaptureAndBackoff(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(kwargs["pixel_format"], agent_mod.TJPF_BGRX)
         self.assertEqual(bytes(frame_320), snap_before)
 
-        # Downscale path reuses _scaled_bgrx and passes TJPF_BGRX
+        # Downscale path uses high-quality Pillow BOX/BILINEAR filter and passes TJPF_RGB
         frame_640 = _make_bgra_frame(640, 360, b=10, g=20, r=240)
         self.pipeline.set_target_resolution(320, 180)
         fake_sct.grab.side_effect = lambda _m: _make_shot(frame_640, 640, 360)
@@ -390,17 +400,11 @@ class TestFastCaptureAndBackoff(unittest.IsolatedAsyncioTestCase):
 
         self.pipeline.force_keyframe = True
         self.pipeline._grab_and_compress()
-        scaled1 = self.pipeline._scaled_bgrx
-        self.assertIsNotNone(scaled1)
-        self.assertEqual(scaled1.shape, (180, 320, 4))
-        self.assertTrue(scaled1.flags.c_contiguous)
+        self.pipeline.turbo.encode.assert_called_once()
         args, kwargs = self.pipeline.turbo.encode.call_args
-        self.assertIs(args[0], scaled1)
-        self.assertEqual(kwargs["pixel_format"], agent_mod.TJPF_BGRX)
-
-        self.pipeline.force_keyframe = True
-        self.pipeline._grab_and_compress()
-        self.assertIs(self.pipeline._scaled_bgrx, scaled1, "_scaled_bgrx must be reused across frames")
+        self.assertEqual(args[0].shape, (180, 320, 3))
+        self.assertTrue(args[0].flags.c_contiguous)
+        self.assertEqual(kwargs["pixel_format"], agent_mod.TJPF_RGB)
 
         # Pillow BGRX fallback preserves exact R/G/B colors
         self.pipeline.turbo = None

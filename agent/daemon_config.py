@@ -358,7 +358,7 @@ def _validate_and_sanitize_config(
         merged["discovery_port"] = raw_disc_port
 
     raw_fps = raw.get("target_fps")
-    if isinstance(raw_fps, int) and not isinstance(raw_fps, bool) and 5 <= raw_fps <= 60:
+    if isinstance(raw_fps, int) and not isinstance(raw_fps, bool) and 5 <= raw_fps <= 120:
         merged["target_fps"] = raw_fps
 
     # PIN issued timestamp & TTL

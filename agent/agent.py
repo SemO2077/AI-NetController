@@ -36,6 +36,7 @@ import types
 import zlib
 import base64
 from collections import OrderedDict
+from dataclasses import dataclass
 import ipaddress
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Set, Tuple, Any
@@ -84,18 +85,24 @@ except ImportError:
     mss = None
 
 try:
-    from PIL import Image
+    from PIL import Image, features as pil_features
 except ImportError:
     Image = None
+    pil_features = None
 
 try:
-    from turbojpeg import TurboJPEG, TJPF_RGB, TJPF_BGRX, TJSAMP_420, TJFLAG_FASTDCT
+    from turbojpeg import TurboJPEG, TJPF_RGB, TJPF_BGRX, TJSAMP_420, TJSAMP_444, TJFLAG_FASTDCT
 except ImportError:
-    TurboJPEG = None
-    TJPF_RGB = 0
-    TJPF_BGRX = 3
-    TJSAMP_420 = 2
-    TJFLAG_FASTDCT = 2048
+    try:
+        from turbojpeg import TurboJPEG, TJPF_RGB, TJPF_BGRX, TJSAMP_420, TJFLAG_FASTDCT
+        TJSAMP_444 = 0
+    except ImportError:
+        TurboJPEG = None
+        TJPF_RGB = 0
+        TJPF_BGRX = 3
+        TJSAMP_420 = 2
+        TJSAMP_444 = 0
+        TJFLAG_FASTDCT = 2048
 
 dxcam = None
 bettercam = None
@@ -177,6 +184,100 @@ except ImportError:
         from agent.multi_monitor_streamer import MultiMonitorStreamer
     except ImportError:
         MultiMonitorStreamer = None
+
+try:
+    from protocol_v2 import (
+        CODEC_H264_ANNEXB,
+        CODEC_JPEG,
+        CODEC_WEBP,
+        DirtyRectTile,
+        FLAG_FRAME_META,
+        FRAME_FLAG_CHROMA_444,
+        FRAME_FLAG_DIRTY_RECTS,
+        FRAME_FLAG_KEYFRAME,
+        FRAME_FLAG_SETTLING,
+        MAX_DIRTY_RECT_TILES,
+        NormalizedClientCaps,
+        normalize_client_caps,
+        pack_dirty_rect_tiles,
+        pack_frame_envelope,
+        parse_frame_ack,
+    )
+except ImportError:
+    try:
+        from agent.protocol_v2 import (
+            CODEC_H264_ANNEXB,
+            CODEC_JPEG,
+            CODEC_WEBP,
+            DirtyRectTile,
+            FLAG_FRAME_META,
+            FRAME_FLAG_CHROMA_444,
+            FRAME_FLAG_DIRTY_RECTS,
+            FRAME_FLAG_KEYFRAME,
+            FRAME_FLAG_SETTLING,
+            MAX_DIRTY_RECT_TILES,
+            NormalizedClientCaps,
+            normalize_client_caps,
+            pack_dirty_rect_tiles,
+            pack_frame_envelope,
+            parse_frame_ack,
+        )
+    except ImportError:
+        CODEC_H264_ANNEXB = 2
+        CODEC_JPEG = 0
+        CODEC_WEBP = 1
+        DirtyRectTile = None  # type: ignore[assignment,misc]
+        FLAG_FRAME_META = 0x10
+        FRAME_FLAG_CHROMA_444 = 0x04
+        FRAME_FLAG_DIRTY_RECTS = 0x02
+        FRAME_FLAG_KEYFRAME = 0x01
+        FRAME_FLAG_SETTLING = 0x08
+        MAX_DIRTY_RECT_TILES = 64
+        NormalizedClientCaps = None  # type: ignore[assignment,misc]
+        normalize_client_caps = None  # type: ignore[assignment]
+        pack_dirty_rect_tiles = None  # type: ignore[assignment]
+        pack_frame_envelope = None  # type: ignore[assignment]
+        parse_frame_ack = None  # type: ignore[assignment]
+
+PROTOCOL_V2_VERSION = 2
+
+try:
+    from stream_abr import EffectiveStreamTarget, StreamAbrManager
+except ImportError:
+    try:
+        from agent.stream_abr import EffectiveStreamTarget, StreamAbrManager
+    except ImportError:
+        EffectiveStreamTarget = None  # type: ignore[assignment,misc]
+        StreamAbrManager = None  # type: ignore[assignment,misc]
+
+try:
+    from dxgi_capture import (
+        DxgiDesktopDuplicator,
+        WinTimerPeriodGuard,
+        coalesce_dirty_rects,
+        compute_numpy_dirty_rects,
+    )
+except ImportError:
+    try:
+        from agent.dxgi_capture import (
+            DxgiDesktopDuplicator,
+            WinTimerPeriodGuard,
+            coalesce_dirty_rects,
+            compute_numpy_dirty_rects,
+        )
+    except ImportError:
+        DxgiDesktopDuplicator = None  # type: ignore[assignment,misc]
+        WinTimerPeriodGuard = None  # type: ignore[assignment,misc]
+        coalesce_dirty_rects = None  # type: ignore[assignment]
+        compute_numpy_dirty_rects = None  # type: ignore[assignment]
+
+try:
+    from hw_video_encoder import MediaFoundationH264Encoder
+except ImportError:
+    try:
+        from agent.hw_video_encoder import MediaFoundationH264Encoder
+    except ImportError:
+        MediaFoundationH264Encoder = None  # type: ignore[assignment,misc]
 
 try:
     from ai_host_companion import (
@@ -995,13 +1096,17 @@ class CursorOverlayCompositor:
 
     def __init__(self) -> None:
         self._sprite_cache: "OrderedDict[int, Tuple[Any, Any, int, int]]" = OrderedDict()
+        self._scaled_np_cache: "OrderedDict[Tuple[int, int, int], Tuple[Any, Any, int, int]]" = OrderedDict()
         self._fallback_np: Optional[Tuple[Any, Any, int, int]] = None
         self._fallback_pil: Optional[Tuple[Any, int, int]] = None
         self._pil_cache: "OrderedDict[int, Tuple[Any, Any, int, int]]" = OrderedDict()
+        self._scaled_pil_cache: "OrderedDict[Tuple[int, int, int], Tuple[Any, Any, int, int]]" = OrderedDict()
 
     def clear_caches(self) -> None:
         self._sprite_cache.clear()
+        self._scaled_np_cache.clear()
         self._pil_cache.clear()
+        self._scaled_pil_cache.clear()
 
     @staticmethod
     def _ensure_win32_bindings() -> Tuple[Any, Any]:
@@ -1258,6 +1363,40 @@ class CursorOverlayCompositor:
                 return native
         return self._get_fallback_arrow_np()
 
+    def _scale_np_sprite(
+        self,
+        hcursor: int,
+        sprite: Tuple[Any, Any, int, int],
+        scale: float,
+    ) -> Tuple[Any, Any, int, int]:
+        if scale >= 0.96 or scale <= 0.05 or Image is None or np is None:
+            return sprite
+        rgba, xor_mask, hx, hy = sprite
+        sh, sw = int(rgba.shape[0]), int(rgba.shape[1])
+        new_sw = max(6, int(round(sw * scale)))
+        new_sh = max(6, int(round(sh * scale)))
+        if new_sw >= sw and new_sh >= sh:
+            return sprite
+        cache_key = (int(hcursor or 0), new_sw, new_sh)
+        cached = self._scaled_np_cache.get(cache_key)
+        if cached is not None:
+            self._scaled_np_cache.move_to_end(cache_key)
+            return cached
+        pil_sp = Image.fromarray(rgba, mode="RGBA").resize((new_sw, new_sh), Image.Resampling.BILINEAR)
+        scaled_rgba = np.ascontiguousarray(np.asarray(pil_sp, dtype=np.uint8))
+        scaled_xor = None
+        if xor_mask is not None:
+            xor_u8 = xor_mask.astype(np.uint8) * 255
+            xor_im = Image.fromarray(xor_u8, mode="L").resize((new_sw, new_sh), Image.Resampling.NEAREST)
+            scaled_xor = np.asarray(xor_im, dtype=np.uint8) > 127
+        nhx = max(0, min(new_sw - 1, int(round(hx * new_sw / max(1, sw)))))
+        nhy = max(0, min(new_sh - 1, int(round(hy * new_sh / max(1, sh)))))
+        out = (scaled_rgba, scaled_xor, nhx, nhy)
+        if len(self._scaled_np_cache) >= self._MAX_SPRITE_CACHE * 2:
+            self._scaled_np_cache.popitem(last=False)
+        self._scaled_np_cache[cache_key] = out
+        return out
+
     def composite_on_numpy(
         self,
         frame_arr: Any,
@@ -1265,6 +1404,7 @@ class CursorOverlayCompositor:
         cursor_y: int,
         hcursor: int = 0,
         is_bgr: bool = False,
+        scale: float = 1.0,
     ) -> bool:
         """
         Alpha-blends cursor sprite onto a writable numpy frame (H, W, 3) RGB or (H, W, 4) BGRA/BGRX.
@@ -1281,6 +1421,8 @@ class CursorOverlayCompositor:
             sprite = self._resolve_np_sprite(hcursor)
             if sprite is None:
                 return False
+            if scale < 0.96:
+                sprite = self._scale_np_sprite(hcursor, sprite, scale)
             rgba, xor_mask, hx, hy = sprite
             sh, sw = int(rgba.shape[0]), int(rgba.shape[1])
 
@@ -1322,6 +1464,7 @@ class CursorOverlayCompositor:
         cursor_x: int,
         cursor_y: int,
         hcursor: int = 0,
+        scale: float = 1.0,
     ) -> bool:
         """Composites cursor sprite onto a Pillow RGB image cleanly without crashing on edges."""
         if Image is None or img is None:
@@ -1354,6 +1497,28 @@ class CursorOverlayCompositor:
                     return False
                 pil_im, hx, hy = fb
 
+            if 0.05 < scale < 0.96:
+                sw, sh = pil_im.size
+                new_sw = max(6, int(round(sw * scale)))
+                new_sh = max(6, int(round(sh * scale)))
+                if new_sw < sw or new_sh < sh:
+                    ckey = (int(hcursor or 0), new_sw, new_sh)
+                    scached = self._scaled_pil_cache.get(ckey)
+                    if scached is not None:
+                        self._scaled_pil_cache.move_to_end(ckey)
+                        pil_im, xor_mask, hx, hy = scached
+                    else:
+                        pil_im = pil_im.resize((new_sw, new_sh), Image.Resampling.BILINEAR)
+                        if xor_mask is not None and np is not None:
+                            xor_u8 = xor_mask.astype(np.uint8) * 255
+                            xor_im = Image.fromarray(xor_u8, mode="L").resize((new_sw, new_sh), Image.Resampling.NEAREST)
+                            xor_mask = np.asarray(xor_im, dtype=np.uint8) > 127
+                        hx = max(0, min(new_sw - 1, int(round(hx * new_sw / max(1, sw)))))
+                        hy = max(0, min(new_sh - 1, int(round(hy * new_sh / max(1, sh)))))
+                        if len(self._scaled_pil_cache) >= self._MAX_SPRITE_CACHE * 2:
+                            self._scaled_pil_cache.popitem(last=False)
+                        self._scaled_pil_cache[ckey] = (pil_im, xor_mask, hx, hy)
+
             dx0 = int(cursor_x) - int(hx)
             dy0 = int(cursor_y) - int(hy)
             img.paste(pil_im, (dx0, dy0), pil_im)
@@ -1372,18 +1537,36 @@ class CursorOverlayCompositor:
             return False
 
 
+@dataclass
+class _CapturedFrame:
+    """Snapshot metadata for one slot in the 3-buffer decoupled capture pipeline."""
+    slot_idx: int
+    seq: int
+    ts_us: int
+    width: int
+    height: int
+    left: int
+    top: int
+    dirty_rects: Optional[List[Tuple[int, int, int, int]]]
+    unchanged: bool
+    pointer_visible: Optional[bool]
+    pointer_x: int
+    pointer_y: int
+    from_dxgi: bool
+
+
 # =====================================================================
-# HIGH-EFFICIENCY SCREEN CAPTURE PIPELINE (TURBOJPEG + ADAPTIVE THROTTLING)
+# HIGH-EFFICIENCY SCREEN CAPTURE PIPELINE (DXGI + H.264 + TURBOJPEG + DIRTY-RECTS)
 # =====================================================================
 class AdaptiveScreenPipeline:
     """
-    Zero-Jank desktop capture pipeline:
-    - Adaptive FPS: 1-2 FPS during static screens (<1.5% CPU), surges to 60 FPS on motion.
-    - Uses libjpeg-turbo (PyTurboJPEG) for sub-5ms hardware encoding.
-    - Reusable pre-allocated memory buffers to avoid garbage collection spikes.
-    - Thread-safe screen capture with clean resource disposal.
+    Zero-Jank desktop capture & heterogeneous encode pipeline:
+    - Decoupled capture thread -> 3-slot triple buffer -> encode worker overlap.
+    - Native DXGI Desktop Duplication (multi-adapter) with automatic MSS fallback & cooldown self-healing.
+    - Pillow BOX / BILINEAR / LANCZOS downscaling (zero nearest-neighbor aliasing), adaptive 4:4:4/4:2:0 chroma,
+      upgraded crisp settling frames, dirty-rect tile batching, and Windows Media Foundation H.264.
     """
-    def __init__(self, target_resolution: Tuple[int, int] = (1280, 720)):
+    def __init__(self, target_resolution: Tuple[int, int] = (1920, 1080)):
         if platform.system() == "Windows":
             try:
                 u32 = ctypes.windll.user32
@@ -1399,14 +1582,18 @@ class AdaptiveScreenPipeline:
                     ctypes.windll.user32.SetProcessDPIAware()
                 except Exception:
                     pass
-        self.target_res = target_resolution
+        self.target_res = (
+            max(320, min(5120, int(target_resolution[0]))),
+            max(240, min(2160, int(target_resolution[1]))),
+        )
         self.target_fps: int = 60
         self.last_frame_hash: Optional[int] = 0
         self._last_diff_sample: Optional[bytes] = None
         self._last_encoded_frame: Optional[bytes] = None
         self.grid_hashes: List[int] = []
         self.consecutive_static = 0
-        self.jpeg_quality = 50
+        self.jpeg_quality = 80
+        self.chroma_444: bool = False
         self.monitor_index = 1
         self.force_keyframe = False
         self.last_capture_rect: Optional[Tuple[int, int, int, int]] = None
@@ -1416,7 +1603,9 @@ class AdaptiveScreenPipeline:
         self.show_cursor: bool = os.environ.get("AI_HIDE_CURSOR") != "1"
         self.cursor_compositor = CursorOverlayCompositor()
         self._last_cursor_state: Optional[Tuple[int, int, int]] = None
+        self._last_cursor_box: Optional[Tuple[int, int, int, int]] = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ScreenEncoder")
+        self._snapshot_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="SnapshotEncoder")
         self.is_running = True
 
         # Initialize TurboJPEG
@@ -1440,7 +1629,114 @@ class AdaptiveScreenPipeline:
         self._dxgi_cam: Any = None
         self._dxgi_mon_idx: Optional[int] = None
         self._dxgi_disabled: bool = False
+        self._dxgi_retry_after: float = 0.0
         self._last_dxgi_arr: Optional[Any] = None
+
+        # Native DXGI Desktop Duplication + Media Foundation H.264
+        self._dxgi_duplicator = DxgiDesktopDuplicator() if DxgiDesktopDuplicator is not None else None
+        self._last_dxgi_full_bgra: Optional[Any] = None
+        self._last_dxgi_dims: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._prev_capture_bgra: Optional[Any] = None
+        self._v2_last_frame_dims: Optional[Tuple[int, int]] = None
+        self._h264_encoder: Optional[Any] = None
+        self._h264_lock = threading.Lock()
+        self._h264_probed: Optional[bool] = None
+        self._h264_backend_name: str = ""
+        self._h264_needs_idr: bool = True
+        self._webp_supported: Optional[bool] = None
+
+        # 2-stage decoupled capture thread -> 3-slot triple buffer
+        self._cap_slots: List[Optional[Any]] = [None, None, None]
+        self._cap_ready_idx: int = -1
+        self._cap_read_idx: int = -1
+        self._cap_lock = threading.Lock()
+        self._cap_latest_meta: Optional[_CapturedFrame] = None
+        self._cap_seq: int = 0
+        self._cap_consumed_seq: int = 0
+        self._cap_active_event = threading.Event()
+        self._cap_stop_event = threading.Event()
+        self._cap_wake_event = threading.Event()
+        self._cap_thread: Optional[threading.Thread] = None
+        self._force_async_capture: bool = False
+
+    def is_webp_supported(self) -> bool:
+        if self._webp_supported is None:
+            if Image is None:
+                self._webp_supported = False
+            elif pil_features is not None:
+                try:
+                    self._webp_supported = bool(pil_features.check("webp"))
+                except Exception:
+                    self._webp_supported = False
+            else:
+                self._webp_supported = True
+        return bool(self._webp_supported)
+
+    def is_h264_available(self) -> bool:
+        if (
+            MediaFoundationH264Encoder is None
+            or platform.system() != "Windows"
+            or os.environ.get("AI_HEADLESS") == "1"
+            or os.environ.get("AI_DISABLE_MF_H264") == "1"
+        ):
+            return False
+        with self._h264_lock:
+            if self._h264_encoder is not None:
+                return bool(self._h264_encoder.available)
+            if self._h264_probed is not None:
+                return self._h264_probed
+            try:
+                probe = MediaFoundationH264Encoder(
+                    width=1280, height=720, fps=60, bitrate_bps=6_000_000, prefer_hardware=True
+                )
+                ok = bool(probe.available)
+                self._h264_backend_name = probe.backend_name if ok else ""
+                probe.close()
+                self._h264_probed = ok
+            except Exception:
+                self._h264_probed = False
+            return bool(self._h264_probed)
+
+    def _get_or_init_h264_encoder(
+        self, width: int, height: int, fps: int, bitrate_bps: int
+    ) -> Optional[Any]:
+        if not self.is_h264_available() or MediaFoundationH264Encoder is None:
+            return None
+        w = max(160, min(4096, int(width) & ~1))
+        h = max(90, min(2160, int(height) & ~1))
+        f = max(5, min(120, int(fps)))
+        bps = max(500_000, min(50_000_000, int(bitrate_bps)))
+        with self._h264_lock:
+            if self._h264_encoder is None:
+                enc = MediaFoundationH264Encoder(
+                    width=w, height=h, fps=f, bitrate_bps=bps, prefer_hardware=True
+                )
+                if not enc.available:
+                    self._h264_probed = False
+                    enc.close()
+                    return None
+                self._h264_encoder = enc
+                self._h264_backend_name = enc.backend_name
+                self._h264_needs_idr = True
+                return enc
+            if (self._h264_encoder.width, self._h264_encoder.height, self._h264_encoder.fps) != (w, h, f):
+                if not self._h264_encoder.reconfigure(w, h, fps=f, bitrate_bps=bps):
+                    return None
+                self._h264_needs_idr = True
+            elif abs(self._h264_encoder.bitrate_bps - bps) > max(250_000, int(self._h264_encoder.bitrate_bps * 0.12)):
+                self._h264_encoder.set_bitrate(bps)
+            return self._h264_encoder
+
+    def _release_h264_encoder(self) -> None:
+        with self._h264_lock:
+            enc = self._h264_encoder
+            self._h264_encoder = None
+            self._h264_needs_idr = True
+        if enc is not None:
+            try:
+                enc.close()
+            except Exception:
+                pass
 
     def _is_real_mss(self) -> bool:
         if mss is None or type(mss) is not types.ModuleType:
@@ -1453,12 +1749,34 @@ class AdaptiveScreenPipeline:
             return False
         return True
 
+    def _can_use_native_dxgi(self) -> bool:
+        if platform.system() != "Windows" or os.environ.get("AI_HEADLESS") == "1":
+            return False
+        if np is None or dxcam is not None or bettercam is not None:
+            return False
+        if self._dxgi_duplicator is None or not self._dxgi_duplicator.is_available:
+            return False
+        return self._is_real_mss()
+
     def _can_use_dxgi(self) -> bool:
         if platform.system() != "Windows" or os.environ.get("AI_HEADLESS") == "1":
             return False
-        if self._dxgi_disabled or np is None or (dxcam is None and bettercam is None):
+        if self._dxgi_disabled and time.monotonic() < self._dxgi_retry_after:
             return False
+        if np is None or (dxcam is None and bettercam is None):
+            return False
+        self._dxgi_disabled = False
         return self._is_real_mss()
+
+    def _can_use_async_capture(self) -> bool:
+        if not self.is_running or np is None:
+            return False
+        if getattr(type(self), "_grab_and_compress", None) is not None:
+            if "_grab_and_compress" in self.__dict__:
+                return False
+        if self._force_async_capture:
+            return True
+        return self._is_real_mss() and os.environ.get("AI_HEADLESS") != "1"
 
     def _release_dxgi_cam(self) -> None:
         cam = self._dxgi_cam
@@ -1499,6 +1817,7 @@ class AdaptiveScreenPipeline:
             if expected_w > 0 and expected_h > 0 and arr.shape[:2] != (expected_h, expected_w):
                 self._release_dxgi_cam()
                 self._dxgi_disabled = True
+                self._dxgi_retry_after = time.monotonic() + 2.0
                 return None
             if not arr.flags.c_contiguous:
                 arr = np.ascontiguousarray(arr)
@@ -1508,10 +1827,10 @@ class AdaptiveScreenPipeline:
             logger.debug("DXGI capture fallback to MSS: %s", exc)
             self._release_dxgi_cam()
             self._dxgi_disabled = True
+            self._dxgi_retry_after = time.monotonic() + 2.0
             return None
 
-    def _grab_raw_monitor_frame(self) -> Optional[Tuple[Optional[Any], Optional[Any], int, int, int, int]]:
-        """Captures active monitor via DXGI Desktop Duplication when available, else thread-local MSS."""
+    def _get_active_monitor_info(self) -> Tuple[Any, Optional[List[Any]], int, Optional[Dict[str, Any]], int, int, int, int]:
         sct = self._get_mss()
         monitors = getattr(sct, "monitors", None) if sct is not None else None
         idx = self.monitor_index
@@ -1524,6 +1843,38 @@ class AdaptiveScreenPipeline:
             mon_top = int(monitor.get("top", 0))
             exp_w = int(monitor.get("width", 0))
             exp_h = int(monitor.get("height", 0))
+        return sct, monitors, idx, monitor, mon_left, mon_top, exp_w, exp_h
+
+    def _grab_native_dxgi(
+        self,
+        idx: int,
+        mon_left: int,
+        mon_top: int,
+        exp_w: int,
+        exp_h: int,
+        timeout_ms: int = 8,
+    ) -> Optional[Any]:
+        if not self._can_use_native_dxgi() or self._dxgi_duplicator is None:
+            return None
+        mon_rect = (mon_left, mon_top, mon_left + exp_w, mon_top + exp_h) if (exp_w > 0 and exp_h > 0) else None
+        res = self._dxgi_duplicator.grab(timeout_ms=timeout_ms, monitor_rect=mon_rect, monitor_index=idx)
+        if res is None:
+            return None
+        if not res.unchanged and res.frame_bgra is not None:
+            if (
+                self._last_dxgi_full_bgra is None
+                or self._last_dxgi_full_bgra.shape != res.frame_bgra.shape
+            ):
+                self._last_dxgi_full_bgra = np.empty_like(res.frame_bgra)
+            np.copyto(self._last_dxgi_full_bgra, res.frame_bgra)
+            self._last_dxgi_dims = (res.left, res.top, res.width, res.height)
+        elif res.unchanged and self._last_dxgi_full_bgra is None:
+            return None
+        return res
+
+    def _grab_raw_monitor_frame(self) -> Optional[Tuple[Optional[Any], Optional[Any], int, int, int, int]]:
+        """Captures active monitor via DXGI Desktop Duplication when available, else thread-local MSS."""
+        sct, monitors, idx, monitor, mon_left, mon_top, exp_w, exp_h = self._get_active_monitor_info()
 
         dxgi_arr = self._grab_dxgi_frame(idx, exp_w, exp_h)
         if dxgi_arr is not None:
@@ -1541,6 +1892,20 @@ class AdaptiveScreenPipeline:
             int(raw_shot.width),
             int(raw_shot.height),
         )
+
+    def invalidate_mss_monitors(self) -> None:
+        """Clears cached monitor bounds on real MSS instances after display hot-plug or DPI change."""
+        with self._sct_lock:
+            scts = list(self._worker_scts)
+        local_sct = getattr(self._local, "sct", None)
+        if local_sct is not None and local_sct not in scts:
+            scts.append(local_sct)
+        for sct in scts:
+            if type(sct).__module__.split(".")[0] == "mss" and hasattr(sct, "_monitors"):
+                try:
+                    sct._monitors = None
+                except Exception:
+                    pass
 
     def _get_mss(self):
         """Returns thread-local mss instance."""
@@ -1569,14 +1934,183 @@ class AdaptiveScreenPipeline:
             except Exception:
                 pass
 
+    def start_capture_thread(self) -> None:
+        if not self._can_use_async_capture():
+            return
+        self._cap_stop_event.clear()
+        self._cap_active_event.set()
+        if self._cap_thread is None or not self._cap_thread.is_alive():
+            self._cap_thread = threading.Thread(
+                target=self._capture_producer_loop,
+                daemon=True,
+                name="ScreenCapture",
+            )
+            self._cap_thread.start()
+
+    def pause_capture_thread(self) -> None:
+        self._cap_active_event.clear()
+
+    def stop_capture_thread(self) -> None:
+        self._cap_stop_event.set()
+        self._cap_active_event.set()
+        self._cap_wake_event.set()
+        t = self._cap_thread
+        self._cap_thread = None
+        if t is not None and t.is_alive() and threading.current_thread() is not t:
+            t.join(timeout=1.5)
+        self._cap_active_event.clear()
+
+    def _pick_write_slot_locked(self) -> int:
+        for idx in range(3):
+            if idx != self._cap_ready_idx and idx != self._cap_read_idx:
+                return idx
+        return 0
+
+    def _capture_once_to_slot(self) -> bool:
+        """Captures one frame into the triple buffer and publishes metadata."""
+        if np is None:
+            return False
+        sct, monitors, idx, monitor, mon_left, mon_top, exp_w, exp_h = self._get_active_monitor_info()
+        ts_us = int(time.monotonic() * 1_000_000)
+
+        # 1. Native DXGI Desktop Duplication path
+        if self._can_use_native_dxgi():
+            timeout_ms = min(16, max(4, int(1000 // max(5, self.target_fps))))
+            dx_res = self._grab_native_dxgi(idx, mon_left, mon_top, exp_w, exp_h, timeout_ms=timeout_ms)
+            if dx_res is not None:
+                self._consecutive_grab_errors = 0
+                if dx_res.unchanged and self._cap_latest_meta is not None:
+                    with self._cap_lock:
+                        self._cap_seq += 1
+                        self._cap_latest_meta = _CapturedFrame(
+                            slot_idx=self._cap_ready_idx,
+                            seq=self._cap_seq,
+                            ts_us=ts_us,
+                            width=dx_res.width or self._cap_latest_meta.width,
+                            height=dx_res.height or self._cap_latest_meta.height,
+                            left=dx_res.left,
+                            top=dx_res.top,
+                            dirty_rects=[],
+                            unchanged=True,
+                            pointer_visible=dx_res.pointer_visible,
+                            pointer_x=dx_res.pointer_x,
+                            pointer_y=dx_res.pointer_y,
+                            from_dxgi=True,
+                        )
+                    return True
+                if dx_res.frame_bgra is not None:
+                    h_s, w_s = int(dx_res.frame_bgra.shape[0]), int(dx_res.frame_bgra.shape[1])
+                    with self._cap_lock:
+                        w_idx = self._pick_write_slot_locked()
+                    slot = self._cap_slots[w_idx]
+                    if slot is None or slot.shape != (h_s, w_s, 4):
+                        slot = np.empty((h_s, w_s, 4), dtype=np.uint8)
+                        self._cap_slots[w_idx] = slot
+                    np.copyto(slot, dx_res.frame_bgra)
+                    with self._cap_lock:
+                        self._cap_seq += 1
+                        self._cap_ready_idx = w_idx
+                        self._cap_latest_meta = _CapturedFrame(
+                            slot_idx=w_idx,
+                            seq=self._cap_seq,
+                            ts_us=ts_us,
+                            width=w_s,
+                            height=h_s,
+                            left=dx_res.left,
+                            top=dx_res.top,
+                            dirty_rects=dx_res.dirty_rects,
+                            unchanged=False,
+                            pointer_visible=dx_res.pointer_visible,
+                            pointer_x=dx_res.pointer_x,
+                            pointer_y=dx_res.pointer_y,
+                            from_dxgi=True,
+                        )
+                    return True
+
+        # 2. MSS / legacy DXCam fallback path
+        grabbed = self._grab_raw_monitor_frame()
+        if grabbed is None:
+            return False
+        dxgi_arr, raw_shot, g_left, g_top, w_s, h_s = grabbed
+        self._consecutive_grab_errors = 0
+        if dxgi_arr is not None:
+            src_arr = dxgi_arr
+        else:
+            raw_buf = getattr(raw_shot, "raw", None)
+            if raw_buf is None:
+                raw_buf = raw_shot.bgra
+            src_arr = np.frombuffer(raw_buf, dtype=np.uint8).reshape((h_s, w_s, 4))
+
+        with self._cap_lock:
+            w_idx = self._pick_write_slot_locked()
+            prev_ready_idx = self._cap_ready_idx
+        slot = self._cap_slots[w_idx]
+        if slot is None or slot.shape != (h_s, w_s, 4):
+            slot = np.empty((h_s, w_s, 4), dtype=np.uint8)
+            self._cap_slots[w_idx] = slot
+        np.copyto(slot, src_arr)
+
+        prev_slot = self._cap_slots[prev_ready_idx] if prev_ready_idx >= 0 else None
+        dirty_rects: Optional[List[Tuple[int, int, int, int]]] = None
+        unchanged = False
+        if prev_slot is not None and prev_slot.shape == slot.shape and compute_numpy_dirty_rects is not None:
+            dirty_rects = compute_numpy_dirty_rects(prev_slot, slot, tile_size=64, max_tiles=32, max_area_ratio=0.55)
+            if dirty_rects is not None and len(dirty_rects) == 0:
+                unchanged = True
+
+        with self._cap_lock:
+            self._cap_seq += 1
+            self._cap_ready_idx = w_idx
+            self._cap_latest_meta = _CapturedFrame(
+                slot_idx=w_idx,
+                seq=self._cap_seq,
+                ts_us=ts_us,
+                width=w_s,
+                height=h_s,
+                left=g_left,
+                top=g_top,
+                dirty_rects=dirty_rects,
+                unchanged=unchanged,
+                pointer_visible=None,
+                pointer_x=0,
+                pointer_y=0,
+                from_dxgi=(dxgi_arr is not None),
+            )
+        return True
+
+    def _capture_producer_loop(self) -> None:
+        while not self._cap_stop_event.is_set():
+            if not self._cap_active_event.is_set():
+                self._cap_active_event.wait(timeout=0.25)
+                continue
+            t0 = time.perf_counter()
+            try:
+                self._capture_once_to_slot()
+            except Exception as exc:
+                self._consecutive_grab_errors += 1
+                self._reset_local_mss()
+                now_mono = time.monotonic()
+                if (now_mono - self._last_capture_err_log) >= 15.0:
+                    self._last_capture_err_log = now_mono
+                    logger.warning("Capture producer error (self-healing): %s", exc)
+            period = 1.0 / float(max(5, min(120, self.target_fps)))
+            if self.consecutive_static > 10:
+                period = max(period, 0.04)
+            rem = period - (time.perf_counter() - t0)
+            if rem > 0.0005:
+                self._cap_wake_event.wait(timeout=rem)
+            self._cap_wake_event.clear()
+
     def set_target_resolution(self, width: int, height: int):
-        """Dynamically adjusts target capture resolution matching mobile viewport (VIEWPORT_RESIZE)."""
-        w = max(320, min(3840, width))
-        h = max(240, min(2160, height))
+        """Dynamically adjusts target capture resolution matching client viewport (VIEWPORT_RESIZE)."""
+        w = max(320, min(5120, int(width)))
+        h = max(240, min(2160, int(height)))
         self.target_res = (w, h)
         self.last_stream_size = None
         self._last_encoded_frame = None
+        self._v2_last_frame_dims = None
         self.force_keyframe = True
+        self._h264_needs_idr = True
         logger.info(f"Screen grabber resolution dynamically matched to {w}x{h}")
 
     def set_quality(self, quality: int):
@@ -1586,14 +2120,54 @@ class AdaptiveScreenPipeline:
         self.force_keyframe = True
 
     def set_target_fps(self, fps: int) -> None:
-        """Clamps and updates target stream capture rate (5..60 FPS)."""
+        """Clamps and updates target stream capture rate (5..120 FPS)."""
         try:
-            clamped = max(5, min(60, int(fps)))
+            clamped = max(5, min(120, int(fps)))
         except (TypeError, ValueError):
             return
         self.target_fps = clamped
 
-    def _encode_jpeg_pillow(self, img: Any, quality: Optional[int] = None) -> bytes:
+    def _encode_pil_image(
+        self,
+        img: Any,
+        quality: Optional[int] = None,
+        *,
+        chroma_444: bool = False,
+        codec_id: int = CODEC_JPEG,
+        is_settling: bool = False,
+    ) -> bytes:
+        q = self.jpeg_quality if quality is None else max(15, min(95, int(quality)))
+        if codec_id == CODEC_JPEG and self.turbo is not None and np is not None:
+            try:
+                rgb_arr = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+                return self.turbo.encode(
+                    rgb_arr,
+                    quality=q,
+                    pixel_format=TJPF_RGB,
+                    jpeg_subsample=TJSAMP_444 if chroma_444 else TJSAMP_420,
+                    flags=0 if (chroma_444 or is_settling) else TJFLAG_FASTDCT,
+                )
+            except Exception as tj_err:
+                logger.debug(f"TurboJPEG RGB encode fallback to Pillow: {tj_err}")
+        buf = getattr(self._local, 'bio_buf', None)
+        if buf is None:
+            buf = io.BytesIO()
+            self._local.bio_buf = buf
+        else:
+            buf.seek(0)
+            buf.truncate(0)
+        if codec_id == CODEC_WEBP and self.is_webp_supported():
+            img.save(buf, format="WEBP", quality=q, method=1 if is_settling else 0)
+        else:
+            img.save(buf, format="JPEG", quality=q, optimize=False, subsampling=0 if chroma_444 else 2)
+        return buf.getvalue()
+
+    def _encode_jpeg_pillow(
+        self,
+        img: Any,
+        quality: Optional[int] = None,
+        chroma_444: bool = False,
+    ) -> bytes:
         buf = getattr(self._local, 'bio_buf', None)
         if buf is None:
             buf = io.BytesIO()
@@ -1602,8 +2176,37 @@ class AdaptiveScreenPipeline:
             buf.seek(0)
             buf.truncate(0)
         q = self.jpeg_quality if quality is None else max(15, min(95, int(quality)))
-        img.save(buf, format="JPEG", quality=q, optimize=False, subsampling=2)
+        img.save(buf, format="JPEG", quality=q, optimize=False, subsampling=0 if chroma_444 else 2)
         return buf.getvalue()
+
+    @staticmethod
+    def _choose_resample(scale: float, is_settling: bool = False) -> Any:
+        if Image is None:
+            return None
+        if is_settling:
+            return Image.Resampling.LANCZOS
+        if scale <= 0.75:
+            return Image.Resampling.BOX
+        return Image.Resampling.BILINEAR
+
+    def _compute_scaled_dims(
+        self,
+        w_shot: int,
+        h_shot: int,
+        target_w: int,
+        target_h: int,
+        *,
+        align_16: bool = False,
+    ) -> Tuple[int, int]:
+        if w_shot <= target_w and h_shot <= target_h:
+            return max(2, w_shot & ~1), max(2, h_shot & ~1)
+        scale = min(1.0, target_w / max(1, w_shot), target_h / max(1, h_shot))
+        align = 16 if align_16 else 2
+        out_w = max(align, (int(round(w_shot * scale)) // align) * align)
+        out_h = max(align, (int(round(h_shot * scale)) // align) * align)
+        out_w = min(w_shot & ~1, out_w)
+        out_h = min(h_shot & ~1, out_h)
+        return max(2, out_w), max(2, out_h)
 
     def _downscale_and_encode_bgrx(
         self,
@@ -1618,66 +2221,52 @@ class AdaptiveScreenPipeline:
         scaled_cursor: Optional[Tuple[int, int, int]],
         quality: int,
         prefer_bilinear_pil: bool = False,
+        chroma_444: bool = False,
+        is_settling: bool = False,
+        codec_id: int = CODEC_JPEG,
+        bgra_arr: Optional[Any] = None,
     ) -> Optional[bytes]:
-        """Downsamples directly into a reusable contiguous (out_h, out_w, 4) BGRX buffer and encodes."""
-        if np is not None and img32 is not None:
-            cache_key = (w_shot, h_shot, out_w, out_h)
-            cached = getattr(self, cache_attr, None)
-            if cached is not None and cached[0] == cache_key and isinstance(cached[1], tuple):
-                yi_col, xi = cached[1]
-            else:
-                yi_col = ((np.arange(out_h, dtype=np.intp) * h_shot) // out_h)[:, None]
-                xi = (np.arange(out_w, dtype=np.intp) * w_shot) // out_w
-                setattr(self, cache_attr, (cache_key, (yi_col, xi)))
-
-            bgrx_buf = getattr(self, buf_attr, None)
-            if bgrx_buf is None or bgrx_buf.shape != (out_h, out_w, 4):
-                bgrx_buf = np.empty((out_h, out_w, 4), dtype=np.uint8)
-                setattr(self, buf_attr, bgrx_buf)
-
-            scaled_u32 = bgrx_buf.view(np.uint32).reshape((out_h, out_w))
-            scaled_u32[:] = img32[yi_col, xi]
-
-            if scaled_cursor is not None:
-                self.cursor_compositor.composite_on_numpy(
-                    bgrx_buf,
-                    scaled_cursor[0],
-                    scaled_cursor[1],
-                    hcursor=scaled_cursor[2],
-                    is_bgr=True,
-                )
-
-            if self.turbo is not None:
-                try:
-                    return self.turbo.encode(
-                        bgrx_buf,
-                        quality=quality,
-                        pixel_format=TJPF_BGRX,
-                        jpeg_subsample=TJSAMP_420,
-                        flags=TJFLAG_FASTDCT,
+        """Downsamples via Pillow BOX/BILINEAR/LANCZOS (zero nearest-neighbor aliasing) and encodes."""
+        if Image is not None:
+            raw_src = None
+            if bgra_arr is not None:
+                raw_src = bgra_arr
+            elif img32 is not None:
+                raw_src = img32
+            elif raw_shot is not None:
+                raw_src = getattr(raw_shot, "raw", None)
+                if raw_src is None:
+                    raw_src = raw_shot.bgra
+            if raw_src is not None:
+                img = Image.frombuffer("RGB", (w_shot, h_shot), raw_src, "raw", "BGRX", 0, 1)
+                scale = min(out_w / max(1, w_shot), out_h / max(1, h_shot))
+                resample = self._choose_resample(scale, is_settling=bool(is_settling or prefer_bilinear_pil))
+                img = img.resize((out_w, out_h), resample)
+                if scaled_cursor is not None:
+                    self.cursor_compositor.composite_on_pil(
+                        img,
+                        scaled_cursor[0],
+                        scaled_cursor[1],
+                        hcursor=scaled_cursor[2],
+                        scale=scale,
                     )
-                except Exception as tj_err:
-                    logger.debug(f"TurboJPEG resized encode fallback to Pillow: {tj_err}")
-
-            if Image is not None:
-                img = Image.frombuffer("RGB", (out_w, out_h), bgrx_buf, "raw", "BGRX", 0, 1)
-                return self._encode_jpeg_pillow(img, quality=quality)
-
-        if Image is not None and raw_shot is not None:
-            raw_buf = getattr(raw_shot, "raw", None)
-            if raw_buf is None:
-                raw_buf = raw_shot.bgra
-            img = Image.frombuffer("RGB", raw_shot.size, raw_buf, "raw", "BGRX", 0, 1)
-            resample = Image.Resampling.BILINEAR if prefer_bilinear_pil else Image.Resampling.NEAREST
-            img = img.resize((out_w, out_h), resample)
-            if scaled_cursor is not None:
-                self.cursor_compositor.composite_on_pil(
-                    img,
-                    scaled_cursor[0],
-                    scaled_cursor[1],
-                    hcursor=scaled_cursor[2],
-                )
-            return self._encode_jpeg_pillow(img, quality=quality)
+                if codec_id == CODEC_WEBP and self.is_webp_supported():
+                    return self._encode_pil_image(
+                        img, quality=quality, chroma_444=chroma_444, codec_id=CODEC_WEBP, is_settling=is_settling
+                    )
+                if self.turbo is not None and np is not None:
+                    try:
+                        rgb_arr = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+                        return self.turbo.encode(
+                            rgb_arr,
+                            quality=quality,
+                            pixel_format=TJPF_RGB,
+                            jpeg_subsample=TJSAMP_444 if chroma_444 else TJSAMP_420,
+                            flags=0 if (chroma_444 or is_settling) else TJFLAG_FASTDCT,
+                        )
+                    except Exception as tj_err:
+                        logger.debug(f"TurboJPEG resized encode fallback to Pillow: {tj_err}")
+                return self._encode_jpeg_pillow(img, quality=quality, chroma_444=chroma_444)
 
         return None
 
@@ -1691,11 +2280,14 @@ class AdaptiveScreenPipeline:
         h_shot: int,
         cursor_local: Optional[Tuple[int, int, int]],
         quality: int,
+        chroma_444: bool = False,
+        is_settling: bool = False,
+        codec_id: int = CODEC_JPEG,
     ) -> Optional[bytes]:
         """Encodes a 1:1 native frame using zero-copy / preallocated buffer with TurboJPEG or Pillow."""
         cursor_composited_in_work = False
         work_buf = None
-        if self.turbo is not None and bgra_arr is not None:
+        if codec_id == CODEC_JPEG and self.turbo is not None and bgra_arr is not None:
             try:
                 encode_arr = bgra_arr
                 if cursor_local is not None:
@@ -1717,8 +2309,8 @@ class AdaptiveScreenPipeline:
                     encode_arr,
                     quality=quality,
                     pixel_format=TJPF_BGRX,
-                    jpeg_subsample=TJSAMP_420,
-                    flags=TJFLAG_FASTDCT,
+                    jpeg_subsample=TJSAMP_444 if chroma_444 else TJSAMP_420,
+                    flags=0 if (chroma_444 or is_settling) else TJFLAG_FASTDCT,
                 )
             except Exception as tj_err:
                 logger.debug(f"TurboJPEG encode fallback to Pillow: {tj_err}")
@@ -1726,8 +2318,8 @@ class AdaptiveScreenPipeline:
             if cursor_composited_in_work and work_buf is not None:
                 img = Image.frombuffer("RGB", (w_shot, h_shot), work_buf, "raw", "BGRX", 0, 1)
             else:
-                if dxgi_arr is not None:
-                    raw_src = bgra_arr
+                if dxgi_arr is not None or bgra_arr is not None:
+                    raw_src = bgra_arr if bgra_arr is not None else dxgi_arr
                 else:
                     raw_src = getattr(raw_shot, "raw", None)
                     if raw_src is None:
@@ -1740,7 +2332,11 @@ class AdaptiveScreenPipeline:
                         cursor_local[1],
                         hcursor=cursor_local[2],
                     )
-            return self._encode_jpeg_pillow(img, quality=quality)
+            if codec_id == CODEC_WEBP and self.is_webp_supported():
+                return self._encode_pil_image(
+                    img, quality=quality, chroma_444=chroma_444, codec_id=CODEC_WEBP, is_settling=is_settling
+                )
+            return self._encode_jpeg_pillow(img, quality=quality, chroma_444=chroma_444)
         return None
 
     def capture_snapshot(self, max_width: int = 640, max_height: int = 360, quality: int = 55) -> Optional[bytes]:
@@ -1748,8 +2344,8 @@ class AdaptiveScreenPipeline:
         Grabs and downscales a lightweight preview JPEG cleanly without mutating
         active stream target_res, jpeg_quality, or delta hash state.
         """
-        max_w = max(160, min(1920, int(max_width)))
-        max_h = max(90, min(1080, int(max_height)))
+        max_w = max(160, min(2560, int(max_width)))
+        max_h = max(90, min(1440, int(max_height)))
         snap_quality = max(15, min(95, int(quality)))
         try:
             grabbed = self._grab_raw_monitor_frame()
@@ -1774,8 +2370,8 @@ class AdaptiveScreenPipeline:
                 img32 = bgra_arr.view(np.uint32).reshape((h_shot, w_shot))
 
             scale = min(1.0, max_w / max(1, w_shot), max_h / max(1, h_shot))
-            out_w = max(1, int(round(w_shot * scale)))
-            out_h = max(1, int(round(h_shot * scale)))
+            out_w = max(2, int(round(w_shot * scale)) & ~1)
+            out_h = max(2, int(round(h_shot * scale)) & ~1)
             if out_w < w_shot or out_h < h_shot:
                 scaled_cursor: Optional[Tuple[int, int, int]] = None
                 if cursor_local is not None:
@@ -1794,6 +2390,8 @@ class AdaptiveScreenPipeline:
                     scaled_cursor,
                     snap_quality,
                     prefer_bilinear_pil=True,
+                    chroma_444=False,
+                    bgra_arr=bgra_arr,
                 )
 
             return self._encode_full_res_frame(
@@ -1811,26 +2409,70 @@ class AdaptiveScreenPipeline:
             self._reset_local_mss()
             return None
 
+    def _resolve_cursor_for_frame(
+        self,
+        mon_left: int,
+        mon_top: int,
+        w_shot: int,
+        h_shot: int,
+        from_dxgi: bool = False,
+        pointer_visible: Optional[bool] = None,
+        pointer_x: int = 0,
+        pointer_y: int = 0,
+    ) -> Optional[Tuple[int, int, int]]:
+        if not self.show_cursor:
+            return None
+        if from_dxgi and pointer_visible is False:
+            # Either hidden or already software-composited by DWM -> avoid double cursor
+            return None
+        if from_dxgi and pointer_visible is True:
+            state = self.cursor_compositor.get_cursor_screen_state()
+            hcursor = state[2] if state is not None else 0
+            if 0 <= pointer_x < w_shot and 0 <= pointer_y < h_shot:
+                return (int(pointer_x), int(pointer_y), hcursor)
+        return self.cursor_compositor.get_monitor_cursor(mon_left, mon_top, w_shot, h_shot)
+
     def _grab_and_compress(self) -> Tuple[Optional[bytes], bool]:
-        """Worker function running inside ThreadPoolExecutor."""
+        """Worker function running inside ThreadPoolExecutor (legacy single-JPEG path)."""
         force_send = self.force_keyframe
         try:
-            grabbed = self._grab_raw_monitor_frame()
-            if grabbed is None:
-                return None, False
-            dxgi_arr, raw_shot, mon_left, mon_top, w_shot, h_shot = grabbed
+            sct, monitors, idx, monitor, mon_left, mon_top, exp_w, exp_h = self._get_active_monitor_info()
+            dx_res = self._grab_native_dxgi(idx, mon_left, mon_top, exp_w, exp_h, timeout_ms=8)
+            dxgi_arr = None
+            raw_shot = None
+            from_dxgi = False
+            pointer_visible: Optional[bool] = None
+            pointer_x = 0
+            pointer_y = 0
+            dx_unchanged = False
+            if dx_res is not None:
+                from_dxgi = True
+                pointer_visible = dx_res.pointer_visible
+                pointer_x = dx_res.pointer_x
+                pointer_y = dx_res.pointer_y
+                dx_unchanged = bool(dx_res.unchanged)
+                dxgi_arr = self._last_dxgi_full_bgra if dx_unchanged else dx_res.frame_bgra
+                mon_left = dx_res.left
+                mon_top = dx_res.top
+                w_shot = dx_res.width or (int(dxgi_arr.shape[1]) if dxgi_arr is not None else exp_w)
+                h_shot = dx_res.height or (int(dxgi_arr.shape[0]) if dxgi_arr is not None else exp_h)
+            else:
+                grabbed = self._grab_raw_monitor_frame()
+                if grabbed is None:
+                    return None, False
+                dxgi_arr, raw_shot, mon_left, mon_top, w_shot, h_shot = grabbed
+                from_dxgi = dxgi_arr is not None
             self._consecutive_grab_errors = 0
 
-            self.last_capture_rect = (
-                mon_left,
-                mon_top,
-                w_shot,
-                h_shot,
-            )
+            self.last_capture_rect = (mon_left, mon_top, w_shot, h_shot)
 
-            cursor_local: Optional[Tuple[int, int, int]] = None
-            if self.show_cursor:
-                cursor_local = self.cursor_compositor.get_monitor_cursor(mon_left, mon_top, w_shot, h_shot)
+            cursor_local = self._resolve_cursor_for_frame(
+                mon_left, mon_top, w_shot, h_shot,
+                from_dxgi=from_dxgi,
+                pointer_visible=pointer_visible,
+                pointer_x=pointer_x,
+                pointer_y=pointer_y,
+            )
             cursor_moved = cursor_local != self._last_cursor_state
             self._last_cursor_state = cursor_local
 
@@ -1841,7 +2483,6 @@ class AdaptiveScreenPipeline:
                 self.force_keyframe = False
                 self.consecutive_static = 0
 
-            # Fast 2D strided multi-channel frame delta detector (covers all 4 BGRA bytes across full viewport)
             img32 = None
             bgra_arr = None
             if np is not None:
@@ -1854,16 +2495,19 @@ class AdaptiveScreenPipeline:
                         raw_buf = raw_shot.bgra
                     bgra_arr = np.frombuffer(raw_buf, dtype=np.uint8).reshape((h_shot, w_shot, 4))
                     img32 = bgra_arr.view(np.uint32).reshape((h_shot, w_shot))
-                sample_bytes = img32[::8, ::16].tobytes()
-                current_hash = zlib.adler32(sample_bytes)
-                frame_unchanged = (
-                    (not force_send)
-                    and (not cursor_moved)
-                    and (self._last_diff_sample is not None)
-                    and (sample_bytes == self._last_diff_sample)
-                )
-                self._last_diff_sample = sample_bytes
-                self.last_frame_hash = current_hash
+                if dx_unchanged:
+                    frame_unchanged = (not force_send) and (not cursor_moved)
+                else:
+                    sample_bytes = img32[::8, ::16].tobytes()
+                    current_hash = zlib.adler32(sample_bytes)
+                    frame_unchanged = (
+                        (not force_send)
+                        and (not cursor_moved)
+                        and (self._last_diff_sample is not None)
+                        and (sample_bytes == self._last_diff_sample)
+                    )
+                    self._last_diff_sample = sample_bytes
+                    self.last_frame_hash = current_hash
             else:
                 raw_mv = memoryview(raw_shot.raw)
                 current_hash = zlib.adler32(raw_mv[::257].tobytes())
@@ -1887,15 +2531,16 @@ class AdaptiveScreenPipeline:
                 self.grid_hashes = new_grid
                 frame_unchanged = (not force_send) and (not cursor_moved) and is_static and (grid_changed_count == 0)
 
-            # Encode one settling frame on consecutive_static == 0, then short-circuit idle frames
+            # Encode one crisp settling frame on consecutive_static == 0, then short-circuit idle frames
             if frame_unchanged and self.consecutive_static >= 1:
                 return None, True
 
-            # Dynamic aspect-preserving downsampling (never upscale beyond native capture size)
+            is_settling = bool(frame_unchanged and self.consecutive_static == 0)
+            eff_q = min(95, self.jpeg_quality + 10) if is_settling else self.jpeg_quality
+            use_444 = bool(is_settling or self.chroma_444)
+
             if w_shot > self.target_res[0] or h_shot > self.target_res[1]:
-                scale = min(1.0, self.target_res[0] / max(1, w_shot), self.target_res[1] / max(1, h_shot))
-                out_w = max(1, int(round(w_shot * scale)))
-                out_h = max(1, int(round(h_shot * scale)))
+                out_w, out_h = self._compute_scaled_dims(w_shot, h_shot, self.target_res[0], self.target_res[1])
                 if out_w < w_shot or out_h < h_shot:
                     self.last_stream_size = (out_w, out_h)
                     scaled_cursor: Optional[Tuple[int, int, int]] = None
@@ -1913,15 +2558,17 @@ class AdaptiveScreenPipeline:
                         out_w,
                         out_h,
                         scaled_cursor,
-                        self.jpeg_quality,
-                        prefer_bilinear_pil=bool(force_send or frame_unchanged),
+                        eff_q,
+                        prefer_bilinear_pil=bool(force_send or is_settling),
+                        chroma_444=use_444,
+                        is_settling=is_settling,
+                        bgra_arr=bgra_arr,
                     )
                     if encoded is not None:
                         self._last_encoded_frame = encoded
                         return encoded, frame_unchanged
 
             self.last_stream_size = (w_shot, h_shot)
-
             encoded = self._encode_full_res_frame(
                 "_work_bgra",
                 dxgi_arr,
@@ -1930,7 +2577,9 @@ class AdaptiveScreenPipeline:
                 w_shot,
                 h_shot,
                 cursor_local,
-                self.jpeg_quality,
+                eff_q,
+                chroma_444=use_444,
+                is_settling=is_settling,
             )
             if encoded is not None:
                 self._last_encoded_frame = encoded
@@ -1948,6 +2597,442 @@ class AdaptiveScreenPipeline:
                 logger.warning(f"Screen capture failed (self-healing MSS handle): {e}")
             return None, False
 
+    def _encode_dirty_rect_tiles_from_pil(
+        self,
+        img: Any,
+        dirty_rects: List[Tuple[int, int, int, int]],
+        quality: int,
+        chroma_444: bool,
+        codec_id: int,
+        is_settling: bool,
+    ) -> Optional[bytes]:
+        if DirtyRectTile is None or pack_dirty_rect_tiles is None or not dirty_rects:
+            return None
+        fw, fh = img.size
+        tiles: List[Any] = []
+        for rx, ry, rw, rh in dirty_rects[:MAX_DIRTY_RECT_TILES]:
+            x0 = max(0, min(fw - 1, int(rx)))
+            y0 = max(0, min(fh - 1, int(ry)))
+            x1 = max(x0 + 1, min(fw, int(rx) + int(rw)))
+            y1 = max(y0 + 1, min(fh, int(ry) + int(rh)))
+            crop = img.crop((x0, y0, x1, y1))
+            tbytes = self._encode_pil_image(
+                crop, quality=quality, chroma_444=chroma_444, codec_id=codec_id, is_settling=is_settling
+            )
+            if tbytes:
+                tiles.append(DirtyRectTile(x=x0, y=y0, width=x1 - x0, height=y1 - y0, data=tbytes))
+        if not tiles:
+            return None
+        return pack_dirty_rect_tiles(tiles, fw, fh)
+
+    def _grab_and_encode_bundle_sync(
+        self,
+        *,
+        h264_target: Optional[Any] = None,
+        v2_image_target: Optional[Any] = None,
+        legacy_target: Optional[Any] = None,
+        need_v2_keyframe: bool = False,
+        need_h264_keyframe: bool = False,
+    ) -> Dict[str, Any]:
+        """Captures (from triple-buffer or sync grab) and encodes heterogeneous client payloads."""
+        force_send = bool(self.force_keyframe or need_v2_keyframe or need_h264_keyframe)
+        bundle: Dict[str, Any] = {
+            "has_update": False,
+            "is_settling": False,
+            "capture_ts_us": int(time.monotonic() * 1_000_000),
+            "h264_payload": None,
+            "h264_is_keyframe": False,
+            "v2_full_payload": None,
+            "v2_full_is_settling": False,
+            "v2_dirty_payload": None,
+            "v2_dirty_is_settling": False,
+            "legacy_jpeg": None,
+            "stream_size": None,
+        }
+        try:
+            bgra_arr = None
+            raw_shot = None
+            from_dxgi = False
+            pointer_visible: Optional[bool] = None
+            pointer_x = 0
+            pointer_y = 0
+            dirty_rects: Optional[List[Tuple[int, int, int, int]]] = None
+            cap_unchanged = False
+            mon_left, mon_top, w_shot, h_shot = 0, 0, 0, 0
+            ts_us = bundle["capture_ts_us"]
+
+            # 1. Read from 3-slot triple buffer if background capture producer is active
+            meta: Optional[_CapturedFrame] = None
+            if self._cap_thread is not None and self._cap_thread.is_alive():
+                with self._cap_lock:
+                    if self._cap_latest_meta is not None and self._cap_ready_idx >= 0:
+                        meta = self._cap_latest_meta
+                        self._cap_read_idx = self._cap_ready_idx
+                        slot_arr = self._cap_slots[self._cap_read_idx]
+                        if slot_arr is not None:
+                            bgra_arr = slot_arr
+                            mon_left, mon_top = meta.left, meta.top
+                            w_shot, h_shot = meta.width, meta.height
+                            ts_us = meta.ts_us
+                            from_dxgi = meta.from_dxgi
+                            pointer_visible = meta.pointer_visible
+                            pointer_x, pointer_y = meta.pointer_x, meta.pointer_y
+                            dirty_rects = meta.dirty_rects
+                            if meta.seq == self._cap_consumed_seq:
+                                cap_unchanged = True
+                            else:
+                                cap_unchanged = meta.unchanged
+                            self._cap_consumed_seq = meta.seq
+
+            # 2. Fallback to synchronous capture when capture thread is not active / no slot yet
+            if bgra_arr is None:
+                sct, monitors, idx, monitor, m_left, m_top, exp_w, exp_h = self._get_active_monitor_info()
+                dx_res = self._grab_native_dxgi(idx, m_left, m_top, exp_w, exp_h, timeout_ms=8)
+                if dx_res is not None:
+                    from_dxgi = True
+                    pointer_visible = dx_res.pointer_visible
+                    pointer_x, pointer_y = dx_res.pointer_x, dx_res.pointer_y
+                    cap_unchanged = bool(dx_res.unchanged)
+                    bgra_arr = self._last_dxgi_full_bgra if cap_unchanged else dx_res.frame_bgra
+                    dirty_rects = dx_res.dirty_rects
+                    mon_left, mon_top = dx_res.left, dx_res.top
+                    w_shot = dx_res.width or (int(bgra_arr.shape[1]) if bgra_arr is not None else exp_w)
+                    h_shot = dx_res.height or (int(bgra_arr.shape[0]) if bgra_arr is not None else exp_h)
+                else:
+                    grabbed = self._grab_raw_monitor_frame()
+                    if grabbed is None:
+                        return bundle
+                    dxgi_arr, raw_shot, mon_left, mon_top, w_shot, h_shot = grabbed
+                    from_dxgi = dxgi_arr is not None
+                    if np is not None:
+                        if dxgi_arr is not None:
+                            bgra_arr = dxgi_arr
+                        else:
+                            raw_buf = getattr(raw_shot, "raw", None)
+                            if not isinstance(raw_buf, (bytes, bytearray, memoryview)):
+                                raw_buf = raw_shot.bgra
+                            bgra_arr = np.frombuffer(raw_buf, dtype=np.uint8).reshape((h_shot, w_shot, 4))
+                        if (
+                            self._prev_capture_bgra is not None
+                            and self._prev_capture_bgra.shape == bgra_arr.shape
+                            and compute_numpy_dirty_rects is not None
+                        ):
+                            dirty_rects = compute_numpy_dirty_rects(
+                                self._prev_capture_bgra, bgra_arr, tile_size=64, max_tiles=32, max_area_ratio=0.55
+                            )
+                            if dirty_rects is not None and len(dirty_rects) == 0:
+                                cap_unchanged = True
+                        if self._prev_capture_bgra is None or self._prev_capture_bgra.shape != bgra_arr.shape:
+                            self._prev_capture_bgra = np.empty_like(bgra_arr)
+                        np.copyto(self._prev_capture_bgra, bgra_arr)
+
+            if bgra_arr is None or w_shot <= 0 or h_shot <= 0:
+                return bundle
+
+            bundle["capture_ts_us"] = ts_us
+            self._consecutive_grab_errors = 0
+            self.last_capture_rect = (mon_left, mon_top, w_shot, h_shot)
+
+            cursor_local = self._resolve_cursor_for_frame(
+                mon_left, mon_top, w_shot, h_shot,
+                from_dxgi=from_dxgi,
+                pointer_visible=pointer_visible,
+                pointer_x=pointer_x,
+                pointer_y=pointer_y,
+            )
+            cursor_moved = cursor_local != self._last_cursor_state
+            prev_cursor_box = self._last_cursor_box
+            self._last_cursor_state = cursor_local
+            if cursor_local is not None:
+                self._last_cursor_box = (
+                    max(0, cursor_local[0] - 64),
+                    max(0, cursor_local[1] - 64),
+                    128,
+                    128,
+                )
+            else:
+                self._last_cursor_box = None
+
+            if self.force_keyframe:
+                self.force_keyframe = False
+                self.consecutive_static = 0
+
+            frame_unchanged = bool((not force_send) and (not cursor_moved) and cap_unchanged)
+
+            if frame_unchanged and self.consecutive_static >= 1:
+                self.consecutive_static += 1
+                return bundle
+
+            is_settling = bool(frame_unchanged and self.consecutive_static == 0)
+            if frame_unchanged:
+                self.consecutive_static += 1
+            else:
+                self.consecutive_static = 0
+            bundle["is_settling"] = is_settling
+
+            # Include old + new cursor bounding boxes in dirty rects if cursor moved
+            if cursor_moved and dirty_rects is not None and coalesce_dirty_rects is not None:
+                extra_rects = list(dirty_rects)
+                if prev_cursor_box is not None:
+                    extra_rects.append(prev_cursor_box)
+                if self._last_cursor_box is not None:
+                    extra_rects.append(self._last_cursor_box)
+                dirty_rects = coalesce_dirty_rects(
+                    extra_rects, w_shot, h_shot, align=16, pad=2, max_tiles=32, max_area_ratio=0.55
+                )
+
+            # Prepare composited BGRA copy if cursor is visible (only once per tick when needed)
+            composited_bgra = bgra_arr
+            if cursor_local is not None and np is not None:
+                if self._work_bgra is None or self._work_bgra.shape != (h_shot, w_shot, 4):
+                    self._work_bgra = np.empty((h_shot, w_shot, 4), dtype=np.uint8)
+                np.copyto(self._work_bgra, bgra_arr)
+                self.cursor_compositor.composite_on_numpy(
+                    self._work_bgra,
+                    cursor_local[0],
+                    cursor_local[1],
+                    hcursor=cursor_local[2],
+                    is_bgr=True,
+                )
+                composited_bgra = self._work_bgra
+
+            # A. H.264 stream encoding (motion ticks when not settling)
+            if h264_target is not None and pack_frame_envelope is not None and not is_settling:
+                h_w, h_h = self._compute_scaled_dims(
+                    w_shot, h_shot, h264_target.width, h264_target.height,
+                    align_16=(w_shot > h264_target.width or h_shot > h264_target.height),
+                )
+                enc = self._get_or_init_h264_encoder(
+                    h_w, h_h, h264_target.fps, h264_target.h264_bitrate_bps
+                )
+                if enc is not None:
+                    force_idr = bool(need_h264_keyframe or self._h264_needs_idr)
+                    enc_res = enc.encode_bgra(
+                        composited_bgra, force_keyframe=force_idr, timestamp_us=ts_us
+                    )
+                    if enc_res is not None:
+                        annexb_bytes, is_idr = enc_res
+                        if annexb_bytes:
+                            self._h264_needs_idr = False
+                            fflags = FRAME_FLAG_KEYFRAME if is_idr else 0
+                            bundle["h264_payload"] = pack_frame_envelope(
+                                CODEC_H264_ANNEXB,
+                                fflags,
+                                h_w,
+                                h_h,
+                                ts_us,
+                                annexb_bytes,
+                                rect_count=0,
+                                quality=h264_target.quality,
+                            )
+                            bundle["h264_is_keyframe"] = bool(is_idr)
+                            bundle["stream_size"] = (h_w, h_h)
+                            self.last_stream_size = (h_w, h_h)
+                            bundle["has_update"] = True
+
+            # Determine if any v2 image / fallback clients need JPEG or WebP
+            eff_img_target = v2_image_target
+            if eff_img_target is None and h264_target is not None and bundle["h264_payload"] is None:
+                # Settling frame or H.264 fallback -> emit crisp JPEG/WebP envelope for H.264 peers
+                eff_img_target = h264_target
+                if is_settling:
+                    self._h264_needs_idr = True
+
+            cached_full_jpeg: Optional[Tuple[Tuple[int, int, int, bool], bytes]] = None
+
+            if eff_img_target is not None and pack_frame_envelope is not None and Image is not None:
+                out_w, out_h = self._compute_scaled_dims(
+                    w_shot, h_shot, eff_img_target.width, eff_img_target.height, align_16=False
+                )
+                eff_q = min(95, eff_img_target.quality + 10) if is_settling else eff_img_target.quality
+                use_444 = bool(is_settling or eff_img_target.chroma_444)
+                codec_id = CODEC_WEBP if (is_settling and eff_img_target.codec_id == CODEC_WEBP and self.is_webp_supported() and out_w * out_h <= 2560 * 1440) else CODEC_JPEG
+                bundle["stream_size"] = (out_w, out_h)
+                self.last_stream_size = (out_w, out_h)
+
+                # Build Pillow RGB frame only if scaled or WebP or dirty-rect cropping needed
+                scaled_pil: Optional[Any] = None
+                scale = min(out_w / max(1, w_shot), out_h / max(1, h_shot))
+
+                def _get_target_pil() -> Any:
+                    nonlocal scaled_pil
+                    if scaled_pil is None:
+                        base_img = Image.frombuffer("RGB", (w_shot, h_shot), composited_bgra, "raw", "BGRX", 0, 1)
+                        if out_w < w_shot or out_h < h_shot:
+                            scaled_pil = base_img.resize(
+                                (out_w, out_h), self._choose_resample(scale, is_settling=is_settling)
+                            )
+                        else:
+                            scaled_pil = base_img
+                    return scaled_pil
+
+                # Dirty-rect tile batch when small region changed and base dimensions match
+                can_dirty = (
+                    eff_img_target.use_dirty_rects
+                    and not is_settling
+                    and dirty_rects is not None
+                    and len(dirty_rects) > 0
+                    and self._v2_last_frame_dims == (out_w, out_h)
+                )
+                if can_dirty and coalesce_dirty_rects is not None:
+                    if out_w == w_shot and out_h == h_shot:
+                        scaled_rects = dirty_rects
+                    else:
+                        mapped: List[Tuple[int, int, int, int]] = []
+                        sx_r = out_w / float(w_shot)
+                        sy_r = out_h / float(h_shot)
+                        for rx, ry, rw, rh in dirty_rects:
+                            nx0 = int(math.floor(rx * sx_r))
+                            ny0 = int(math.floor(ry * sy_r))
+                            nx1 = int(math.ceil((rx + rw) * sx_r))
+                            ny1 = int(math.ceil((ry + rh) * sy_r))
+                            if nx1 > nx0 and ny1 > ny0:
+                                mapped.append((nx0, ny0, nx1 - nx0, ny1 - ny0))
+                        scaled_rects = coalesce_dirty_rects(
+                            mapped, out_w, out_h, align=16, pad=0, max_tiles=32, max_area_ratio=0.55
+                        )
+                    if scaled_rects:
+                        packed_tiles = self._encode_dirty_rect_tiles_from_pil(
+                            _get_target_pil(), scaled_rects, eff_q, use_444, CODEC_JPEG, False
+                        )
+                        if packed_tiles:
+                            dflags = FRAME_FLAG_DIRTY_RECTS | (FRAME_FLAG_CHROMA_444 if use_444 else 0)
+                            bundle["v2_dirty_payload"] = pack_frame_envelope(
+                                CODEC_JPEG,
+                                dflags,
+                                out_w,
+                                out_h,
+                                ts_us,
+                                packed_tiles,
+                                rect_count=min(len(scaled_rects), MAX_DIRTY_RECT_TILES),
+                                quality=eff_q,
+                            )
+                            bundle["has_update"] = True
+
+                # Full keyframe for newly-joined/resyncing v2 clients, settling frames, or >55% updates
+                if need_v2_keyframe or bundle["v2_dirty_payload"] is None or is_settling:
+                    if out_w == w_shot and out_h == h_shot and codec_id == CODEC_JPEG and self.turbo is not None:
+                        full_bytes = self.turbo.encode(
+                            composited_bgra,
+                            quality=eff_q,
+                            pixel_format=TJPF_BGRX,
+                            jpeg_subsample=TJSAMP_444 if use_444 else TJSAMP_420,
+                            flags=0 if (use_444 or is_settling) else TJFLAG_FASTDCT,
+                        )
+                    else:
+                        full_bytes = self._encode_pil_image(
+                            _get_target_pil(),
+                            quality=eff_q,
+                            chroma_444=use_444,
+                            codec_id=codec_id,
+                            is_settling=is_settling,
+                        )
+                    if full_bytes:
+                        fflags = (
+                            FRAME_FLAG_KEYFRAME
+                            | (FRAME_FLAG_CHROMA_444 if use_444 else 0)
+                            | (FRAME_FLAG_SETTLING if is_settling else 0)
+                        )
+                        bundle["v2_full_payload"] = pack_frame_envelope(
+                            codec_id,
+                            fflags,
+                            out_w,
+                            out_h,
+                            ts_us,
+                            full_bytes,
+                            rect_count=0,
+                            quality=eff_q,
+                        )
+                        bundle["v2_full_is_settling"] = is_settling
+                        self._v2_last_frame_dims = (out_w, out_h)
+                        if codec_id == CODEC_JPEG:
+                            cached_full_jpeg = ((out_w, out_h, eff_q, use_444), full_bytes)
+                            self._last_encoded_frame = full_bytes
+                        bundle["has_update"] = True
+
+            # C. Legacy v1 raw JPEG clients (flags & 0x10 == 0)
+            if legacy_target is not None:
+                l_w, l_h = self._compute_scaled_dims(
+                    w_shot, h_shot, legacy_target.width, legacy_target.height, align_16=False
+                )
+                l_q = min(95, legacy_target.quality + 10) if is_settling else legacy_target.quality
+                l_444 = bool(is_settling or legacy_target.chroma_444)
+                if cached_full_jpeg is not None and cached_full_jpeg[0] == (l_w, l_h, l_q, l_444):
+                    legacy_bytes = cached_full_jpeg[1]
+                elif l_w < w_shot or l_h < h_shot:
+                    legacy_bytes = self._downscale_and_encode_bgrx(
+                        "_scaled_bgrx",
+                        "_resize_cache",
+                        None,
+                        raw_shot,
+                        w_shot,
+                        h_shot,
+                        l_w,
+                        l_h,
+                        None,  # cursor already composited onto composited_bgra
+                        l_q,
+                        prefer_bilinear_pil=is_settling,
+                        chroma_444=l_444,
+                        is_settling=is_settling,
+                        bgra_arr=composited_bgra,
+                    )
+                else:
+                    legacy_bytes = self._encode_full_res_frame(
+                        "_work_bgra",
+                        composited_bgra,
+                        raw_shot,
+                        composited_bgra,
+                        w_shot,
+                        h_shot,
+                        None,  # cursor already composited onto composited_bgra
+                        l_q,
+                        chroma_444=l_444,
+                        is_settling=is_settling,
+                    )
+                if legacy_bytes:
+                    bundle["legacy_jpeg"] = legacy_bytes
+                    bundle["stream_size"] = bundle["stream_size"] or (l_w, l_h)
+                    self.last_stream_size = bundle["stream_size"]
+                    self._last_encoded_frame = legacy_bytes
+                    bundle["has_update"] = True
+
+            return bundle
+        except Exception as e:
+            self._consecutive_grab_errors += 1
+            if force_send:
+                self.force_keyframe = True
+            self._release_dxgi_cam()
+            self._reset_local_mss()
+            now_mono = time.monotonic()
+            if (now_mono - self._last_capture_err_log) >= 15.0:
+                self._last_capture_err_log = now_mono
+                logger.warning(f"Screen capture bundle failed (self-healing): {e}")
+            return bundle
+
+    async def get_next_frame_bundle(
+        self,
+        *,
+        h264_target: Optional[Any] = None,
+        v2_image_target: Optional[Any] = None,
+        legacy_target: Optional[Any] = None,
+        need_v2_keyframe: bool = False,
+        need_h264_keyframe: bool = False,
+    ) -> Dict[str, Any]:
+        if not self.is_running:
+            return {"has_update": False}
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self.executor,
+            functools.partial(
+                self._grab_and_encode_bundle_sync,
+                h264_target=h264_target,
+                v2_image_target=v2_image_target,
+                legacy_target=legacy_target,
+                need_v2_keyframe=need_v2_keyframe,
+                need_h264_keyframe=need_h264_keyframe,
+            ),
+        )
+
     async def get_next_frame(self) -> Optional[bytes]:
         """Asynchronously dispatches frame grabbing to worker thread."""
         if not self.is_running:
@@ -1963,27 +3048,60 @@ class AdaptiveScreenPipeline:
         return res
 
     def release_idle_buffers(self) -> None:
-        """Releases large reusable frame arrays and DXGI duplication session when no clients are streaming."""
+        """Releases large reusable frame arrays, DXGI duplication session, and H.264 encoder when idle."""
+        self.pause_capture_thread()
         self._release_dxgi_cam()
+        if self._dxgi_duplicator is not None:
+            try:
+                self._dxgi_duplicator.close()
+            except Exception:
+                pass
+        self._release_h264_encoder()
         self._work_bgra = None
         self._scaled_bgrx = None
         self._snapshot_bgrx = None
+        self._prev_capture_bgra = None
+        self._last_dxgi_full_bgra = None
+        self._cap_slots = [None, None, None]
+        self._cap_ready_idx = -1
+        self._cap_read_idx = -1
+        self._cap_latest_meta = None
+        self._v2_last_frame_dims = None
         self._last_encoded_frame = None
         self._last_diff_sample = None
         self._last_cursor_state = None
+        self._last_cursor_box = None
         self.force_keyframe = True
 
     def close(self):
-        """Shuts down executor and releases thread-local resources cleanly (idempotent)."""
-        if not self.is_running and not self._worker_scts and self._dxgi_cam is None:
+        """Shuts down capture thread, executors, H.264/DXGI, and thread-local resources cleanly."""
+        if (
+            not self.is_running
+            and not self._worker_scts
+            and self._dxgi_cam is None
+            and self._cap_thread is None
+            and self._h264_encoder is None
+        ):
             return
         self.is_running = False
-        # Wait for in-flight grab tasks to finish before closing mss / dxgi handles
+        self.stop_capture_thread()
+        # Wait for in-flight grab/snapshot tasks to finish before closing mss / dxgi handles
         self.executor.shutdown(wait=True, cancel_futures=True)
+        self._snapshot_executor.shutdown(wait=True, cancel_futures=True)
         self._release_dxgi_cam()
+        if self._dxgi_duplicator is not None:
+            try:
+                self._dxgi_duplicator.close()
+            except Exception:
+                pass
+        self._release_h264_encoder()
         self._work_bgra = None
         self._scaled_bgrx = None
         self._snapshot_bgrx = None
+        self._prev_capture_bgra = None
+        self._last_dxgi_full_bgra = None
+        self._cap_slots = [None, None, None]
+        self._cap_latest_meta = None
         self._last_encoded_frame = None
         self._last_diff_sample = None
         self._resize_cache = None
@@ -2135,6 +3253,7 @@ class HostAgentDaemon:
         self._client_replay: Dict[WebSocketServerProtocol, Any] = {}
         self._client_outbound_seq: Dict[WebSocketServerProtocol, int] = {}
         self._ws_write_locks: Dict[WebSocketServerProtocol, asyncio.Lock] = {}
+        self._ws_crypto_locks: Dict[WebSocketServerProtocol, asyncio.Lock] = {}
         self._pending_pairings: Dict[WebSocketServerProtocol, Tuple[bytearray, bytes, bytes, bytes, float]] = {}
         self._clients_need_keyframe: Set[WebSocketServerProtocol] = set()
         self._clients_explicit_sync: Set[WebSocketServerProtocol] = set()
@@ -2145,6 +3264,16 @@ class HostAgentDaemon:
         self._client_unacked_frames: Dict[WebSocketServerProtocol, int] = {}
         self._client_last_frame_sent_ts: Dict[WebSocketServerProtocol, float] = {}
         self._client_credit_waiting: Set[WebSocketServerProtocol] = set()
+        self._client_mailboxes: Dict[WebSocketServerProtocol, Any] = {}
+        self._client_mailbox_events: Dict[WebSocketServerProtocol, asyncio.Event] = {}
+        self._client_ack_events: Dict[WebSocketServerProtocol, asyncio.Event] = {}
+        self._client_sender_tasks: Dict[WebSocketServerProtocol, asyncio.Task] = {}
+        self._client_stall_since: Dict[WebSocketServerProtocol, float] = {}
+        self.abr_manager: Optional[Any] = (
+            StreamAbrManager(default_width=1920, default_height=1080, default_quality=80, default_fps=60)
+            if StreamAbrManager is not None
+            else None
+        )
         self._client_pressed_buttons: Dict[WebSocketServerProtocol, Set[str]] = {}
         self._pressed_buttons_lock = threading.Lock()
         self._crypto_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
@@ -2230,7 +3359,7 @@ class HostAgentDaemon:
             str(o).strip().lower() for o in (self.config.get("allowed_origins") or []) if str(o).strip()
         }
         self.security_profile: str = str(self.config.get("security_profile", "balanced"))
-        self.target_fps: int = max(5, min(60, int(self.config.get("target_fps", 60) or 60)))
+        self.target_fps: int = max(5, min(120, int(self.config.get("target_fps", 60) or 60)))
         self.is_paused: bool = bool(self.config.get("paused", False))
         self.blacklisted_ips: Set[str] = self._extract_blacklisted_ips(self.config.get("blacklisted_devices"))
         self._stream_paused_clients: Set[WebSocketServerProtocol] = set()
@@ -2298,6 +3427,9 @@ class HostAgentDaemon:
     def _wake_stream(self) -> None:
         """Signals the screen stream loop immediately after input or viewport activity."""
         self.screen_pipeline.consecutive_static = 0
+        cap_ev = getattr(self.screen_pipeline, "_cap_wake_event", None)
+        if cap_ev is not None:
+            cap_ev.set()
         ev = self._stream_wake_event
         if ev is not None and self.loop is not None and self.loop.is_running():
             if threading.get_ident() == self._loop_thread_id:
@@ -2571,7 +3703,7 @@ class HostAgentDaemon:
                     self.require_tls = bool(cfg.get("require_tls", self.require_tls))
                     self.security_profile = str(cfg.get("security_profile", self.security_profile))
                     raw_fps = cfg.get("target_fps")
-                    if isinstance(raw_fps, int) and not isinstance(raw_fps, bool) and 5 <= raw_fps <= 60:
+                    if isinstance(raw_fps, int) and not isinstance(raw_fps, bool) and 5 <= raw_fps <= 120:
                         self.target_fps = raw_fps
                         self.screen_pipeline.set_target_fps(raw_fps)
                     if isinstance(cfg.get("allowed_origins"), list):
@@ -2694,6 +3826,38 @@ class HostAgentDaemon:
         if ws in self.clients:
             self._ws_write_locks[ws] = lock
         return lock
+
+    def _get_ws_crypto_lock(self, ws: WebSocketServerProtocol) -> asyncio.Lock:
+        """Serializes per-socket sequence + AEAD nonce progression without holding the socket write lock."""
+        lock = self._ws_crypto_locks.get(ws)
+        if lock is not None:
+            return lock
+        lock = asyncio.Lock()
+        if ws in self.clients:
+            self._ws_crypto_locks[ws] = lock
+        return lock
+
+    @staticmethod
+    def _configure_accepted_socket(sock: Optional[socket.socket]) -> None:
+        if sock is None:
+            return
+        for opt_name, val in (
+            (getattr(socket, "TCP_NODELAY", None), 1),
+        ):
+            if opt_name is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt_name, val)
+                except Exception:
+                    pass
+        for opt_name, val in (
+            (getattr(socket, "SO_SNDBUF", None), 1_048_576),
+            (getattr(socket, "SO_RCVBUF", None), 524_288),
+        ):
+            if opt_name is not None:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, opt_name, val)
+                except Exception:
+                    pass
 
     async def _ws_send(self, ws: WebSocketServerProtocol, data: Any) -> None:
         """Serializes concurrent writes onto a WebSocket transport cleanly."""
@@ -2871,6 +4035,7 @@ class HostAgentDaemon:
                 compression=None,
                 max_size=MAX_WIRE_FRAME_SIZE,
                 max_queue=64,
+                write_limit=(1_048_576, 262_144),
                 open_timeout=10,
                 ping_interval=10,
                 ping_timeout=10,
@@ -2923,11 +4088,7 @@ class HostAgentDaemon:
         """Zero-dependency RFC 6455 WebSocket fallback with Origin check, control frames, and write lock."""
         try:
             sock = writer.get_extra_info("socket")
-            if sock is not None:
-                try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except Exception:
-                    pass
+            self._configure_accepted_socket(sock)
             key = None
             origin_hdr = None
             header_lines = 0
@@ -3458,6 +4619,18 @@ class HostAgentDaemon:
 
             for ws in list(self.clients):
                 self._schedule_ws_close_safe(ws, code=1008, reason="Emergency panic disconnect")
+            for task in list(self._client_sender_tasks.values()):
+                if task is not None and not task.done():
+                    try:
+                        task.cancel()
+                    except Exception:
+                        pass
+            self._client_sender_tasks.clear()
+            self._client_mailboxes.clear()
+            self._client_mailbox_events.clear()
+            self._client_ack_events.clear()
+            self._client_stall_since.clear()
+            self._ws_crypto_locks.clear()
             self.authenticated_clients.clear()
             self._clients_need_keyframe.clear()
             self._clients_explicit_sync.clear()
@@ -3469,6 +4642,9 @@ class HostAgentDaemon:
             self._client_last_frame_sent_ts.clear()
             self._client_credit_waiting.clear()
             self._stream_paused_clients.clear()
+            if self.abr_manager is not None:
+                for cid in list(getattr(self.abr_manager, "_profiles", {}).keys()):
+                    self.abr_manager.remove_client(cid)
             self._client_replay.clear()
             self._client_secrets.clear()
             self._latest_abs_move = None
@@ -3527,11 +4703,46 @@ class HostAgentDaemon:
                     return False
         return True
 
+    def _cleanup_client_stream_state(self, ws: WebSocketServerProtocol) -> None:
+        """Releases per-client sender tasks, mailboxes, locks, and ABR state cleanly."""
+        sender_task = self._client_sender_tasks.pop(ws, None)
+        if sender_task is not None and not sender_task.done():
+            try:
+                cur_task = asyncio.current_task()
+            except RuntimeError:
+                cur_task = None
+            if sender_task is not cur_task:
+                sender_task.cancel()
+        self._client_mailboxes.pop(ws, None)
+        ev = self._client_mailbox_events.pop(ws, None)
+        if ev is not None:
+            ev.set()
+        ack_ev = self._client_ack_events.pop(ws, None)
+        if ack_ev is not None:
+            ack_ev.set()
+        self._client_stall_since.pop(ws, None)
+        self._ws_crypto_locks.pop(ws, None)
+        self._ws_write_locks.pop(ws, None)
+        self._clients_need_keyframe.discard(ws)
+        self._clients_explicit_sync.discard(ws)
+        self._client_auth_ts.pop(ws, None)
+        self._client_frame_inflight.discard(ws)
+        self._client_frame_timeouts.pop(ws, None)
+        self._client_ack_capable.discard(ws)
+        self._client_unacked_frames.pop(ws, None)
+        self._client_last_frame_sent_ts.pop(ws, None)
+        self._client_credit_waiting.discard(ws)
+        self._stream_paused_clients.discard(ws)
+        if self.abr_manager is not None:
+            self.abr_manager.remove_client(ws)
+
     def _register_authenticated_client(self, ws: WebSocketServerProtocol, client_ip: str, resolved_client_id: str, label: str) -> None:
         self.authenticated_clients.add(ws)
         self._clients_need_keyframe.add(ws)
         self._client_auth_ts[ws] = time.monotonic()
         self.active_nonces.pop(ws, None)
+        if self.abr_manager is not None:
+            self.abr_manager.register_client(ws)
         if SlidingWindowReplayProtector is not None:
             self._client_replay[ws] = SlidingWindowReplayProtector(128)
         if self.chaos_shield:
@@ -3599,13 +4810,10 @@ class HostAgentDaemon:
         try:
             self.clients.add(ws)
             self._ws_write_locks[ws] = asyncio.Lock()
+            self._ws_crypto_locks[ws] = asyncio.Lock()
             ws_tr = getattr(ws, "transport", None)
             ws_sock = ws_tr.get_extra_info("socket") if ws_tr is not None and hasattr(ws_tr, "get_extra_info") else None
-            if ws_sock is not None:
-                try:
-                    ws_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except Exception:
-                    pass
+            self._configure_accepted_socket(ws_sock)
             logger.info("Client connected from %s", client_id)
 
             if self.chaos_shield:
@@ -3617,7 +4825,7 @@ class HostAgentDaemon:
             await self._ws_send(ws, pack_packet(OP_AUTH, nonce, seq=0))
 
             async for message in ws:
-                self._refresh_runtime_policies()
+                self._refresh_runtime_policies_throttled(0.25)
                 if self.is_paused:
                     await self._send_error(ws, "Daemon paused by host operator")
                     await ws.close(code=1013, reason="Daemon is paused by host operator")
@@ -4215,17 +5423,7 @@ class HostAgentDaemon:
             self._client_replay.pop(ws, None)
             self._client_secrets.pop(ws, None)
             self._client_outbound_seq.pop(ws, None)
-            self._ws_write_locks.pop(ws, None)
-            self._clients_need_keyframe.discard(ws)
-            self._clients_explicit_sync.discard(ws)
-            self._client_auth_ts.pop(ws, None)
-            self._client_frame_inflight.discard(ws)
-            self._client_frame_timeouts.pop(ws, None)
-            self._client_ack_capable.discard(ws)
-            self._client_unacked_frames.pop(ws, None)
-            self._client_last_frame_sent_ts.pop(ws, None)
-            self._client_credit_waiting.discard(ws)
-            self._stream_paused_clients.discard(ws)
+            self._cleanup_client_stream_state(ws)
             self._release_client_held_buttons(ws)
             was_authenticated = ws in self.authenticated_clients
             self.clients.discard(ws)
@@ -4296,32 +5494,46 @@ class HostAgentDaemon:
             await ws.close(code=1008, reason="Authentication failed")
 
     async def _process_frame_ack(self, ws: WebSocketServerProtocol, payload: bytes) -> None:
-        """Processes OP_FRAME_ACK (0x0E) decode acknowledgments and releases frame credits."""
-        acked_seq: Optional[int] = None
-        try:
-            stripped = payload.lstrip()
-            if len(payload) == 4 and not stripped.startswith(b'{'):
-                acked_seq = struct.unpack("!I", payload)[0]
-            elif stripped.startswith(b'{'):
-                data = json.loads(stripped.decode("utf-8"))
-                if isinstance(data, dict) and "ack_seq" in data:
-                    raw_val = data.get("ack_seq")
-                    if raw_val is not None and not isinstance(raw_val, bool):
-                        f_val = float(raw_val)
-                        if math.isfinite(f_val) and f_val >= 0:
-                            acked_seq = int(round(f_val))
-        except Exception:
-            acked_seq = None
-
-        if acked_seq is None:
-            return
+        """Processes OP_FRAME_ACK (0x0E) (4B, 12B v2, or JSON) decode acks + ABR telemetry."""
+        ack_v2 = parse_frame_ack(payload) if parse_frame_ack is not None else None
+        if ack_v2 is None:
+            acked_seq: Optional[int] = None
+            try:
+                stripped = payload.lstrip()
+                if len(payload) == 4 and not stripped.startswith(b'{'):
+                    acked_seq = struct.unpack("!I", payload)[0]
+                elif stripped.startswith(b'{'):
+                    data = json.loads(stripped.decode("utf-8"))
+                    if isinstance(data, dict) and "ack_seq" in data:
+                        raw_val = data.get("ack_seq")
+                        if raw_val is not None and not isinstance(raw_val, bool):
+                            f_val = float(raw_val)
+                            if math.isfinite(f_val) and f_val >= 0:
+                                acked_seq = int(round(f_val))
+            except Exception:
+                acked_seq = None
+            if acked_seq is None:
+                return
+        else:
+            acked_seq = ack_v2.ack_seq
 
         self._client_ack_capable.add(ws)
         prev_unacked = self._client_unacked_frames.get(ws, 0)
         self._client_unacked_frames[ws] = max(0, prev_unacked - 1)
+        self._client_stall_since.pop(ws, None)
         was_waiting = ws in self._client_credit_waiting
         self._client_credit_waiting.discard(ws)
-        if prev_unacked >= 2 or was_waiting:
+
+        should_wake = False
+        if self.abr_manager is not None and ack_v2 is not None:
+            ctrl = self.abr_manager.get_controller(ws)
+            should_wake = bool(ctrl.on_frame_ack(ack_v2))
+
+        ack_ev = self._client_ack_events.get(ws)
+        if ack_ev is not None:
+            ack_ev.set()
+
+        if prev_unacked >= 2 or was_waiting or should_wake:
             self._wake_stream()
 
     def _trigger_keyframe_resync(self, ws: Optional[WebSocketServerProtocol] = None) -> None:
@@ -4333,17 +5545,30 @@ class HostAgentDaemon:
                 self._clients_need_keyframe.add(cws)
                 self._clients_explicit_sync.add(cws)
         self.screen_pipeline.force_keyframe = True
+        self.screen_pipeline._h264_needs_idr = True
         self._wake_stream()
 
-    async def _send_encrypted_or_plain(self, ws: WebSocketServerProtocol, opcode: int, payload: bytes, seq: int = 0) -> None:
-        async with self._get_ws_write_lock(ws):
-            if seq <= 0 and opcode not in (OP_AUTH, OP_PING):
-                seq = self._next_outbound_seq(ws)
-            vault = self._client_vaults.get(ws)
-            if vault is not None and vault.is_established:
+    async def _send_encrypted_or_plain(
+        self,
+        ws: WebSocketServerProtocol,
+        opcode: int,
+        payload: bytes,
+        seq: int = 0,
+        extra_flags: int = 0,
+    ) -> int:
+        wire_extra = int(extra_flags) & 0xFF
+        vault = self._client_vaults.get(ws)
+        if vault is not None and vault.is_established:
+            # Serialize seq allocation + ChaCha20 nonce sequencing under _ws_crypto_locks
+            # WITHOUT holding _ws_write_locks across _crypto_executor awaits, so control
+            # packets (OP_PING/OP_INPUT/OP_TELEMETRY) never stall on queued frame writes.
+            async with self._get_ws_crypto_lock(ws):
+                if seq <= 0 and opcode not in (OP_AUTH, OP_PING):
+                    seq = self._next_outbound_seq(ws)
+                enc_flags = 0x02 | wire_extra
                 # AAD binds the exact outer 12-byte wire header (wire_len = len(payload) + 12B nonce + 16B Poly1305 tag)
                 wire_len = len(payload) + 28
-                aad = _HEADER_STRUCT.pack(MAGIC, opcode, 0x02, seq, wire_len)
+                aad = _HEADER_STRUCT.pack(MAGIC, opcode, enc_flags, seq, wire_len)
                 crypto_exec = self._crypto_executor
                 if (
                     opcode == OP_FRAME
@@ -4361,9 +5586,15 @@ class HostAgentDaemon:
                         enc_payload, _ = vault.encrypt_frame(payload, aad=aad)
                 else:
                     enc_payload, _ = vault.encrypt_frame(payload, aad=aad)
-                await ws.send(pack_packet(opcode, enc_payload, seq=seq, flags=0x02))
-                return
-            await ws.send(pack_packet(opcode, payload, seq=seq))
+            packet = pack_packet(opcode, enc_payload, seq=seq, flags=enc_flags)
+        else:
+            if seq <= 0 and opcode not in (OP_AUTH, OP_PING):
+                seq = self._next_outbound_seq(ws)
+            packet = pack_packet(opcode, payload, seq=seq, flags=wire_extra)
+
+        async with self._get_ws_write_lock(ws):
+            await ws.send(packet)
+        return seq
 
     # =================================================================
     # COMMAND EXECUTION & HITL CONTAINMENT
@@ -5424,12 +6655,18 @@ class HostAgentDaemon:
             logger.debug("Audio control error: %s", e)
 
     def _switch_active_monitor(self, idx: int) -> None:
+        if hasattr(self.screen_pipeline, "invalidate_mss_monitors"):
+            self.screen_pipeline.invalidate_mss_monitors()
         monitors = self.multi_monitor.enumerate_monitors() if self.multi_monitor else []
         max_idx = max(1, len(monitors))
         self._cached_monitor_count = max_idx
         clamped = max(1, min(max_idx, int(idx)))
         self.screen_pipeline.monitor_index = clamped
         self.screen_pipeline.force_keyframe = True
+        self.screen_pipeline._h264_needs_idr = True
+        self.screen_pipeline._v2_last_frame_dims = None
+        self.screen_pipeline._prev_capture_bgra = None
+        self.screen_pipeline._last_dxgi_full_bgra = None
         self.screen_pipeline.consecutive_static = 0
         self.screen_pipeline.last_stream_size = None
         self.screen_pipeline._last_encoded_frame = None
@@ -5454,8 +6691,8 @@ class HostAgentDaemon:
     async def _process_viewport_resize(self, payload: bytes, ws: Optional[WebSocketServerProtocol] = None):
         """
         Handles 0x0A (VIEWPORT_RESIZE) control packet cleanly for both JSON and 8-byte binary structs.
-        Supports optional per-client `stream_enabled`, `frame_ack`, `max_width`/`max_height`,
-        `snapshot`, `quality`, `monitor`, and `fps` tuning.
+        Supports v2 capability negotiation (cap_v, frame_envelope, dirty_rects, codecs, chroma, quality_mode),
+        isolated snapshots up to 2560x1440, and multi-client live ABR profile coordination.
         """
         def _safe_int(val: Any) -> Optional[int]:
             if val is None or isinstance(val, bool):
@@ -5494,18 +6731,43 @@ class HostAgentDaemon:
                         needs_keyframe = False
 
                 if bool(data.get("snapshot")):
-                    # Snapshot requests must never mutate active stream target_res or global quality.
+                    # Snapshot requests must never mutate active stream target_res, ABR, or global quality.
                     max_w = _safe_int(data.get("max_width")) or _safe_int(data.get("width")) or 640
                     max_h = _safe_int(data.get("max_height")) or _safe_int(data.get("height")) or 360
                     snap_q = _safe_int(data.get("quality"))
                     if snap_q is None:
                         snap_q = 55
-                    max_w = max(160, min(1920, max_w))
-                    max_h = max(90, min(1080, max_h))
+                    max_w = max(160, min(2560, max_w))
+                    max_h = max(90, min(1440, max_h))
                     snap_q = max(15, min(95, snap_q))
                     if ws is not None:
+                        if self.abr_manager is not None and normalize_client_caps is not None:
+                            snap_caps = normalize_client_caps(data)
+                            if ws in self._stream_paused_clients and snap_caps.stream_enabled is None:
+                                snap_caps = NormalizedClientCaps(
+                                    cap_v=snap_caps.cap_v,
+                                    frame_envelope=snap_caps.frame_envelope,
+                                    dirty_rects=snap_caps.dirty_rects,
+                                    codecs=snap_caps.codecs,
+                                    chroma=snap_caps.chroma,
+                                    quality_mode=snap_caps.quality_mode,
+                                    width=snap_caps.width,
+                                    height=snap_caps.height,
+                                    max_width=snap_caps.max_width,
+                                    max_height=snap_caps.max_height,
+                                    quality=snap_caps.quality,
+                                    fps=snap_caps.fps,
+                                    stream_enabled=False,
+                                    frame_ack=snap_caps.frame_ack,
+                                    monitor=snap_caps.monitor,
+                                    snapshot=True,
+                                )
+                            self.abr_manager.apply_viewport_caps(ws, snap_caps)
                         loop = asyncio.get_running_loop()
-                        snap_exec = self.screen_pipeline.executor if self.screen_pipeline.is_running else None
+                        snap_exec = (
+                            getattr(self.screen_pipeline, "_snapshot_executor", None)
+                            or (self.screen_pipeline.executor if self.screen_pipeline.is_running else None)
+                        )
                         try:
                             snap_bytes = await loop.run_in_executor(
                                 snap_exec,
@@ -5524,53 +6786,125 @@ class HostAgentDaemon:
                         self._wake_stream()
                     return
 
-                cap_w = _safe_int(data.get("max_width"))
-                cap_h = _safe_int(data.get("max_height"))
-                if "width" in data and "height" in data:
-                    req_w = _safe_int(data.get("width"))
-                    req_h = _safe_int(data.get("height"))
-                    if req_w is not None and req_h is not None and req_w > 0 and req_h > 0:
-                        if cap_w is not None and cap_w > 0:
-                            req_w = min(req_w, cap_w)
-                        if cap_h is not None and cap_h > 0:
-                            req_h = min(req_h, cap_h)
-                        self.screen_pipeline.set_target_resolution(req_w, req_h)
+                caps = normalize_client_caps(data) if normalize_client_caps is not None else None
+                if ws is not None and self.abr_manager is not None and caps is not None:
+                    existing = self.abr_manager.get_profile(ws)
+                    # Preserve prior v2 negotiation flags when a partial slider JSON omits them
+                    if existing.cap_v >= 2 and "cap_v" not in data and "frame_envelope" not in data:
+                        caps = NormalizedClientCaps(
+                            cap_v=existing.cap_v,
+                            frame_envelope=existing.frame_envelope,
+                            dirty_rects=caps.dirty_rects if "dirty_rects" in data else existing.dirty_rects,
+                            codecs=caps.codecs if "codecs" in data else existing.codecs,
+                            chroma=caps.chroma if "chroma" in data else existing.chroma,
+                            quality_mode=caps.quality_mode if "quality_mode" in data else existing.quality_mode,
+                            width=caps.width,
+                            height=caps.height,
+                            max_width=caps.max_width,
+                            max_height=caps.max_height,
+                            quality=caps.quality,
+                            fps=caps.fps,
+                            stream_enabled=caps.stream_enabled if "stream_enabled" in data else (False if ws in self._stream_paused_clients else None),
+                            frame_ack=caps.frame_ack,
+                            monitor=caps.monitor,
+                            snapshot=False,
+                        )
+                    elif ws in self._stream_paused_clients and "stream_enabled" not in data:
+                        caps = NormalizedClientCaps(
+                            cap_v=caps.cap_v,
+                            frame_envelope=caps.frame_envelope,
+                            dirty_rects=caps.dirty_rects,
+                            codecs=caps.codecs,
+                            chroma=caps.chroma,
+                            quality_mode=caps.quality_mode,
+                            width=caps.width,
+                            height=caps.height,
+                            max_width=caps.max_width,
+                            max_height=caps.max_height,
+                            quality=caps.quality,
+                            fps=caps.fps,
+                            stream_enabled=False,
+                            frame_ack=caps.frame_ack,
+                            monitor=caps.monitor,
+                            snapshot=False,
+                        )
+
+                    self.abr_manager.apply_viewport_caps(ws, caps)
+                    if caps.monitor is not None:
+                        self._switch_active_monitor(caps.monitor)
                         needs_keyframe = True
-                elif (cap_w is not None and cap_w > 0) or (cap_h is not None and cap_h > 0):
-                    cur_w, cur_h = self.screen_pipeline.target_res
-                    next_w = min(cur_w, cap_w) if (cap_w is not None and cap_w > 0) else cur_w
-                    next_h = min(cur_h, cap_h) if (cap_h is not None and cap_h > 0) else cur_h
-                    if (next_w, next_h) != (cur_w, cur_h):
-                        self.screen_pipeline.set_target_resolution(next_w, next_h)
+                    if any(k in data for k in ("width", "height", "max_width", "max_height", "quality", "fps", "cap_v", "frame_envelope", "dirty_rects", "codecs", "chroma", "quality_mode", "stream_enabled")):
                         needs_keyframe = True
-                if "quality" in data:
-                    req_q = _safe_int(data.get("quality"))
-                    if req_q is not None:
-                        self.screen_pipeline.set_quality(req_q)
-                        needs_keyframe = True
-                if "monitor" in data:
-                    req_mon = _safe_int(data.get("monitor"))
-                    if req_mon is not None:
-                        self._switch_active_monitor(req_mon)
-                        needs_keyframe = True
-                if "fps" in data:
-                    req_fps = _safe_int(data.get("fps"))
-                    if req_fps is not None:
-                        clamped_fps = max(5, min(60, req_fps))
-                        self.target_fps = clamped_fps
-                        self.screen_pipeline.set_target_fps(clamped_fps)
+                        if ws not in self._stream_paused_clients:
+                            live_clients = [
+                                c for c in self.authenticated_clients
+                                if self._is_client_ready_for_stream(c)
+                            ]
+                            if ws not in live_clients:
+                                live_clients.append(ws)
+                            eff = self.abr_manager.compute_effective_target(
+                                live_clients,
+                                h264_available=self.screen_pipeline.is_h264_available(),
+                                webp_available=self.screen_pipeline.is_webp_supported(),
+                            )
+                            if eff.active_client_count > 0:
+                                self.screen_pipeline.set_target_resolution(eff.width, eff.height)
+                                self.screen_pipeline.set_quality(eff.quality)
+                                self.target_fps = eff.fps
+                                self.screen_pipeline.set_target_fps(eff.fps)
+                else:
+                    cap_w = _safe_int(data.get("max_width"))
+                    cap_h = _safe_int(data.get("max_height"))
+                    if "width" in data and "height" in data:
+                        req_w = _safe_int(data.get("width"))
+                        req_h = _safe_int(data.get("height"))
+                        if req_w is not None and req_h is not None and req_w > 0 and req_h > 0:
+                            if cap_w is not None and cap_w > 0:
+                                req_w = min(req_w, cap_w)
+                            if cap_h is not None and cap_h > 0:
+                                req_h = min(req_h, cap_h)
+                            self.screen_pipeline.set_target_resolution(req_w, req_h)
+                            needs_keyframe = True
+                    elif (cap_w is not None and cap_w > 0) or (cap_h is not None and cap_h > 0):
+                        cur_w, cur_h = self.screen_pipeline.target_res
+                        next_w = min(cur_w, cap_w) if (cap_w is not None and cap_w > 0) else cur_w
+                        next_h = min(cur_h, cap_h) if (cap_h is not None and cap_h > 0) else cur_h
+                        if (next_w, next_h) != (cur_w, cur_h):
+                            self.screen_pipeline.set_target_resolution(next_w, next_h)
+                            needs_keyframe = True
+                    if "quality" in data:
+                        req_q = _safe_int(data.get("quality"))
+                        if req_q is not None:
+                            self.screen_pipeline.set_quality(req_q)
+                            needs_keyframe = True
+                    if "monitor" in data:
+                        req_mon = _safe_int(data.get("monitor"))
+                        if req_mon is not None:
+                            self._switch_active_monitor(req_mon)
+                            needs_keyframe = True
+                    if "fps" in data:
+                        req_fps = _safe_int(data.get("fps"))
+                        if req_fps is not None:
+                            clamped_fps = max(5, min(120, req_fps))
+                            self.target_fps = clamped_fps
+                            self.screen_pipeline.set_target_fps(clamped_fps)
                 if ws is not None and "stream_enabled" in data and not bool(data["stream_enabled"]):
                     needs_keyframe = False
                 if needs_keyframe and ws is not None and ws not in self._stream_paused_clients:
                     self._clients_need_keyframe.add(ws)
                     self._clients_explicit_sync.add(ws)
+                    self.screen_pipeline._h264_needs_idr = True
                 self._wake_stream()
             elif len(payload) == 8:
                 width, height = struct.unpack('!II', payload)
                 self.screen_pipeline.set_target_resolution(width, height)
+                if ws is not None and self.abr_manager is not None:
+                    prof = self.abr_manager.get_profile(ws)
+                    prof.target_width, prof.target_height = self.screen_pipeline.target_res
                 if ws is not None and ws not in self._stream_paused_clients:
                     self._clients_need_keyframe.add(ws)
                     self._clients_explicit_sync.add(ws)
+                    self.screen_pipeline._h264_needs_idr = True
                 self._wake_stream()
         except Exception as e:
             logger.debug("Viewport resize decode error: %s", e)
@@ -6157,16 +7491,237 @@ class HostAgentDaemon:
         except Exception:
             return False
 
-    async def _send_frame_guarded(self, ws: WebSocketServerProtocol, frame_bytes: bytes) -> None:
-        """Sends a single video frame with timeout and per-client in-flight backpressure tracking."""
-        self._client_frame_inflight.add(ws)
+    def _get_capture_backend_label(self) -> str:
+        dxgi_dup = getattr(self.screen_pipeline, "_dxgi_dup", None)
+        dxgi_retry = float(getattr(self.screen_pipeline, "_dxgi_retry_after", 0.0) or 0.0)
+        if dxgi_dup is not None and time.monotonic() >= dxgi_retry:
+            return "dxgi"
+        dxgi_cam = getattr(self.screen_pipeline, "_dxgi_cam", None)
+        if dxgi_cam is not None and not getattr(self.screen_pipeline, "_dxgi_disabled", False):
+            return "dxgi"
+        return "mss"
+
+    def _get_encoder_telemetry_fields(self) -> Tuple[Optional[str], str, List[str]]:
+        h264_enc = getattr(self.screen_pipeline, "_h264_encoder", None)
+        hw_name: Optional[str] = None
+        if h264_enc is not None:
+            hw_name = getattr(h264_enc, "backend_name", None) or getattr(h264_enc, "encoder_name", None) or "media_foundation"
+        elif self.screen_pipeline.is_h264_available():
+            hw_name = "media_foundation"
+        codecs: List[str] = []
+        if self.screen_pipeline.is_h264_available():
+            codecs.append("h264")
+        if self.screen_pipeline.is_webp_supported():
+            codecs.append("webp")
+        codecs.append("jpeg")
+        active_codec = "h264" if (h264_enc is not None and self.screen_pipeline.is_h264_available()) else "jpeg"
+        return hw_name, active_codec, codecs
+
+    def _enqueue_client_frame(
+        self,
+        ws: WebSocketServerProtocol,
+        payload: bytes,
+        *,
+        extra_flags: int = 0,
+        is_keyframe: bool = False,
+        is_settling: bool = False,
+        is_dirty: bool = False,
+        full_fallback_payload: Optional[bytes] = None,
+    ) -> bool:
+        """
+        Enqueues into a 1-slot latest-frame-wins per-client mailbox:
+        - Never cancels an in-flight ws.send() mid-frame.
+        - Never lets a delta/dirty-rect frame overwrite an unsent keyframe or settling frame.
+        - Guarantees delivery of the final frame before idle.
+        """
+        if not payload:
+            return False
+
+        prev = self._client_mailboxes.get(ws)
+        new_item = (payload, int(extra_flags) & 0xFF, bool(is_keyframe), bool(is_settling), bool(is_dirty))
+
+        if prev is not None:
+            prev_payload, prev_flags, prev_kf, prev_settling, _prev_dirty = prev
+            if is_dirty and (prev_kf or prev_settling):
+                if full_fallback_payload:
+                    new_item = (
+                        full_fallback_payload,
+                        int(extra_flags) & 0xFF,
+                        True,
+                        prev_settling,
+                        False,
+                    )
+                else:
+                    # Preserve queued keyframe/settling frame rather than downgrading it to a delta.
+                    return False
+            elif (extra_flags & (FLAG_FRAME_META if FLAG_FRAME_META is not None else 0x10)) and prev_kf and not is_keyframe:
+                # Preserve queued H.264 IDR keyframe if a P-frame arrives before IDR is sent.
+                return False
+
+        self._client_mailboxes[ws] = new_item
+        ev = self._client_mailbox_events.get(ws)
+        if ev is None:
+            ev = asyncio.Event()
+            self._client_mailbox_events[ws] = ev
+        if ws not in self._client_ack_events:
+            self._client_ack_events[ws] = asyncio.Event()
+
+        task = self._client_sender_tasks.get(ws)
+        if task is None or task.done():
+            try:
+                asyncio.get_running_loop()
+                created = self._track_task(self._client_frame_sender_loop(ws))
+                if isinstance(created, asyncio.Task):
+                    self._client_sender_tasks[ws] = created
+            except RuntimeError:
+                pass
+        ev.set()
+        return True
+
+    async def _client_frame_sender_loop(self, ws: WebSocketServerProtocol) -> None:
+        """Dedicated per-client async frame sender consuming the 1-slot mailbox without mid-frame cancellation."""
+        cur_task: Optional[asyncio.Task] = None
         try:
-            await asyncio.wait_for(self._send_encrypted_or_plain(ws, OP_FRAME, frame_bytes), timeout=1.5)
+            cur_task = asyncio.current_task()
+        except RuntimeError:
+            cur_task = None
+
+        try:
+            last_drop_report = 0.0
+            while self.is_running and ws in self.authenticated_clients:
+                ev = self._client_mailbox_events.get(ws)
+                if ev is None:
+                    break
+                if ws not in self._client_mailboxes:
+                    ev.clear()
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        continue
+                    continue
+
+                pending = self._client_mailboxes.get(ws)
+                if pending is None:
+                    ev.clear()
+                    continue
+
+                payload_preview = pending[0]
+                now_mono = time.monotonic()
+                tr = getattr(ws, "transport", None)
+                buf_bytes = 0
+                if tr is not None and hasattr(tr, "get_write_buffer_size"):
+                    try:
+                        buf_bytes = int(tr.get_write_buffer_size() or 0)
+                    except Exception:
+                        buf_bytes = 0
+
+                buf_limit = max(524_288, 2 * len(payload_preview))
+                if buf_bytes > buf_limit:
+                    stall_since = self._client_stall_since.setdefault(ws, now_mono)
+                    if self.abr_manager is not None and (now_mono - last_drop_report) >= 0.25:
+                        last_drop_report = now_mono
+                        ctrl = self.abr_manager.get_controller(ws)
+                        ctrl.last_write_buffer_bytes = buf_bytes
+                        ctrl.on_frame_dropped("write_buffer", now_mono)
+                    if (now_mono - stall_since) >= 6.0:
+                        self.authenticated_clients.discard(ws)
+                        self._schedule_ws_close_safe(ws, code=1001, reason="Video stream transport stalled")
+                        break
+                    await asyncio.sleep(0.015)
+                    continue
+
+                self._client_stall_since.pop(ws, None)
+
+                ctrl = self.abr_manager.get_controller(ws) if self.abr_manager is not None else None
+                unacked = self._client_unacked_frames.get(ws, 0)
+                if ws in self._client_ack_capable:
+                    credit_win = ctrl.credit_window(self.target_fps) if ctrl is not None else 2
+                    if unacked >= credit_win:
+                        last_sent = self._client_last_frame_sent_ts.get(ws, 0.0)
+                        wait_rem = 0.35 - (now_mono - last_sent)
+                        if wait_rem > 0.0:
+                            self._client_credit_waiting.add(ws)
+                            ack_ev = self._client_ack_events.get(ws)
+                            if ack_ev is None:
+                                ack_ev = asyncio.Event()
+                                self._client_ack_events[ws] = ack_ev
+                            ack_ev.clear()
+                            if self._client_unacked_frames.get(ws, 0) >= credit_win:
+                                try:
+                                    await asyncio.wait_for(ack_ev.wait(), timeout=min(0.35, wait_rem))
+                                except asyncio.TimeoutError:
+                                    pass
+                            continue
+                        self._client_unacked_frames[ws] = 0
+                        unacked = 0
+                    self._client_credit_waiting.discard(ws)
+
+                popped = self._client_mailboxes.pop(ws, None)
+                if popped is None:
+                    ev.clear()
+                    continue
+                if ws not in self._client_mailboxes:
+                    ev.clear()
+
+                payload, extra_flags, is_kf, _is_settling, is_dirty = popped
+                if ws in self._client_ack_capable:
+                    self._client_unacked_frames[ws] = self._client_unacked_frames.get(ws, 0) + 1
+                    self._client_last_frame_sent_ts[ws] = time.monotonic()
+
+                send_t0 = time.perf_counter()
+                try:
+                    sent_seq = await self._send_encrypted_or_plain(
+                        ws, OP_FRAME, payload, extra_flags=extra_flags
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self.authenticated_clients.discard(ws)
+                    self._clients_need_keyframe.discard(ws)
+                    self._clients_explicit_sync.discard(ws)
+                    self._client_ack_capable.discard(ws)
+                    self._client_unacked_frames.pop(ws, None)
+                    self._client_last_frame_sent_ts.pop(ws, None)
+                    self._client_credit_waiting.discard(ws)
+                    self._schedule_ws_close_safe(ws, code=1001, reason="Video stream send error")
+                    break
+
+                send_ms = (time.perf_counter() - send_t0) * 1000.0
+                if ctrl is not None:
+                    ctrl.last_queue_depth = 1 if ws in self._client_mailboxes else 0
+                    ctrl.on_frame_dispatched(
+                        seq=sent_seq,
+                        send_dt_ms=send_ms,
+                        write_buffer_bytes=buf_bytes,
+                        now_mono=time.monotonic(),
+                    )
+                self._client_frame_timeouts.pop(ws, None)
+                if not is_dirty or is_kf:
+                    self._clients_need_keyframe.discard(ws)
+                    self._clients_explicit_sync.discard(ws)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if cur_task is not None and self._client_sender_tasks.get(ws) is cur_task:
+                self._client_sender_tasks.pop(ws, None)
+
+    async def _send_frame_guarded(self, ws: WebSocketServerProtocol, frame_bytes: bytes, extra_flags: int = 0) -> None:
+        """Sends a single video frame without mid-frame cancellation, updating ABR/credit tracking."""
+        self._client_frame_inflight.add(ws)
+        send_t0 = time.perf_counter()
+        try:
+            sent_seq = await self._send_encrypted_or_plain(ws, OP_FRAME, frame_bytes, extra_flags=extra_flags)
+            send_ms = (time.perf_counter() - send_t0) * 1000.0
+            if self.abr_manager is not None:
+                self.abr_manager.get_controller(ws).on_frame_dispatched(
+                    seq=sent_seq,
+                    send_dt_ms=send_ms,
+                    now_mono=time.monotonic(),
+                )
             self._client_frame_timeouts.pop(ws, None)
             self._clients_need_keyframe.discard(ws)
             self._clients_explicit_sync.discard(ws)
         except asyncio.TimeoutError:
-            # Transient Wi-Fi stall: drop frame and resync keyframe without stripping auth state
             strikes = self._client_frame_timeouts.get(ws, 0) + 1
             self._client_frame_timeouts[ws] = strikes
             self._clients_need_keyframe.add(ws)
@@ -6197,42 +7752,26 @@ class HostAgentDaemon:
         finally:
             self._client_frame_inflight.discard(ws)
 
-    def _dispatch_frame_to_clients(self, targets: List[WebSocketServerProtocol], frame_bytes: bytes) -> int:
+    def _dispatch_frame_to_clients(self, targets: List[WebSocketServerProtocol], frame_bytes: bytes, *, extra_flags: int = 0, is_keyframe: bool = True, is_settling: bool = False) -> int:
         dispatched = 0
-        now_mono = time.monotonic()
         for ws in targets:
-            if ws in self._client_frame_inflight:
-                continue
-            tr = getattr(ws, "transport", None)
-            if tr is not None and hasattr(tr, "get_write_buffer_size"):
-                try:
-                    if tr.get_write_buffer_size() > 131_072:
-                        continue
-                except Exception:
-                    pass
-            if ws in self._client_ack_capable:
-                unacked = self._client_unacked_frames.get(ws, 0)
-                if unacked >= 2:
-                    last_sent = self._client_last_frame_sent_ts.get(ws, 0.0)
-                    if (now_mono - last_sent) < 0.35:
-                        self._client_credit_waiting.add(ws)
-                        self._clients_need_keyframe.add(ws)
-                        continue
-                    # Stall timeout >= 0.35s: reset unacked count so stream never deadlocks
-                    self._client_unacked_frames[ws] = 0
-                self._client_credit_waiting.discard(ws)
-                self._client_unacked_frames[ws] = self._client_unacked_frames.get(ws, 0) + 1
-                self._client_last_frame_sent_ts[ws] = now_mono
-            self._track_task(self._send_frame_guarded(ws, frame_bytes))
-            dispatched += 1
+            if self._enqueue_client_frame(
+                ws,
+                frame_bytes,
+                extra_flags=extra_flags,
+                is_keyframe=is_keyframe,
+                is_settling=is_settling,
+                is_dirty=False,
+            ):
+                dispatched += 1
         return dispatched
 
     @staticmethod
     def _compute_stream_sleep_dt(consecutive_static: int, target_fps: int, work_dt: float) -> float:
-        """Computes progressive backoff sleep preserving full FPS for active burst (<10 static frames)."""
-        clamped_fps = max(5, min(60, int(target_fps or 60)))
+        """Computes progressive backoff sleep preserving full FPS up to 120 FPS for active motion."""
+        clamped_fps = max(5, min(120, int(target_fps or 60)))
         if consecutive_static < 10:
-            return max(0.001, (1.0 / float(clamped_fps)) - max(0.0, float(work_dt)))
+            return max(0.0, (1.0 / float(clamped_fps)) - max(0.0, float(work_dt)))
         if consecutive_static <= 20:
             return 0.04
         if consecutive_static <= 40:
@@ -6240,122 +7779,344 @@ class HostAgentDaemon:
         return 0.16
 
     async def _screen_stream_loop(self):
-        """Streams desktop frames at deadline-paced adaptive framerates with lock-pause, backpressure, and idle wake."""
+        """Streams desktop frames via monotonic deadline pacing, DXGI/MSS capture, ABR, and heterogeneous encoding."""
         fps_window_start = time.perf_counter()
         fps_frame_count = 0
         idle_since: Optional[float] = None
         idle_buffers_released = False
-        while self.is_running:
-            frame_start = time.perf_counter()
-            self._refresh_runtime_policies_throttled(0.5)
-            ready_clients = (
-                []
-                if self.is_paused
-                else [
-                    ws for ws in list(self.authenticated_clients)
-                    if self._is_client_ready_for_stream(ws)
-                ]
-            )
-            if not ready_clients:
-                self.capture_fps = 0.0
-                if self.gui_state is not None:
-                    self.gui_state.capture_fps = 0.0
-                fps_window_start = frame_start
-                fps_frame_count = 0
-                now_idle = time.monotonic()
-                if idle_since is None:
-                    idle_since = now_idle
-                    idle_buffers_released = False
-                elif not idle_buffers_released and (now_idle - idle_since) >= 15.0:
-                    self.screen_pipeline.release_idle_buffers()
-                    idle_buffers_released = True
+        next_deadline: Optional[float] = None
+        timer_acquired = False
+
+        def _release_timer_if_held() -> None:
+            nonlocal timer_acquired
+            if timer_acquired and WinTimerPeriodGuard is not None:
+                try:
+                    WinTimerPeriodGuard.release_global()
+                except Exception:
+                    pass
+                timer_acquired = False
+
+        try:
+            while self.is_running:
+                self._refresh_runtime_policies_throttled(0.5)
+                ready_clients = (
+                    []
+                    if self.is_paused
+                    else [
+                        ws for ws in list(self.authenticated_clients)
+                        if self._is_client_ready_for_stream(ws)
+                    ]
+                )
+                if not ready_clients:
+                    _release_timer_if_held()
+                    if hasattr(self.screen_pipeline, "pause_capture_thread"):
+                        self.screen_pipeline.pause_capture_thread()
+                    next_deadline = None
+                    self.capture_fps = 0.0
+                    if self.gui_state is not None:
+                        self.gui_state.capture_fps = 0.0
+                    fps_window_start = time.perf_counter()
+                    fps_frame_count = 0
+                    now_idle = time.monotonic()
+                    if idle_since is None:
+                        idle_since = now_idle
+                        idle_buffers_released = False
+                    elif not idle_buffers_released and (now_idle - idle_since) >= 15.0:
+                        self.screen_pipeline.release_idle_buffers()
+                        idle_buffers_released = True
+                    ev = self._stream_wake_event
+                    if ev is not None:
+                        ev.clear()
+                        try:
+                            await asyncio.wait_for(ev.wait(), timeout=0.5)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(0.5)
+                    continue
+
+                idle_since = None
+                idle_buffers_released = False
+
+                now_mono = time.monotonic()
+                if (now_mono - self._lock_check_cache[0]) >= 0.5:
+                    self._lock_check_cache = (now_mono, self._is_workstation_locked())
+                if self._lock_check_cache[1]:
+                    _release_timer_if_held()
+                    if hasattr(self.screen_pipeline, "pause_capture_thread"):
+                        self.screen_pipeline.pause_capture_thread()
+                    next_deadline = None
+                    self.capture_fps = 0.0
+                    if self.gui_state is not None:
+                        self.gui_state.capture_fps = 0.0
+                    await asyncio.sleep(0.6)
+                    continue
+
+                if not timer_acquired and WinTimerPeriodGuard is not None:
+                    try:
+                        WinTimerPeriodGuard.acquire_global()
+                        timer_acquired = True
+                    except Exception:
+                        pass
+
                 ev = self._stream_wake_event
                 if ev is not None:
                     ev.clear()
-                    try:
-                        await asyncio.wait_for(ev.wait(), timeout=0.5)
-                    except asyncio.TimeoutError:
-                        pass
-                else:
-                    await asyncio.sleep(0.5)
-                continue
 
-            idle_since = None
-            idle_buffers_released = False
+                has_legacy_stub = (
+                    "_grab_and_compress" in self.screen_pipeline.__dict__
+                    or "get_next_frame" in self.screen_pipeline.__dict__
+                )
+                eff_fps = max(5, min(120, int(getattr(self.screen_pipeline, "target_fps", self.target_fps) or 60)))
 
-            now_mono = time.monotonic()
-            if (now_mono - self._lock_check_cache[0]) >= 0.5:
-                self._lock_check_cache = (now_mono, self._is_workstation_locked())
-            if self._lock_check_cache[1]:
-                self.capture_fps = 0.0
-                if self.gui_state is not None:
-                    self.gui_state.capture_fps = 0.0
-                await asyncio.sleep(0.6)
-                continue
-
-            ev = self._stream_wake_event
-            if ev is not None:
-                ev.clear()
-            frame = await self.screen_pipeline.get_next_frame()
-            now_mono = time.monotonic()
-            if frame:
-                fps_frame_count += 1
-                now = time.perf_counter()
-                elapsed = now - fps_window_start
-                if elapsed >= 1.0:
-                    self.capture_fps = round(fps_frame_count / elapsed, 1)
-                    fps_window_start = now
-                    fps_frame_count = 0
-                    if self.gui_state is not None:
-                        self.gui_state.capture_fps = self.capture_fps
-
-                if self.gui_state is not None:
-                    with self.gui_state.lock:
-                        self.gui_state.frames_broadcast += 1
-
-                self._dispatch_frame_to_clients(ready_clients, frame)
-            else:
-                now = time.perf_counter()
-                elapsed = now - fps_window_start
-                if elapsed >= 1.5:
-                    self.capture_fps = round(fps_frame_count / elapsed, 1) if fps_frame_count > 0 else 0.0
-                    fps_window_start = now
-                    fps_frame_count = 0
-                    if self.gui_state is not None:
-                        self.gui_state.capture_fps = self.capture_fps
-
-                sync_targets = [
-                    ws for ws in ready_clients
-                    if ws in self._clients_need_keyframe
-                    and (
-                        ws in self._clients_explicit_sync
-                        or (now_mono - self._client_auth_ts.get(ws, 0.0)) >= 0.15
-                    )
-                ]
-                if sync_targets:
-                    cached_frame = getattr(self.screen_pipeline, "_last_encoded_frame", None)
-                    if cached_frame:
-                        self._dispatch_frame_to_clients(sync_targets, cached_frame)
+                if has_legacy_stub:
+                    frame = await self.screen_pipeline.get_next_frame()
+                    now_mono = time.monotonic()
+                    if frame:
+                        fps_frame_count += 1
+                        now = time.perf_counter()
+                        elapsed = now - fps_window_start
+                        if elapsed >= 1.0:
+                            self.capture_fps = round(fps_frame_count / elapsed, 1)
+                            fps_window_start = now
+                            fps_frame_count = 0
+                            if self.gui_state is not None:
+                                self.gui_state.capture_fps = self.capture_fps
+                        if self.gui_state is not None:
+                            with self.gui_state.lock:
+                                self.gui_state.frames_broadcast += 1
+                        self._dispatch_frame_to_clients(ready_clients, frame)
                     else:
-                        self.screen_pipeline.force_keyframe = True
-                        self.screen_pipeline.consecutive_static = 0
+                        now = time.perf_counter()
+                        elapsed = now - fps_window_start
+                        if elapsed >= 1.5:
+                            self.capture_fps = round(fps_frame_count / elapsed, 1) if fps_frame_count > 0 else 0.0
+                            fps_window_start = now
+                            fps_frame_count = 0
+                            if self.gui_state is not None:
+                                self.gui_state.capture_fps = self.capture_fps
+                        sync_targets = [
+                            ws for ws in ready_clients
+                            if ws in self._clients_need_keyframe
+                            and (
+                                ws in self._clients_explicit_sync
+                                or (now_mono - self._client_auth_ts.get(ws, 0.0)) >= 0.15
+                            )
+                        ]
+                        if sync_targets:
+                            cached_frame = getattr(self.screen_pipeline, "_last_encoded_frame", None)
+                            if cached_frame:
+                                self._dispatch_frame_to_clients(sync_targets, cached_frame)
+                            else:
+                                self.screen_pipeline.force_keyframe = True
+                                self.screen_pipeline.consecutive_static = 0
+                else:
+                    if hasattr(self.screen_pipeline, "start_capture_thread"):
+                        self.screen_pipeline.start_capture_thread()
 
-            target_fps = max(5, min(60, int(getattr(self.screen_pipeline, "target_fps", self.target_fps) or 60)))
-            work_dt = time.perf_counter() - frame_start
-            sleep_dt = self._compute_stream_sleep_dt(
-                self.screen_pipeline.consecutive_static,
-                target_fps,
-                work_dt,
-            )
-            ev = self._stream_wake_event
-            if ev is not None:
-                if not ev.is_set():
-                    try:
-                        await asyncio.wait_for(ev.wait(), timeout=sleep_dt)
-                    except asyncio.TimeoutError:
-                        pass
-            else:
-                await asyncio.sleep(sleep_dt)
+                    h264_avail = self.screen_pipeline.is_h264_available()
+                    webp_avail = self.screen_pipeline.is_webp_supported()
+                    h264_clients: List[WebSocketServerProtocol] = []
+                    v2_img_clients: List[WebSocketServerProtocol] = []
+                    legacy_clients: List[WebSocketServerProtocol] = []
+
+                    if self.abr_manager is not None:
+                        for cws in ready_clients:
+                            prof = self.abr_manager.get_profile(cws)
+                            if prof.frame_envelope:
+                                if h264_avail and "h264" in prof.codecs:
+                                    h264_clients.append(cws)
+                                else:
+                                    v2_img_clients.append(cws)
+                            else:
+                                legacy_clients.append(cws)
+
+                        h264_target = (
+                            self.abr_manager.compute_effective_target(
+                                h264_clients, h264_available=True, webp_available=webp_avail
+                            )
+                            if h264_clients
+                            else None
+                        )
+                        v2_target = (
+                            self.abr_manager.compute_effective_target(
+                                v2_img_clients, h264_available=False, webp_available=webp_avail
+                            )
+                            if v2_img_clients
+                            else None
+                        )
+                        legacy_target = (
+                            self.abr_manager.compute_effective_target(
+                                legacy_clients, h264_available=False, webp_available=False
+                            )
+                            if legacy_clients
+                            else None
+                        )
+                        active_targets = [t for t in (h264_target, v2_target, legacy_target) if t is not None]
+                        if active_targets:
+                            eff_fps = max(5, min(120, max(t.fps for t in active_targets)))
+                    else:
+                        h264_target = None
+                        v2_target = None
+                        legacy_clients = ready_clients
+                        legacy_target = EffectiveStreamTarget(
+                            width=self.screen_pipeline.target_res[0],
+                            height=self.screen_pipeline.target_res[1],
+                            quality=self.screen_pipeline.jpeg_quality,
+                            fps=eff_fps,
+                            chroma_444=False,
+                            codec_id=0,
+                            use_frame_envelope=False,
+                            use_dirty_rects=False,
+                            active_client_count=len(ready_clients),
+                            h264_bitrate_bps=8_000_000,
+                        )
+
+                    need_h264_kf = any(c in self._clients_need_keyframe for c in h264_clients)
+                    need_v2_kf = any(c in self._clients_need_keyframe for c in v2_img_clients)
+
+                    bundle = await self.screen_pipeline.get_next_frame_bundle(
+                        h264_target=h264_target,
+                        v2_image_target=v2_target,
+                        legacy_target=legacy_target,
+                        need_h264_keyframe=need_h264_kf,
+                        need_v2_keyframe=need_v2_kf,
+                    )
+                    now_mono = time.monotonic()
+                    if bundle.get("has_update"):
+                        fps_frame_count += 1
+                        now = time.perf_counter()
+                        elapsed = now - fps_window_start
+                        if elapsed >= 1.0:
+                            self.capture_fps = round(fps_frame_count / elapsed, 1)
+                            fps_window_start = now
+                            fps_frame_count = 0
+                            if self.gui_state is not None:
+                                self.gui_state.capture_fps = self.capture_fps
+                        if self.gui_state is not None:
+                            with self.gui_state.lock:
+                                self.gui_state.frames_broadcast += 1
+
+                        flag_meta = FLAG_FRAME_META if FLAG_FRAME_META is not None else 0x10
+                        h264_payload = bundle.get("h264_payload")
+                        h264_is_kf = bool(bundle.get("h264_is_keyframe"))
+                        v2_dirty = bundle.get("v2_dirty_payload")
+                        v2_full = bundle.get("v2_full_payload")
+                        v2_full_settling = bool(bundle.get("v2_full_is_settling"))
+                        legacy_jpeg = bundle.get("legacy_jpeg")
+                        is_settling = bool(bundle.get("is_settling"))
+
+                        for cws in h264_clients:
+                            if h264_payload:
+                                self._enqueue_client_frame(
+                                    cws,
+                                    h264_payload,
+                                    extra_flags=flag_meta,
+                                    is_keyframe=h264_is_kf,
+                                    is_settling=False,
+                                    is_dirty=False,
+                                )
+                            elif v2_full:
+                                self._enqueue_client_frame(
+                                    cws,
+                                    v2_full,
+                                    extra_flags=flag_meta,
+                                    is_keyframe=True,
+                                    is_settling=v2_full_settling,
+                                    is_dirty=False,
+                                )
+
+                        for cws in v2_img_clients:
+                            wants_full = (
+                                cws in self._clients_need_keyframe
+                                or v2_dirty is None
+                                or v2_full_settling
+                            )
+                            if wants_full and v2_full:
+                                self._enqueue_client_frame(
+                                    cws,
+                                    v2_full,
+                                    extra_flags=flag_meta,
+                                    is_keyframe=True,
+                                    is_settling=v2_full_settling,
+                                    is_dirty=False,
+                                )
+                            elif v2_dirty:
+                                self._enqueue_client_frame(
+                                    cws,
+                                    v2_dirty,
+                                    extra_flags=flag_meta,
+                                    is_keyframe=False,
+                                    is_settling=False,
+                                    is_dirty=True,
+                                    full_fallback_payload=v2_full,
+                                )
+
+                        if legacy_jpeg and legacy_clients:
+                            self._dispatch_frame_to_clients(
+                                legacy_clients,
+                                legacy_jpeg,
+                                extra_flags=0,
+                                is_keyframe=True,
+                                is_settling=is_settling,
+                            )
+                    else:
+                        now = time.perf_counter()
+                        elapsed = now - fps_window_start
+                        if elapsed >= 1.5:
+                            self.capture_fps = round(fps_frame_count / elapsed, 1) if fps_frame_count > 0 else 0.0
+                            fps_window_start = now
+                            fps_frame_count = 0
+                            if self.gui_state is not None:
+                                self.gui_state.capture_fps = self.capture_fps
+
+                        sync_targets = [
+                            ws for ws in ready_clients
+                            if ws in self._clients_need_keyframe
+                            and (
+                                ws in self._clients_explicit_sync
+                                or (now_mono - self._client_auth_ts.get(ws, 0.0)) >= 0.15
+                            )
+                        ]
+                        if sync_targets:
+                            self.screen_pipeline.force_keyframe = True
+                            self.screen_pipeline._h264_needs_idr = True
+                            self.screen_pipeline.consecutive_static = 0
+
+                if self.screen_pipeline.consecutive_static < 10:
+                    period = 1.0 / float(eff_fps)
+                    now_p = time.perf_counter()
+                    if next_deadline is None:
+                        next_deadline = now_p + period
+                    else:
+                        next_deadline += period
+                    if (now_p - next_deadline) > (2.0 * period):
+                        next_deadline = now_p
+                    sleep_dt = max(0.0, next_deadline - now_p)
+                else:
+                    next_deadline = None
+                    sleep_dt = self._compute_stream_sleep_dt(
+                        self.screen_pipeline.consecutive_static,
+                        eff_fps,
+                        0.0,
+                    )
+
+                if sleep_dt <= 0.0 and self.screen_pipeline.consecutive_static < 10:
+                    await asyncio.sleep(0)
+                else:
+                    ev = self._stream_wake_event
+                    if ev is not None:
+                        if not ev.is_set():
+                            try:
+                                await asyncio.wait_for(ev.wait(), timeout=sleep_dt)
+                            except asyncio.TimeoutError:
+                                pass
+                    else:
+                        await asyncio.sleep(sleep_dt)
+        finally:
+            _release_timer_if_held()
+            if hasattr(self.screen_pipeline, "stop_capture_thread"):
+                self.screen_pipeline.stop_capture_thread()
 
     def _get_primary_mac(self) -> str:
         local_ip = self._get_local_ip()
@@ -6392,11 +8153,8 @@ class HostAgentDaemon:
         eff_port = self._get_effective_ws_port()
         local_ip = self._get_local_ip()
         scheme = "wss" if self._tls_active else "ws"
-        cap_backend = (
-            "dxgi"
-            if (self.screen_pipeline._dxgi_cam is not None and not self.screen_pipeline._dxgi_disabled)
-            else "mss"
-        )
+        cap_backend = self._get_capture_backend_label()
+        hw_enc_name, active_codec, codecs = self._get_encoder_telemetry_fields()
         jpeg_enc = "turbojpeg" if self.screen_pipeline.turbo is not None else "pillow"
         return {
             "hostname": self._hostname,
@@ -6405,6 +8163,7 @@ class HostAgentDaemon:
             "is_running": self.is_running,
             "is_paused": self.is_paused,
             "is_locked": bool(self._lock_check_cache[1]),
+            "workstation_locked": bool(self._lock_check_cache[1]),
             "local_ip": local_ip,
             "port": eff_port,
             "ws_uri": f"{scheme}://{local_ip}:{eff_port}",
@@ -6418,6 +8177,9 @@ class HostAgentDaemon:
             "jpeg_quality": self.screen_pipeline.jpeg_quality,
             "capture_backend": cap_backend,
             "jpeg_encoder": jpeg_enc,
+            "hw_encoder": hw_enc_name,
+            "active_codec": active_codec,
+            "codecs": codecs,
             "active_monitor": self.screen_pipeline.monitor_index,
             "monitors_count": self._cached_monitor_count,
             "security_profile": self.security_profile,
@@ -6473,12 +8235,20 @@ class HostAgentDaemon:
                     ram_used_gb = 0.0
                     ram_total_gb = 0.0
                     disk_pct = 0.0
-                cap_backend = (
-                    "dxgi"
-                    if (self.screen_pipeline._dxgi_cam is not None and not self.screen_pipeline._dxgi_disabled)
-                    else "mss"
-                )
+                cap_backend = self._get_capture_backend_label()
+                if self.screen_pipeline.is_running and self.screen_pipeline._h264_probed is None:
+                    try:
+                        loop = asyncio.get_running_loop()
+                        hw_enc_name, active_codec, codecs = await loop.run_in_executor(
+                            self.screen_pipeline.executor,
+                            self._get_encoder_telemetry_fields,
+                        )
+                    except RuntimeError:
+                        hw_enc_name, active_codec, codecs = self._get_encoder_telemetry_fields()
+                else:
+                    hw_enc_name, active_codec, codecs = self._get_encoder_telemetry_fields()
                 jpeg_enc = "turbojpeg" if self.screen_pipeline.turbo is not None else "pillow"
+                workstation_locked = bool(self._lock_check_cache[1])
                 telemetry = {
                     "hostname": self._hostname,
                     "cpu_percent": round(float(cpu), 1),
@@ -6506,17 +8276,36 @@ class HostAgentDaemon:
                     "clipboard_sync_allowed": self.clipboard_sync_allowed,
                     "active_monitor": self.screen_pipeline.monitor_index,
                     "monitors_count": self._cached_monitor_count,
-                    "is_locked": bool(self._lock_check_cache[1]),
+                    "is_locked": workstation_locked,
+                    "workstation_locked": workstation_locked,
                     "is_paused": self.is_paused,
                     "connected_clients_count": len(self.authenticated_clients),
                     "capabilities": [
                         "frame_ack",
+                        "frame_ack_v2",
+                        "frame_envelope",
+                        "dirty_rects",
                         "snapshot",
                         "cursor_overlay",
                         "udp_discovery",
                         "x25519_aead",
+                        *(["h264"] if "h264" in codecs else []),
+                        *(["webp"] if "webp" in codecs else []),
                     ],
-                    "status": "paused" if self.is_paused else "ready"
+                    "stream_caps": {
+                        "cap_v": PROTOCOL_V2_VERSION,
+                        "codecs": codecs,
+                        "dirty_rects": True,
+                        "chroma_modes": ["auto", "420", "444"],
+                        "max_fps": 120,
+                        "max_width": 5120,
+                        "max_height": 2160,
+                        "capture_backend": cap_backend,
+                        "hw_encoder": hw_enc_name,
+                        "active_codec": active_codec,
+                        "workstation_locked": workstation_locked,
+                    },
+                    "status": "paused" if self.is_paused else "ready",
                 }
                 payload = json.dumps(telemetry).encode('utf-8')
                 clients_snapshot = list(self.authenticated_clients)
@@ -6533,6 +8322,9 @@ class HostAgentDaemon:
                     for ws, res in zip(clients_snapshot, results):
                         if isinstance(res, Exception):
                             self.authenticated_clients.discard(ws)
+                            self.clients.discard(ws)
+                            self._cleanup_client_stream_state(ws)
+                            self._schedule_ws_close_safe(ws, code=1001, reason="Telemetry send failed")
             except Exception as e:
                 logger.debug("Telemetry error: %s", e)
 
@@ -6584,6 +8376,18 @@ class HostAgentDaemon:
         self._client_secrets.clear()
         self._client_replay.clear()
         self._client_outbound_seq.clear()
+        for task in list(self._client_sender_tasks.values()):
+            if task is not None and not task.done():
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+        self._client_sender_tasks.clear()
+        self._client_mailboxes.clear()
+        self._client_mailbox_events.clear()
+        self._client_ack_events.clear()
+        self._client_stall_since.clear()
+        self._ws_crypto_locks.clear()
         self._ws_write_locks.clear()
         self._clients_need_keyframe.clear()
         self._clients_explicit_sync.clear()
@@ -6594,6 +8398,9 @@ class HostAgentDaemon:
         self._client_unacked_frames.clear()
         self._client_last_frame_sent_ts.clear()
         self._client_credit_waiting.clear()
+        if self.abr_manager is not None:
+            for cid in list(getattr(self.abr_manager, "_profiles", {}).keys()):
+                self.abr_manager.remove_client(cid)
         self._latest_abs_move = None
         self._abs_move_drain_task = None
         self._stream_paused_clients.clear()

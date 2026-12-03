@@ -16,6 +16,7 @@ import os
 import platform
 import sys
 import threading
+import time
 import types
 from typing import Dict, List, Optional, Tuple, Any
 
@@ -50,16 +51,18 @@ if platform.system() == "Windows" and os.environ.get("AI_HEADLESS") != "1":
             bettercam = None
 
 try:
-    from turbojpeg import TurboJPEG, TJPF_BGRX, TJSAMP_420, TJFLAG_FASTDCT
+    from turbojpeg import TurboJPEG, TJPF_BGRX, TJSAMP_420, TJSAMP_444, TJFLAG_FASTDCT
 except ImportError:
     try:
         from turbojpeg import TurboJPEG, TJSAMP_420
         TJPF_BGRX = 3
+        TJSAMP_444 = 0
         TJFLAG_FASTDCT = 2048
     except Exception:
         TurboJPEG = None
         TJPF_BGRX = 3
         TJSAMP_420 = 2
+        TJSAMP_444 = 0
         TJFLAG_FASTDCT = 2048
 
 
@@ -98,7 +101,7 @@ _TURBO_JPEG_INSTANCE = _discover_turbojpeg()
 
 logger = logging.getLogger("MultiMonitorStreamer")
 
-DEFAULT_JPEG_QUALITY = 60
+DEFAULT_JPEG_QUALITY = 80
 
 
 def _enable_windows_dpi_awareness() -> None:
@@ -148,6 +151,7 @@ class MultiMonitorStreamer:
         self._dxgi_cam: Any = None
         self._dxgi_mon_idx: Optional[int] = None
         self._dxgi_disabled: bool = False
+        self._dxgi_retry_after: float = 0.0
         self._last_dxgi_arr: Optional[Any] = None
 
         self._refresh_monitors_list()
@@ -155,8 +159,11 @@ class MultiMonitorStreamer:
     def _can_use_dxgi(self) -> bool:
         if platform.system() != "Windows" or os.environ.get("AI_HEADLESS") == "1":
             return False
-        if self._dxgi_disabled or np is None or (dxcam is None and bettercam is None):
+        if self._dxgi_disabled and time.monotonic() < self._dxgi_retry_after:
             return False
+        if np is None or (dxcam is None and bettercam is None):
+            return False
+        self._dxgi_disabled = False
         if mss is None or type(mss) is not types.ModuleType:
             return False
         local_sct = getattr(self._tls, "sct", None)
@@ -213,6 +220,7 @@ class MultiMonitorStreamer:
                 if expected_w > 0 and expected_h > 0 and arr.shape[:2] != (expected_h, expected_w):
                     self._release_dxgi_cam_locked()
                     self._dxgi_disabled = True
+                    self._dxgi_retry_after = time.monotonic() + 2.0
                     return None
                 if not arr.flags.c_contiguous:
                     arr = np.ascontiguousarray(arr)
@@ -222,6 +230,7 @@ class MultiMonitorStreamer:
                 logger.debug("DXGI capture fallback to MSS (%s)", exc)
                 self._release_dxgi_cam_locked()
                 self._dxgi_disabled = True
+                self._dxgi_retry_after = time.monotonic() + 2.0
                 return None
 
     def _get_thread_sct(self):
@@ -356,7 +365,11 @@ class MultiMonitorStreamer:
             self._release_dxgi_cam()
         return switched
 
-    def capture_frame(self, quality: int = DEFAULT_JPEG_QUALITY) -> Optional[Tuple[bytes, int, int]]:
+    def capture_frame(
+        self,
+        quality: int = DEFAULT_JPEG_QUALITY,
+        chroma_444: bool = False,
+    ) -> Optional[Tuple[bytes, int, int]]:
         """
         Captures raw frame from active monitor (DXGI Desktop Duplication when available, else MSS)
         and compresses to JPEG via TurboJPEG or PIL.
@@ -410,8 +423,8 @@ class MultiMonitorStreamer:
                         bgra_arr,
                         quality=clamped_quality,
                         pixel_format=TJPF_BGRX,
-                        jpeg_subsample=TJSAMP_420,
-                        flags=TJFLAG_FASTDCT,
+                        jpeg_subsample=TJSAMP_444 if chroma_444 else TJSAMP_420,
+                        flags=0 if chroma_444 else TJFLAG_FASTDCT,
                     )
                     return jpeg_bytes, width, height
                 except Exception as tj_err:
@@ -433,7 +446,13 @@ class MultiMonitorStreamer:
                 else:
                     buf.seek(0)
                     buf.truncate(0)
-                img.save(buf, format="JPEG", quality=clamped_quality, optimize=False)
+                img.save(
+                    buf,
+                    format="JPEG",
+                    quality=clamped_quality,
+                    optimize=False,
+                    subsampling=0 if chroma_444 else 2,
+                )
                 return buf.getvalue(), width, height
 
             return None
