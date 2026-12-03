@@ -356,11 +356,8 @@ export function generateX25519Keypair(): { priv: Uint8Array; pub: Uint8Array } {
 }
 
 // =====================================================================
-// RFC 8439 ChaCha20-Poly1305 AEAD
+// RFC 8439 ChaCha20-Poly1305 AEAD (Zero-BigInt 26-bit Limb + Uint32 XOR)
 // =====================================================================
-const POLY1305_P = (1n << 130n) - 5n;
-const POLY1305_R_CLAMP = 0x0ffffffc0ffffffc0ffffffc0fffffffn;
-const POLY1305_MASK_128 = (1n << 128n) - 1n;
 
 function le32(b: Uint8Array, off: number): number {
   return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
@@ -373,12 +370,17 @@ function writeLe32(out: Uint8Array, off: number, val: number): void {
   out[off + 3] = (val >>> 24) & 0xff;
 }
 
-function chacha20BlockWordsInto(
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const REUSABLE_BLOCK_WORDS = new Uint32Array(16);
+const REUSABLE_BLOCK_BYTES = new Uint8Array(REUSABLE_BLOCK_WORDS.buffer);
+const REUSABLE_TAIL16 = new Uint8Array(16);
+
+function chacha20BlockWordsInto32(
   s4: number, s5: number, s6: number, s7: number,
   s8: number, s9: number, s10: number, s11: number,
   s12: number,
   s13: number, s14: number, s15: number,
-  out64: Uint8Array
+  outWords16: Uint32Array
 ): void {
   const s0 = 0x61707865;
   const s1 = 0x3320646e;
@@ -434,89 +436,299 @@ function chacha20BlockWordsInto(
     x9 = (x9 + x14) >>> 0; x4 ^= x9; x4 = ((x4 << 7) | (x4 >>> 25)) >>> 0;
   }
 
-  // Direct byte writes avoid allocating a DataView on every 64-byte block
-  writeLe32(out64, 0, (x0 + s0) >>> 0);
-  writeLe32(out64, 4, (x1 + s1) >>> 0);
-  writeLe32(out64, 8, (x2 + s2) >>> 0);
-  writeLe32(out64, 12, (x3 + s3) >>> 0);
-  writeLe32(out64, 16, (x4 + s4) >>> 0);
-  writeLe32(out64, 20, (x5 + s5) >>> 0);
-  writeLe32(out64, 24, (x6 + s6) >>> 0);
-  writeLe32(out64, 28, (x7 + s7) >>> 0);
-  writeLe32(out64, 32, (x8 + s8) >>> 0);
-  writeLe32(out64, 36, (x9 + s9) >>> 0);
-  writeLe32(out64, 40, (x10 + s10) >>> 0);
-  writeLe32(out64, 44, (x11 + s11) >>> 0);
-  writeLe32(out64, 48, (x12 + (s12 >>> 0)) >>> 0);
-  writeLe32(out64, 52, (x13 + s13) >>> 0);
-  writeLe32(out64, 56, (x14 + s14) >>> 0);
-  writeLe32(out64, 60, (x15 + s15) >>> 0);
+  outWords16[0] = (x0 + s0) >>> 0;
+  outWords16[1] = (x1 + s1) >>> 0;
+  outWords16[2] = (x2 + s2) >>> 0;
+  outWords16[3] = (x3 + s3) >>> 0;
+  outWords16[4] = (x4 + s4) >>> 0;
+  outWords16[5] = (x5 + s5) >>> 0;
+  outWords16[6] = (x6 + s6) >>> 0;
+  outWords16[7] = (x7 + s7) >>> 0;
+  outWords16[8] = (x8 + s8) >>> 0;
+  outWords16[9] = (x9 + s9) >>> 0;
+  outWords16[10] = (x10 + s10) >>> 0;
+  outWords16[11] = (x11 + s11) >>> 0;
+  outWords16[12] = (x12 + (s12 >>> 0)) >>> 0;
+  outWords16[13] = (x13 + s13) >>> 0;
+  outWords16[14] = (x14 + s14) >>> 0;
+  outWords16[15] = (x15 + s15) >>> 0;
 }
 
 function chacha20XorWordsInto(
   k0: number, k1: number, k2: number, k3: number,
   k4: number, k5: number, k6: number, k7: number,
   n0: number, n1: number, n2: number,
-  block64: Uint8Array,
+  blockWords16: Uint32Array,
+  blockBytes64: Uint8Array,
   src: Uint8Array,
   srcOff: number,
   dst: Uint8Array,
   dstOff: number,
   len: number
 ): void {
+  const canWordXor =
+    IS_LITTLE_ENDIAN &&
+    ((src.byteOffset + srcOff) & 3) === 0 &&
+    ((dst.byteOffset + dstOff) & 3) === 0;
+  const src32 = canWordXor
+    ? new Uint32Array(src.buffer, src.byteOffset + srcOff, len >>> 2)
+    : null;
+  const dst32 = canWordXor
+    ? new Uint32Array(dst.buffer, dst.byteOffset + dstOff, len >>> 2)
+    : null;
+
   let ctr = 1;
   let offset = 0;
   while (offset < len) {
-    chacha20BlockWordsInto(k0, k1, k2, k3, k4, k5, k6, k7, ctr, n0, n1, n2, block64);
-    const take = len - offset < 64 ? len - offset : 64;
-    const sBase = srcOff + offset;
-    const dBase = dstOff + offset;
-    for (let i = 0; i < take; i++) {
-      dst[dBase + i] = src[sBase + i] ^ block64[i];
+    chacha20BlockWordsInto32(k0, k1, k2, k3, k4, k5, k6, k7, ctr, n0, n1, n2, blockWords16);
+    const remaining = len - offset;
+    if (src32 !== null && dst32 !== null && remaining >= 64) {
+      const wOff = offset >>> 2;
+      dst32[wOff] = src32[wOff] ^ blockWords16[0];
+      dst32[wOff + 1] = src32[wOff + 1] ^ blockWords16[1];
+      dst32[wOff + 2] = src32[wOff + 2] ^ blockWords16[2];
+      dst32[wOff + 3] = src32[wOff + 3] ^ blockWords16[3];
+      dst32[wOff + 4] = src32[wOff + 4] ^ blockWords16[4];
+      dst32[wOff + 5] = src32[wOff + 5] ^ blockWords16[5];
+      dst32[wOff + 6] = src32[wOff + 6] ^ blockWords16[6];
+      dst32[wOff + 7] = src32[wOff + 7] ^ blockWords16[7];
+      dst32[wOff + 8] = src32[wOff + 8] ^ blockWords16[8];
+      dst32[wOff + 9] = src32[wOff + 9] ^ blockWords16[9];
+      dst32[wOff + 10] = src32[wOff + 10] ^ blockWords16[10];
+      dst32[wOff + 11] = src32[wOff + 11] ^ blockWords16[11];
+      dst32[wOff + 12] = src32[wOff + 12] ^ blockWords16[12];
+      dst32[wOff + 13] = src32[wOff + 13] ^ blockWords16[13];
+      dst32[wOff + 14] = src32[wOff + 14] ^ blockWords16[14];
+      dst32[wOff + 15] = src32[wOff + 15] ^ blockWords16[15];
+      offset += 64;
+    } else if (src32 !== null && dst32 !== null && remaining >= 4) {
+      const fullWords = remaining >>> 2;
+      const wOff = offset >>> 2;
+      for (let w = 0; w < fullWords; w++) {
+        dst32[wOff + w] = src32[wOff + w] ^ blockWords16[w];
+      }
+      const byteDone = fullWords << 2;
+      const sBase = srcOff + offset;
+      const dBase = dstOff + offset;
+      if (IS_LITTLE_ENDIAN) {
+        for (let i = byteDone; i < remaining; i++) {
+          dst[dBase + i] = src[sBase + i] ^ blockBytes64[i];
+        }
+      } else {
+        for (let i = byteDone; i < remaining; i++) {
+          const kb = (blockWords16[i >>> 2] >>> ((i & 3) << 3)) & 0xff;
+          dst[dBase + i] = src[sBase + i] ^ kb;
+        }
+      }
+      offset += remaining;
+    } else {
+      const take = remaining < 64 ? remaining : 64;
+      const sBase = srcOff + offset;
+      const dBase = dstOff + offset;
+      if (IS_LITTLE_ENDIAN) {
+        for (let i = 0; i < take; i++) {
+          dst[dBase + i] = src[sBase + i] ^ blockBytes64[i];
+        }
+      } else {
+        for (let i = 0; i < take; i++) {
+          const kb = (blockWords16[i >>> 2] >>> ((i & 3) << 3)) & 0xff;
+          dst[dBase + i] = src[sBase + i] ^ kb;
+        }
+      }
+      offset += take;
     }
-    offset += take;
     ctr = (ctr + 1) >>> 0;
   }
 }
 
-function bytesLeRangeToBigInt(buf: Uint8Array, start: number, end: number): bigint {
-  // Fast path for full 16-byte blocks: 4x fewer BigInt shifts via 32-bit LE reads
-  if (end - start === 16) {
-    const w0 = BigInt(le32(buf, start));
-    const w1 = BigInt(le32(buf, start + 4));
-    const w2 = BigInt(le32(buf, start + 8));
-    const w3 = BigInt(le32(buf, start + 12));
-    return w0 | (w1 << 32n) | (w2 << 64n) | (w3 << 96n);
-  }
-  let result = 0n;
-  for (let i = end - 1; i >= start; i--) {
-    result = (result << 8n) | BigInt(buf[i]);
-  }
-  return result;
-}
+/**
+ * Pure-TS 26-bit limb Poly1305-AEAD tag computation (RFC 8439 §2.8).
+ * Zero BigInt allocations; all intermediate sums remain strictly < 2^49 (< Number.MAX_SAFE_INTEGER).
+ */
+function poly1305AeadTag(
+  polyKeyWords: Uint32Array,
+  aad: Uint8Array,
+  ct: Uint8Array,
+  ctOff: number,
+  ctLen: number,
+  outTag?: Uint8Array
+): Uint8Array {
+  const t0 = polyKeyWords[0] & 0x0fffffff;
+  const t1 = polyKeyWords[1] & 0x0ffffffc;
+  const t2 = polyKeyWords[2] & 0x0ffffffc;
+  const t3 = polyKeyWords[3] & 0x0ffffffc;
 
-const POLY1305_HIGH_BIT = 1n << 128n;
+  const r0 = t0 & 0x3ffffff;
+  const r1 = ((t0 >>> 26) | (t1 << 6)) & 0x3ffffff;
+  const r2 = ((t1 >>> 20) | (t2 << 12)) & 0x3ffffff;
+  const r3 = ((t2 >>> 14) | (t3 << 18)) & 0x3ffffff;
+  const r4 = (t3 >>> 8) & 0x3ffffff;
 
-function poly1305AeadTag(polyKey32: Uint8Array, aad: Uint8Array, ct: Uint8Array, ctOff: number, ctLen: number): Uint8Array {
-  const r = bytesLeRangeToBigInt(polyKey32, 0, 16) & POLY1305_R_CLAMP;
-  const s = bytesLeRangeToBigInt(polyKey32, 16, 32);
-  let acc = 0n;
+  const s1 = r1 * 5;
+  const s2 = r2 * 5;
+  const s3 = r3 * 5;
+  const s4 = r4 * 5;
 
-  for (let i = 0; i < aad.length; i += 16) {
-    const end = i + 16 < aad.length ? i + 16 : aad.length;
-    acc = ((acc + bytesLeRangeToBigInt(aad, i, end) + POLY1305_HIGH_BIT) * r) % POLY1305_P;
+  let h0 = 0;
+  let h1 = 0;
+  let h2 = 0;
+  let h3 = 0;
+  let h4 = 0;
+
+  const mulBlock = (m0: number, m1: number, m2: number, m3: number): void => {
+    h0 += m0 & 0x3ffffff;
+    h1 += ((m0 >>> 26) | (m1 << 6)) & 0x3ffffff;
+    h2 += ((m1 >>> 20) | (m2 << 12)) & 0x3ffffff;
+    h3 += ((m2 >>> 14) | (m3 << 18)) & 0x3ffffff;
+    h4 += (m3 >>> 8) | 0x1000000;
+
+    // Split each 26/27-bit h_i into 16-bit low and 11-bit high so 5-term sums stay < 2^49
+    const l0 = h0 & 0xffff;
+    const u0 = h0 >>> 16;
+    const l1 = h1 & 0xffff;
+    const u1 = h1 >>> 16;
+    const l2 = h2 & 0xffff;
+    const u2 = h2 >>> 16;
+    const l3 = h3 & 0xffff;
+    const u3 = h3 >>> 16;
+    const l4 = h4 & 0xffff;
+    const u4 = h4 >>> 16;
+
+    let lo = l0 * r0 + l1 * s4 + l2 * s3 + l3 * s2 + l4 * s1;
+    let hi = u0 * r0 + u1 * s4 + u2 * s3 + u3 * s2 + u4 * s1;
+    let t = hi + Math.floor(lo / 65536);
+    h0 = (lo & 0xffff) + (t & 0x3ff) * 65536;
+    let c = Math.floor(t / 1024);
+
+    lo = c + l0 * r1 + l1 * r0 + l2 * s4 + l3 * s3 + l4 * s2;
+    hi = u0 * r1 + u1 * r0 + u2 * s4 + u3 * s3 + u4 * s2;
+    t = hi + Math.floor(lo / 65536);
+    h1 = (lo & 0xffff) + (t & 0x3ff) * 65536;
+    c = Math.floor(t / 1024);
+
+    lo = c + l0 * r2 + l1 * r1 + l2 * r0 + l3 * s4 + l4 * s3;
+    hi = u0 * r2 + u1 * r1 + u2 * r0 + u3 * s4 + u4 * s3;
+    t = hi + Math.floor(lo / 65536);
+    h2 = (lo & 0xffff) + (t & 0x3ff) * 65536;
+    c = Math.floor(t / 1024);
+
+    lo = c + l0 * r3 + l1 * r2 + l2 * r1 + l3 * r0 + l4 * s4;
+    hi = u0 * r3 + u1 * r2 + u2 * r1 + u3 * r0 + u4 * s4;
+    t = hi + Math.floor(lo / 65536);
+    h3 = (lo & 0xffff) + (t & 0x3ff) * 65536;
+    c = Math.floor(t / 1024);
+
+    lo = c + l0 * r4 + l1 * r3 + l2 * r2 + l3 * r1 + l4 * r0;
+    hi = u0 * r4 + u1 * r3 + u2 * r2 + u3 * r1 + u4 * r0;
+    t = hi + Math.floor(lo / 65536);
+    h4 = (lo & 0xffff) + (t & 0x3ff) * 65536;
+    c = Math.floor(t / 1024);
+
+    h0 += c * 5;
+    c = Math.floor(h0 / 67108864);
+    h0 &= 0x3ffffff;
+    h1 += c;
+  };
+
+  const processSlice = (buf: Uint8Array, baseOff: number, totalLen: number): void => {
+    const fullEnd = totalLen & ~15;
+    if (IS_LITTLE_ENDIAN && ((buf.byteOffset + baseOff) & 3) === 0 && fullEnd >= 16) {
+      const words = new Uint32Array(buf.buffer, buf.byteOffset + baseOff, fullEnd >>> 2);
+      for (let w = 0; w < words.length; w += 4) {
+        mulBlock(words[w], words[w + 1], words[w + 2], words[w + 3]);
+      }
+    } else {
+      for (let i = 0; i < fullEnd; i += 16) {
+        const p = baseOff + i;
+        mulBlock(le32(buf, p), le32(buf, p + 4), le32(buf, p + 8), le32(buf, p + 12));
+      }
+    }
+    if (fullEnd < totalLen) {
+      REUSABLE_TAIL16.fill(0);
+      REUSABLE_TAIL16.set(buf.subarray(baseOff + fullEnd, baseOff + totalLen), 0);
+      mulBlock(
+        le32(REUSABLE_TAIL16, 0),
+        le32(REUSABLE_TAIL16, 4),
+        le32(REUSABLE_TAIL16, 8),
+        le32(REUSABLE_TAIL16, 12)
+      );
+    }
+  };
+
+  if (aad.length > 0) {
+    processSlice(aad, 0, aad.length);
   }
-  for (let i = 0; i < ctLen; i += 16) {
-    const end = i + 16 < ctLen ? i + 16 : ctLen;
-    acc = ((acc + bytesLeRangeToBigInt(ct, ctOff + i, ctOff + end) + POLY1305_HIGH_BIT) * r) % POLY1305_P;
+  if (ctLen > 0) {
+    processSlice(ct, ctOff, ctLen);
   }
 
   // Final 16-byte length block: le64(aad.length) || le64(ctLen) with bit 128 set
-  const lenVal = BigInt(aad.length) | (BigInt(ctLen) << 64n) | POLY1305_HIGH_BIT;
-  acc = ((acc + lenVal) * r) % POLY1305_P;
+  const aadLo = aad.length >>> 0;
+  const aadHi = Math.floor(aad.length / 0x100000000) >>> 0;
+  const ctLo = ctLen >>> 0;
+  const ctHi = Math.floor(ctLen / 0x100000000) >>> 0;
+  mulBlock(aadLo, aadHi, ctLo, ctHi);
 
-  const tagInt = (acc + s) & POLY1305_MASK_128;
-  return bigIntToBytesLe(tagInt, 16);
+  // Full carry propagation & constant-time reduction mod (2^130 - 5)
+  let c = h1 >>> 26;
+  h1 &= 0x3ffffff;
+  h2 += c;
+  c = h2 >>> 26;
+  h2 &= 0x3ffffff;
+  h3 += c;
+  c = h3 >>> 26;
+  h3 &= 0x3ffffff;
+  h4 += c;
+  c = h4 >>> 26;
+  h4 &= 0x3ffffff;
+  h0 += c * 5;
+  c = h0 >>> 26;
+  h0 &= 0x3ffffff;
+  h1 += c;
+
+  let g0 = h0 + 5;
+  c = g0 >>> 26;
+  g0 &= 0x3ffffff;
+  let g1 = h1 + c;
+  c = g1 >>> 26;
+  g1 &= 0x3ffffff;
+  let g2 = h2 + c;
+  c = g2 >>> 26;
+  g2 &= 0x3ffffff;
+  let g3 = h3 + c;
+  c = g3 >>> 26;
+  g3 &= 0x3ffffff;
+  const g4 = h4 + c - (1 << 26);
+
+  const mask = (g4 >>> 31) - 1;
+  const nmask = ~mask;
+  h0 = (h0 & nmask) | (g0 & mask);
+  h1 = (h1 & nmask) | (g1 & mask);
+  h2 = (h2 & nmask) | (g2 & mask);
+  h3 = (h3 & nmask) | (g3 & mask);
+  h4 = (h4 & nmask) | (g4 & mask);
+
+  const f0 = (h0 | (h1 << 26)) >>> 0;
+  const f1 = ((h1 >>> 6) | (h2 << 20)) >>> 0;
+  const f2 = ((h2 >>> 12) | (h3 << 14)) >>> 0;
+  const f3 = ((h3 >>> 18) | (h4 << 8)) >>> 0;
+
+  const s0 = IS_LITTLE_ENDIAN ? polyKeyWords[4] : le32(REUSABLE_BLOCK_BYTES, 16);
+  const s1w = IS_LITTLE_ENDIAN ? polyKeyWords[5] : le32(REUSABLE_BLOCK_BYTES, 20);
+  const s2w = IS_LITTLE_ENDIAN ? polyKeyWords[6] : le32(REUSABLE_BLOCK_BYTES, 24);
+  const s3w = IS_LITTLE_ENDIAN ? polyKeyWords[7] : le32(REUSABLE_BLOCK_BYTES, 28);
+
+  const sum0 = f0 + (s0 >>> 0);
+  const sum1 = f1 + (s1w >>> 0) + Math.floor(sum0 / 0x100000000);
+  const sum2 = f2 + (s2w >>> 0) + Math.floor(sum1 / 0x100000000);
+  const sum3 = f3 + (s3w >>> 0) + Math.floor(sum2 / 0x100000000);
+
+  const tag = outTag ?? new Uint8Array(TAG_SIZE);
+  writeLe32(tag, 0, sum0 >>> 0);
+  writeLe32(tag, 4, sum1 >>> 0);
+  writeLe32(tag, 8, sum2 >>> 0);
+  writeLe32(tag, 12, sum3 >>> 0);
+  return tag;
 }
 
 export function chacha20Poly1305Encrypt(
@@ -532,16 +744,29 @@ export function chacha20Poly1305Encrypt(
   const k4 = le32(key, 16), k5 = le32(key, 20), k6 = le32(key, 24), k7 = le32(key, 28);
   const n0 = le32(nonce, 0), n1 = le32(nonce, 4), n2 = le32(nonce, 8);
 
-  const polyBlock = new Uint8Array(64);
-  chacha20BlockWordsInto(k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2, polyBlock);
-  const polyKey = polyBlock.slice(0, 32);
+  const blockWords = REUSABLE_BLOCK_WORDS;
+  const blockBytes = REUSABLE_BLOCK_BYTES;
+  const polyKeyWords = new Uint32Array(8);
+  chacha20BlockWordsInto32(k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2, blockWords);
+  if (IS_LITTLE_ENDIAN) {
+    polyKeyWords.set(blockWords.subarray(0, 8));
+  } else {
+    for (let i = 0; i < 8; i++) {
+      const w = blockWords[i];
+      polyKeyWords[i] =
+        (((w & 0xff) << 24) | ((w & 0xff00) << 8) | ((w >>> 8) & 0xff00) | ((w >>> 24) & 0xff)) >>> 0;
+    }
+  }
 
   const out = new Uint8Array(plaintext.length + TAG_SIZE);
-  chacha20XorWordsInto(k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, polyBlock, plaintext, 0, out, 0, plaintext.length);
-  const tag = poly1305AeadTag(polyKey, aad, out, 0, plaintext.length);
+  chacha20XorWordsInto(
+    k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2,
+    blockWords, blockBytes, plaintext, 0, out, 0, plaintext.length
+  );
+  const tag = poly1305AeadTag(polyKeyWords, aad, out, 0, plaintext.length);
   out.set(tag, plaintext.length);
-  zeroize(polyBlock);
-  zeroize(polyKey);
+  blockWords.fill(0);
+  polyKeyWords.fill(0);
   zeroize(tag);
   return out;
 }
@@ -560,20 +785,37 @@ export function chacha20Poly1305Decrypt(
   const k4 = le32(key, 16), k5 = le32(key, 20), k6 = le32(key, 24), k7 = le32(key, 28);
   const n0 = le32(nonce, 0), n1 = le32(nonce, 4), n2 = le32(nonce, 8);
 
-  const block64 = new Uint8Array(64);
-  chacha20BlockWordsInto(k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2, block64);
-  const computedTag = poly1305AeadTag(block64, aad, ciphertextAndTag, 0, ctLen);
-  const expectedTag = ciphertextAndTag.subarray(ctLen, ciphertextAndTag.length);
+  const blockWords = REUSABLE_BLOCK_WORDS;
+  const blockBytes = REUSABLE_BLOCK_BYTES;
+  const polyKeyWords = new Uint32Array(8);
+  chacha20BlockWordsInto32(k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2, blockWords);
+  if (IS_LITTLE_ENDIAN) {
+    polyKeyWords.set(blockWords.subarray(0, 8));
+  } else {
+    for (let i = 0; i < 8; i++) {
+      const w = blockWords[i];
+      polyKeyWords[i] =
+        (((w & 0xff) << 24) | ((w & 0xff00) << 8) | ((w >>> 8) & 0xff00) | ((w >>> 24) & 0xff)) >>> 0;
+    }
+  }
+  const computedTag = poly1305AeadTag(polyKeyWords, aad, ciphertextAndTag, 0, ctLen);
+  polyKeyWords.fill(0);
 
-  const ok = constantTimeEqual(computedTag, expectedTag);
+  let diff = 0;
+  for (let i = 0; i < TAG_SIZE; i++) {
+    diff |= computedTag[i] ^ ciphertextAndTag[ctLen + i];
+  }
   zeroize(computedTag);
-  if (!ok) {
-    zeroize(block64);
+  if (diff !== 0) {
+    blockWords.fill(0);
     return null;
   }
   const pt = new Uint8Array(ctLen);
-  chacha20XorWordsInto(k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, block64, ciphertextAndTag, 0, pt, 0, ctLen);
-  zeroize(block64);
+  chacha20XorWordsInto(
+    k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2,
+    blockWords, blockBytes, ciphertextAndTag, 0, pt, 0, ctLen
+  );
+  blockWords.fill(0);
   return pt;
 }
 

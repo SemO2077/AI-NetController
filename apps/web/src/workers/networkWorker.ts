@@ -1,24 +1,36 @@
 /**
- * AI NetController Network Worker (Off-Main-Thread WebSocket Engine)
- * - Zero-copy binary framing (0xC5 0x71 magic bytes) via Transferable ArrayBuffers
- * - Dual-protocol support: Native AI NetController Binary + JSON Fallback
- * - Instant connection ping (<1ms initial RTT measurement)
- * - Anti-Replay Protection (Monotonic sequence & timestamp verification)
- * - Authenticated Handshake (Token / Pre-Shared Key negotiation)
- * - Exponential Backoff with Jitter & Circuit Breaker (Ceiling after 8 attempts)
- * - Fast Connection Watchdog (3.5s timeout prevents hanging sockets)
- * - Resilient Message Queuing during brief reconnect bursts
- * - RFC 3550 Latency & Jitter algorithm
+ * AI NetController Network Worker (Off-Main-Thread WebSocket, Crypto, Decode & Canvas Engine)
+ * - Zero-copy binary framing (0xC5 0x71 magic bytes) via Transferable ArrayBuffers & OffscreenCanvas
+ * - Protocol v2 Frame Metadata Envelope (0x10), Dirty-Rect Tile Compositing, & 12B OP_FRAME_ACK (0x0E)
+ * - WebCodecs H.264 Hardware VideoDecoder (in [SecureContext]) with seamless WebP/JPEG fallback
+ * - Bounded PacketReassembler (32 sessions, 32 MiB cap, 5s TTL) for fragmented frames
+ * - Mutual ECDH + ChaCha20-Poly1305 AEAD Vault (RFC 6479 128-bit replay guard)
+ * - Resilient background reconnect + activity-aware heartbeat liveness + 1 Hz stream telemetry
  */
 
 import {
   HEADER_SIZE,
   MAX_PAYLOAD_SIZE,
   Opcode,
+  FLAG_IS_FRAGMENTED,
+  FLAG_FRAME_META,
+  FRAME_CODEC_JPEG,
+  FRAME_CODEC_WEBP,
+  FRAME_CODEC_H264_ANNEXB,
+  FRAME_CODEC_HEVC_ANNEXB,
+  FRAME_FLAG_KEYFRAME,
+  FRAME_FLAG_DIRTY_RECTS,
   packFrame,
   parseValidatedFrame,
+  parseFrameEnvelope,
+  parseDirtyRectTiles,
+  packFrameAckV2,
+  PacketReassembler,
+  FrameEnvelope,
+  DirtyRectTile,
 } from '../utils/binaryFramer';
 import { WebCryptoVault, hmacSha256 } from '../utils/cryptoVault';
+import type { StreamCodecName } from '../types';
 
 const PING_PAYLOAD = new Uint8Array([0x50, 0x49, 0x4e, 0x47]); // "PING"
 const UTF8_ENCODER = new TextEncoder();
@@ -30,14 +42,17 @@ let currentToken = '';
 let autoReconnectEnabled = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 8;
+const FAST_RECONNECT_ATTEMPTS = 8;
+const SLOW_BACKGROUND_RETRY_MS = 30000;
 
 let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
 let pongTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
 let connectionWatchdog: ReturnType<typeof setTimeout> | null = null;
 let authHandshakeTimer: ReturnType<typeof setTimeout> | null = null;
+let streamStatsInterval: ReturnType<typeof setInterval> | null = null;
 
 let lastPingTime = 0;
+let lastInboundActivityAt = 0;
 let missedPings = 0;
 let sessionAuthenticated = false;
 let authChallengeResponded = false;
@@ -48,43 +63,11 @@ let vaultEstablished = false;
 const pendingPings = new Map<number, number>();
 
 let outboundSeq = 0;
-let highestInboundSeq = 0;
-let replayBitmap = 0n; // 128-bit RFC 6479 sliding anti-replay window bitmask
-const REPLAY_WINDOW_SIZE = 128n;
-const REPLAY_MASK_128 = (1n << 128n) - 1n;
 
-// Verify and record inbound sequence number against 128-packet sliding replay window
-function verifyInboundSequence(seq: number): boolean {
-  if (!Number.isInteger(seq) || seq <= 0) return false;
-  const seqBig = BigInt(seq);
-  const maxBig = BigInt(highestInboundSeq);
+// Bounded fragment reassembler (32 sessions, 32 MiB cap, 5s TTL)
+const packetReassembler = new PacketReassembler(32, 32 * 1024 * 1024, 5000);
 
-  if (seqBig > maxBig) {
-    const shift = seqBig - maxBig;
-    if (shift >= REPLAY_WINDOW_SIZE) {
-      replayBitmap = 1n;
-    } else {
-      replayBitmap = ((replayBitmap << shift) | 1n) & REPLAY_MASK_128;
-    }
-    highestInboundSeq = seq;
-    return true;
-  }
-
-  const diff = maxBig - seqBig;
-  if (diff >= REPLAY_WINDOW_SIZE) {
-    return false; // Packet too old (outside 128-frame replay window)
-  }
-
-  const bit = 1n << diff;
-  if ((replayBitmap & bit) !== 0n) {
-    return false; // Duplicate / replayed packet rejected!
-  }
-
-  replayBitmap |= bit;
-  return true;
-}
-
-// Fixed-capacity Float64Array circular latency buffer (zero Array.shift() overhead)
+// Fixed-capacity Float64Array circular latency buffer
 const LATENCY_CAPACITY = 20;
 const latencyRing = new Float64Array(LATENCY_CAPACITY);
 let latencyHead = 0;
@@ -100,6 +83,566 @@ type OutboundQueueItem =
 const outboundQueue: OutboundQueueItem[] = [];
 const MAX_QUEUE_SIZE = 10;
 
+// =====================================================================
+// OffscreenCanvas + Dirty-Rect + WebCodecs H.264 Stream Engine State
+// =====================================================================
+let workerCanvas: OffscreenCanvas | null = null;
+let workerCtx: OffscreenCanvasRenderingContext2D | null = null;
+let canvasWidth = 0;
+let canvasHeight = 0;
+let baseImageReady = false;
+let isStreamRequested = false;
+let lastKeyframeSyncAt = 0;
+let lastFullImageBytes: Uint8Array | null = null;
+
+interface QueuedImageFrame {
+  seq: number;
+  width: number;
+  height: number;
+  mime: 'image/jpeg' | 'image/webp';
+  codec: StreamCodecName;
+  fullBytes: Uint8Array | null;
+  tiles: DirtyRectTile[] | null;
+}
+
+const imageQueue: QueuedImageFrame[] = [];
+let imageDecoding = false;
+
+// WebCodecs VideoDecoder (Phase 3: [SecureContext] H.264 Annex-B)
+let h264Supported = false;
+let supportedAvcCodec: string | null = null;
+let h264FallbackTriggered = false;
+let videoDecoder: VideoDecoder | null = null;
+let videoDecoderCodecConfigured: string | null = null;
+let needsH264Keyframe = true;
+let syntheticH264TsCounter = 1;
+let h264ErrorTimestamps: number[] = [];
+const pendingH264Meta = new Map<number, { seq: number; startedMs: number }>();
+
+// Live stream telemetry (posted at 1 Hz while streaming)
+let presentedFramesWindow = 0;
+let droppedFramesTotal = 0;
+let droppedDelta = 0;
+let bytesWindow = 0;
+let statsWindowStartMs = 0;
+let decodeMsEwma = 0;
+let decryptMsEwma = 0;
+let activeCodec: StreamCodecName = 'none';
+let lastFrameAtMs = 0;
+let firstFrameNotified = false;
+let lastFrameArrivalMs = 0;
+let prevFrameIntervalMs = 0;
+const JITTER_RING_CAP = 60;
+const frameJitterRing = new Float64Array(JITTER_RING_CAP);
+let frameJitterHead = 0;
+let frameJitterCount = 0;
+
+function resetStreamMetrics() {
+  presentedFramesWindow = 0;
+  droppedFramesTotal = 0;
+  droppedDelta = 0;
+  bytesWindow = 0;
+  statsWindowStartMs = performance.now();
+  decodeMsEwma = 0;
+  decryptMsEwma = 0;
+  activeCodec = 'none';
+  lastFrameAtMs = 0;
+  firstFrameNotified = false;
+  lastFrameArrivalMs = 0;
+  prevFrameIntervalMs = 0;
+  frameJitterHead = 0;
+  frameJitterCount = 0;
+}
+
+function resetVideoDecoder() {
+  if (videoDecoder) {
+    try {
+      if (videoDecoder.state !== 'closed') {
+        videoDecoder.close();
+      }
+    } catch {
+      // ignore close errors
+    }
+    videoDecoder = null;
+  }
+  videoDecoderCodecConfigured = null;
+  needsH264Keyframe = true;
+  pendingH264Meta.clear();
+}
+
+function resetStreamPipelineState() {
+  imageQueue.length = 0;
+  imageDecoding = false;
+  baseImageReady = false;
+  lastFullImageBytes = null;
+  resetVideoDecoder();
+  resetStreamMetrics();
+}
+
+async function probeVideoDecoderSupport() {
+  let detectedCodec: string | null = null;
+  const secureCtx = typeof self !== 'undefined' && self.isSecureContext !== false;
+  if (
+    secureCtx &&
+    !h264FallbackTriggered &&
+    typeof VideoDecoder !== 'undefined' &&
+    typeof EncodedVideoChunk !== 'undefined'
+  ) {
+    const candidates = ['avc1.640028', 'avc1.42E01F'];
+    for (const codec of candidates) {
+      try {
+        const res = await VideoDecoder.isConfigSupported({
+          codec,
+          optimizeForLatency: true,
+        });
+        if (res.supported) {
+          detectedCodec = codec;
+          break;
+        }
+      } catch {
+        // try next profile
+      }
+    }
+  }
+  supportedAvcCodec = detectedCodec;
+  h264Supported = Boolean(detectedCodec);
+  self.postMessage({
+    type: 'CODEC_CAPS',
+    h264Supported,
+    webpSupported: true,
+    secureContext: secureCtx,
+  });
+}
+
+void probeVideoDecoderSupport();
+
+function requestKeyframeResync(force = false) {
+  const now = performance.now();
+  if (!force && now - lastKeyframeSyncAt < 250) {
+    return;
+  }
+  lastKeyframeSyncAt = now;
+  sendBinaryOpcode(Opcode.OP_FRAME_SYNC, UTF8_ENCODER.encode('{}'));
+}
+
+function sendFrameAck(seq: number, decodeTimeUs: number, queueDepth: number) {
+  const delta = droppedDelta;
+  droppedDelta = 0;
+  sendBinaryOpcode(
+    Opcode.OP_FRAME_ACK,
+    packFrameAckV2(seq, decodeTimeUs, queueDepth, delta)
+  );
+}
+
+function ensureWorkerCanvasSize(width: number, height: number) {
+  if (!workerCanvas || !workerCtx) return;
+  if (width <= 0 || height <= 0) return;
+  if (canvasWidth !== width || canvasHeight !== height) {
+    canvasWidth = width;
+    canvasHeight = height;
+    workerCanvas.width = width;
+    workerCanvas.height = height;
+    // Canvas resize clears rendering context attributes — always re-apply high smoothing quality
+    workerCtx.imageSmoothingEnabled = true;
+    workerCtx.imageSmoothingQuality = 'high';
+    self.postMessage({ type: 'STREAM_DIMENSIONS', width, height });
+  }
+}
+
+function recordDecodeCompletion(decodeUs: number, codec: StreamCodecName, width: number, height: number) {
+  const decodeMs = decodeUs / 1000;
+  decodeMsEwma = decodeMsEwma === 0 ? decodeMs : decodeMsEwma * 0.8 + decodeMs * 0.2;
+  presentedFramesWindow++;
+  activeCodec = codec;
+  lastFrameAtMs = Date.now();
+  if (!firstFrameNotified) {
+    firstFrameNotified = true;
+    self.postMessage({ type: 'FIRST_FRAME_READY', width, height, codec });
+  }
+}
+
+function computeP95JitterMs(): number {
+  if (frameJitterCount === 0) return 0;
+  const arr = new Array<number>(frameJitterCount);
+  const start = frameJitterCount < JITTER_RING_CAP ? 0 : frameJitterHead;
+  for (let i = 0; i < frameJitterCount; i++) {
+    arr[i] = frameJitterRing[(start + i) % JITTER_RING_CAP];
+  }
+  arr.sort((a, b) => a - b);
+  const idx = Math.min(arr.length - 1, Math.floor(arr.length * 0.95));
+  return Math.round(arr[idx] * 10) / 10;
+}
+
+function startStreamStatsTimer() {
+  stopStreamStatsTimer();
+  statsWindowStartMs = performance.now();
+  streamStatsInterval = setInterval(() => {
+    if (!sessionAuthenticated || !vaultEstablished) return;
+    const now = performance.now();
+    const elapsedSec = Math.max(0.25, (now - statsWindowStartMs) / 1000);
+    const presentedFps = Math.round(presentedFramesWindow / elapsedSec);
+    const bitrateMbps = Math.round(((bytesWindow * 8) / (elapsedSec * 1_000_000)) * 100) / 100;
+
+    presentedFramesWindow = 0;
+    bytesWindow = 0;
+    statsWindowStartMs = now;
+
+    if (isStreamRequested || presentedFps > 0 || lastFrameAtMs > 0) {
+      self.postMessage({
+        type: 'STREAM_STATS',
+        stats: {
+          presentedFps,
+          droppedFrames: droppedFramesTotal,
+          decodeMs: Math.round(decodeMsEwma * 10) / 10,
+          decryptMs: Math.round(decryptMsEwma * 10) / 10,
+          p95JitterMs: computeP95JitterMs(),
+          bitrateMbps,
+          activeCodec,
+          width: canvasWidth,
+          height: canvasHeight,
+          lastFrameAtMs,
+        },
+      });
+    }
+  }, 1000);
+}
+
+function stopStreamStatsTimer() {
+  if (streamStatsInterval) {
+    clearInterval(streamStatsInterval);
+    streamStatsInterval = null;
+  }
+}
+
+async function pumpWorkerImageDecode() {
+  if (imageDecoding || !workerCanvas || !workerCtx) return;
+  const item = imageQueue.shift();
+  if (!item) return;
+
+  imageDecoding = true;
+  const t0 = performance.now();
+
+  try {
+    if (item.tiles && item.tiles.length > 0) {
+      if (!baseImageReady || item.width !== canvasWidth || item.height !== canvasHeight) {
+        droppedFramesTotal++;
+        droppedDelta++;
+        sendFrameAck(item.seq, 0, imageQueue.length);
+        requestKeyframeResync();
+        return;
+      }
+
+      const bitmaps = await Promise.all(
+        item.tiles.map((tile) => {
+          const tileBuf = new Uint8Array(tile.data.byteLength);
+          tileBuf.set(tile.data);
+          return createImageBitmap(new Blob([tileBuf], { type: item.mime }));
+        })
+      );
+
+      const decodeUs = Math.round((performance.now() - t0) * 1000);
+      sendFrameAck(item.seq, decodeUs, imageQueue.length);
+
+      try {
+        for (let i = 0; i < bitmaps.length; i++) {
+          const tile = item.tiles[i];
+          workerCtx.drawImage(bitmaps[i], tile.x, tile.y, tile.width, tile.height);
+        }
+      } finally {
+        for (let i = 0; i < bitmaps.length; i++) {
+          try {
+            bitmaps[i].close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      recordDecodeCompletion(decodeUs, item.codec, canvasWidth, canvasHeight);
+    } else if (item.fullBytes) {
+      const exactCopy = new Uint8Array(item.fullBytes.byteLength);
+      exactCopy.set(item.fullBytes);
+      lastFullImageBytes = exactCopy;
+
+      const bitmap = await createImageBitmap(new Blob([exactCopy], { type: item.mime }));
+      const decodeUs = Math.round((performance.now() - t0) * 1000);
+      sendFrameAck(item.seq, decodeUs, imageQueue.length);
+
+      try {
+        const targetW = item.width > 0 ? item.width : bitmap.width;
+        const targetH = item.height > 0 ? item.height : bitmap.height;
+        ensureWorkerCanvasSize(targetW, targetH);
+        workerCtx.drawImage(bitmap, 0, 0, targetW, targetH);
+        baseImageReady = true;
+        recordDecodeCompletion(decodeUs, item.codec, targetW, targetH);
+      } finally {
+        try {
+          bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    requestKeyframeResync();
+  } finally {
+    imageDecoding = false;
+    if (imageQueue.length > 0 && workerCanvas && workerCtx) {
+      void pumpWorkerImageDecode();
+    }
+  }
+}
+
+function enqueueImageFrame(
+  seq: number,
+  envelope: FrameEnvelope | null,
+  mime: 'image/jpeg' | 'image/webp',
+  fullBytes: Uint8Array | null,
+  tiles: DirtyRectTile[] | null
+) {
+  const codec: StreamCodecName = mime === 'image/webp' ? 'webp' : 'jpeg';
+  const width = envelope ? envelope.width : canvasWidth;
+  const height = envelope ? envelope.height : canvasHeight;
+
+  if (!workerCanvas || !workerCtx) {
+    // Fallback mode: transfer to main thread for ImageBitmap double-buffered canvas render
+    if (tiles && tiles.length > 0 && envelope) {
+      const transferTiles: Array<{ x: number; y: number; width: number; height: number; buffer: ArrayBuffer }> = [];
+      const transferables: ArrayBuffer[] = [];
+      for (let i = 0; i < tiles.length; i++) {
+        const t = tiles[i];
+        const buf = t.data.slice().buffer as ArrayBuffer;
+        transferTiles.push({ x: t.x, y: t.y, width: t.width, height: t.height, buffer: buf });
+        transferables.push(buf);
+      }
+      if (envelope.width > 0 && envelope.height > 0) {
+        canvasWidth = envelope.width;
+        canvasHeight = envelope.height;
+      }
+      activeCodec = codec;
+      lastFrameAtMs = Date.now();
+      (self as unknown as Worker).postMessage(
+        {
+          type: 'SCREEN_FRAME_TILES',
+          seq,
+          width: envelope.width,
+          height: envelope.height,
+          codec,
+          mime,
+          tiles: transferTiles,
+        },
+        transferables
+      );
+      return;
+    }
+
+    if (fullBytes) {
+      const frameBuffer =
+        fullBytes.byteOffset === 0 && fullBytes.byteLength === fullBytes.buffer.byteLength
+          ? (fullBytes.buffer as ArrayBuffer)
+          : fullBytes.slice().buffer;
+      if (width > 0 && height > 0) {
+        canvasWidth = width;
+        canvasHeight = height;
+      }
+      activeCodec = codec;
+      lastFrameAtMs = Date.now();
+      (self as unknown as Worker).postMessage(
+        {
+          type: 'SCREEN_FRAME',
+          buffer: frameBuffer,
+          seq,
+          width,
+          height,
+          codec,
+          mime,
+        },
+        [frameBuffer]
+      );
+    }
+    return;
+  }
+
+  // Worker OffscreenCanvas pipeline
+  if (tiles && tiles.length > 0) {
+    if (!baseImageReady || width !== canvasWidth || height !== canvasHeight) {
+      droppedFramesTotal++;
+      droppedDelta++;
+      sendFrameAck(seq, 0, imageQueue.length);
+      requestKeyframeResync();
+      return;
+    }
+    if (imageQueue.length >= 3) {
+      // Delta queue backed up: drop stale deltas and resync keyframe cleanly
+      while (imageQueue.length > 0) {
+        const dropped = imageQueue.shift()!;
+        droppedFramesTotal++;
+        droppedDelta++;
+        sendFrameAck(dropped.seq, 0, imageQueue.length);
+      }
+      droppedFramesTotal++;
+      droppedDelta++;
+      sendFrameAck(seq, 0, 0);
+      requestKeyframeResync();
+      return;
+    }
+    imageQueue.push({ seq, width, height, mime, codec, fullBytes: null, tiles });
+  } else if (fullBytes) {
+    // Latest-frame-wins coalescing for full frames
+    while (imageQueue.length > 0) {
+      const superseded = imageQueue.shift()!;
+      droppedFramesTotal++;
+      droppedDelta++;
+      sendFrameAck(superseded.seq, 0, imageQueue.length);
+    }
+    imageQueue.push({ seq, width, height, mime, codec, fullBytes, tiles: null });
+  }
+
+  void pumpWorkerImageDecode();
+}
+
+function handleH264DecoderFailure() {
+  const now = performance.now();
+  h264ErrorTimestamps.push(now);
+  h264ErrorTimestamps = h264ErrorTimestamps.filter((ts) => now - ts < 5000);
+  resetVideoDecoder();
+  if (h264ErrorTimestamps.length >= 3) {
+    h264FallbackTriggered = true;
+    h264Supported = false;
+    supportedAvcCodec = null;
+    self.postMessage({
+      type: 'CODEC_CAPS',
+      h264Supported: false,
+      webpSupported: true,
+      secureContext: typeof self !== 'undefined' && self.isSecureContext !== false,
+    });
+  }
+  requestKeyframeResync(true);
+}
+
+function ensureVideoDecoder(): VideoDecoder | null {
+  if (!h264Supported || !supportedAvcCodec || typeof VideoDecoder === 'undefined') {
+    return null;
+  }
+  if (videoDecoder && videoDecoder.state === 'configured') {
+    return videoDecoder;
+  }
+  resetVideoDecoder();
+  try {
+    const decoder = new VideoDecoder({
+      output: (frame: VideoFrame) => {
+        try {
+          const meta = pendingH264Meta.get(frame.timestamp);
+          if (meta) {
+            pendingH264Meta.delete(frame.timestamp);
+          }
+          const decodeUs = meta ? Math.round((performance.now() - meta.startedMs) * 1000) : 1000;
+          const seq = meta?.seq ?? 0;
+          const w = frame.displayWidth || frame.codedWidth || canvasWidth || 1920;
+          const h = frame.displayHeight || frame.codedHeight || canvasHeight || 1080;
+
+          if (seq > 0) {
+            sendFrameAck(seq, decodeUs, decoder.decodeQueueSize);
+          }
+
+          if (workerCanvas && workerCtx) {
+            ensureWorkerCanvasSize(w, h);
+            workerCtx.drawImage(frame, 0, 0, w, h);
+            baseImageReady = true;
+            recordDecodeCompletion(decodeUs, 'h264', w, h);
+          } else {
+            // Main-thread VideoFrame fallback via transferable ImageBitmap
+            void createImageBitmap(frame)
+              .then((bitmap) => {
+                canvasWidth = w;
+                canvasHeight = h;
+                recordDecodeCompletion(decodeUs, 'h264', w, h);
+                (self as unknown as Worker).postMessage(
+                  { type: 'SCREEN_BITMAP', bitmap, width: w, height: h, seq, codec: 'h264' },
+                  [bitmap]
+                );
+              })
+              .catch(() => {});
+          }
+        } finally {
+          frame.close();
+        }
+      },
+      error: () => {
+        handleH264DecoderFailure();
+      },
+    });
+
+    decoder.configure({
+      codec: supportedAvcCodec,
+      optimizeForLatency: true,
+    });
+    videoDecoder = decoder;
+    videoDecoderCodecConfigured = supportedAvcCodec;
+    needsH264Keyframe = true;
+    return decoder;
+  } catch {
+    handleH264DecoderFailure();
+    return null;
+  }
+}
+
+function enqueueH264Frame(seq: number, envelope: FrameEnvelope, annexBBytes: Uint8Array) {
+  if (!h264Supported || typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
+    handleH264DecoderFailure();
+    return;
+  }
+  const isKeyframe = (envelope.frameFlags & FRAME_FLAG_KEYFRAME) !== 0;
+  if (needsH264Keyframe && !isKeyframe) {
+    droppedFramesTotal++;
+    droppedDelta++;
+    sendFrameAck(seq, 0, 0);
+    requestKeyframeResync();
+    return;
+  }
+
+  const decoder = ensureVideoDecoder();
+  if (!decoder || !videoDecoderCodecConfigured) {
+    droppedFramesTotal++;
+    droppedDelta++;
+    sendFrameAck(seq, 0, 0);
+    return;
+  }
+
+  if (!isKeyframe && decoder.decodeQueueSize > 3) {
+    droppedFramesTotal++;
+    droppedDelta++;
+    needsH264Keyframe = true;
+    sendFrameAck(seq, 0, decoder.decodeQueueSize);
+    requestKeyframeResync();
+    return;
+  }
+
+  const tsUs = syntheticH264TsCounter++;
+  pendingH264Meta.set(tsUs, { seq, startedMs: performance.now() });
+  if (pendingH264Meta.size > 32) {
+    const oldest = pendingH264Meta.keys().next().value;
+    if (oldest !== undefined) pendingH264Meta.delete(oldest);
+  }
+
+  try {
+    const chunk = new EncodedVideoChunk({
+      type: isKeyframe ? 'key' : 'delta',
+      timestamp: tsUs,
+      data: annexBBytes,
+    });
+    decoder.decode(chunk);
+    if (isKeyframe) {
+      needsH264Keyframe = false;
+    }
+  } catch {
+    pendingH264Meta.delete(tsUs);
+    handleH264DecoderFailure();
+  }
+}
+
+// =====================================================================
+// Vault, Heartbeat, Framing & WebSocket Transport
+// =====================================================================
 function resetVaultState() {
   vaultHandshakePending = false;
   vaultEstablished = false;
@@ -179,7 +722,6 @@ function handlePongReceived(seq?: number) {
   }
   missedPings = 0;
 
-  // Ultra-precise RTT computation using performance.now()
   const rtt = Math.max(1, Math.round(performance.now() - startTime));
   const history = calculateJitter(rtt);
 
@@ -242,11 +784,15 @@ function sendPing() {
     // ignore
   }
 
-  // Watchdog strictly shorter than 2500ms ping interval so missed PONGs always trigger
+  // Watchdog shorter than 2500ms ping interval, but tolerate active video/telemetry streams
   if (pongTimeoutTimer) clearTimeout(pongTimeoutTimer);
   pongTimeoutTimer = setTimeout(() => {
     if (pendingPings.has(sentSeq) && socket && socket.readyState === WebSocket.OPEN) {
       pendingPings.delete(sentSeq);
+      if (performance.now() - lastInboundActivityAt < 2200) {
+        missedPings = 0;
+        return;
+      }
       missedPings++;
       if (missedPings === 1) {
         self.postMessage({ type: 'STATUS', status: 'degraded', missedPings });
@@ -264,6 +810,7 @@ function sendPing() {
 
 function startHeartbeat() {
   stopHeartbeat();
+  lastInboundActivityAt = performance.now();
   sendPing();
   heartbeatInterval = setInterval(sendPing, 2500);
 }
@@ -296,6 +843,9 @@ function establishConnection(url: string, token: string = currentToken) {
   clearConnectionWatchdog();
   clearAuthHandshakeTimer();
   stopHeartbeat();
+  stopStreamStatsTimer();
+  packetReassembler.clear();
+  resetStreamPipelineState();
 
   const switchedEndpoint = url !== currentUrl;
   if (switchedEndpoint) {
@@ -321,8 +871,6 @@ function establishConnection(url: string, token: string = currentToken) {
 
   currentUrl = url;
   currentToken = token;
-  highestInboundSeq = 0;
-  replayBitmap = 0n;
   outboundSeq = 0;
   missedPings = 0;
   sessionAuthenticated = false;
@@ -331,7 +879,6 @@ function establishConnection(url: string, token: string = currentToken) {
   resetVaultState();
   pendingPings.clear();
 
-  // Fail closed when PSK token is missing (00-shared-contracts §3.1 & §4)
   if (!currentToken.trim()) {
     autoReconnectEnabled = false;
     self.postMessage({
@@ -342,7 +889,6 @@ function establishConnection(url: string, token: string = currentToken) {
     return;
   }
 
-  // Block insecure ws:// on HTTPS to prevent browser SecurityError exceptions
   const isHttps = typeof self !== 'undefined' && self.location && self.location.protocol === 'https:';
   if (isHttps && url.trim().toLowerCase().startsWith('ws://')) {
     self.postMessage({
@@ -366,7 +912,6 @@ function establishConnection(url: string, token: string = currentToken) {
     socket = ws;
     let hadSocketError = false;
 
-    // Connection watchdog (3500ms timeout prevents hanging sockets on latent Wi-Fi)
     connectionWatchdog = setTimeout(() => {
       if (socket === ws && ws.readyState === WebSocket.CONNECTING) {
         ws.onopen = null;
@@ -391,7 +936,6 @@ function establishConnection(url: string, token: string = currentToken) {
       clearConnectionWatchdog();
       autoReconnectEnabled = true;
 
-      // Wait for binary OP_AUTH HMAC-SHA256 + mutual ECDH AEAD vault handshake; never transmit raw PSK
       clearAuthHandshakeTimer();
       authHandshakeTimer = setTimeout(() => {
         if ((!sessionAuthenticated || !vaultEstablished) && socket === ws && ws.readyState === WebSocket.OPEN) {
@@ -401,6 +945,7 @@ function establishConnection(url: string, token: string = currentToken) {
           ws.onclose = null;
           socket = null;
           stopHeartbeat();
+          stopStreamStatsTimer();
           sessionAuthenticated = false;
           authChallengeResponded = false;
           resetVaultState();
@@ -427,7 +972,6 @@ function establishConnection(url: string, token: string = currentToken) {
       if (e.data instanceof ArrayBuffer) {
         parseBinaryFrame(new Uint8Array(e.data));
       } else if (typeof e.data === 'string') {
-        // Anti-downgrade & fail-closed: never accept plaintext JSON frames before or after AEAD vault lock
         if (vaultEstablished) {
           self.postMessage({
             type: 'JSON_FRAME',
@@ -481,6 +1025,9 @@ function establishConnection(url: string, token: string = currentToken) {
       clearConnectionWatchdog();
       clearAuthHandshakeTimer();
       stopHeartbeat();
+      stopStreamStatsTimer();
+      packetReassembler.clear();
+      resetStreamPipelineState();
       sessionAuthenticated = false;
       authChallengeResponded = false;
       resetVaultState();
@@ -509,7 +1056,7 @@ function establishConnection(url: string, token: string = currentToken) {
     clearConnectionWatchdog();
     const message = err instanceof Error ? err.message : String(err ?? 'Connection error');
     self.postMessage({ type: 'STATUS', status: 'disconnected', message });
-    if (autoReconnectEnabled && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+    if (autoReconnectEnabled) {
       scheduleReconnect();
     }
   }
@@ -519,20 +1066,11 @@ function scheduleReconnect() {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   reconnectAttempts++;
 
-  // Failsafe: Gracefully stop reconnect loops after MAX_RECONNECT_ATTEMPTS
-  if (reconnectAttempts > MAX_RECONNECT_ATTEMPTS) {
-    autoReconnectEnabled = false;
-    self.postMessage({
-      type: 'STATUS',
-      status: 'disconnected',
-      attempt: reconnectAttempts,
-      message: 'Host WebSocket agent did not respond at this address.',
-    });
-    return;
-  }
-
-  // Capped exponential backoff with jitter: 1s -> 2s -> 4s ... (cap 30s)
-  const backoff = Math.min(30000, 1000 * Math.pow(2, Math.max(0, reconnectAttempts - 1)));
+  // Fast exponential backoff for attempts 1..8, then slow 30s background retry (never permanently gives up)
+  const backoff =
+    reconnectAttempts <= FAST_RECONNECT_ATTEMPTS
+      ? Math.min(30000, 1000 * Math.pow(2, Math.max(0, reconnectAttempts - 1)))
+      : SLOW_BACKGROUND_RETRY_MS;
   const jitterOffset = Math.floor(Math.random() * 400);
   const delay = backoff + jitterOffset;
 
@@ -541,6 +1079,7 @@ function scheduleReconnect() {
     status: 'reconnecting',
     attempt: reconnectAttempts,
     nextAttemptMs: delay,
+    backgroundRetry: reconnectAttempts > FAST_RECONNECT_ATTEMPTS,
   });
 
   reconnectTimer = setTimeout(() => {
@@ -610,15 +1149,88 @@ function startVaultHandshake() {
   }
 }
 
+function handleInboundScreenFrame(seq: number, flags: number, payloadSlice: Uint8Array, rawByteLen: number) {
+  const nowMs = performance.now();
+  bytesWindow += rawByteLen;
+  if (lastFrameArrivalMs > 0) {
+    const interval = nowMs - lastFrameArrivalMs;
+    if (prevFrameIntervalMs > 0) {
+      const dev = Math.abs(interval - prevFrameIntervalMs);
+      frameJitterRing[frameJitterHead] = dev;
+      frameJitterHead = (frameJitterHead + 1) % JITTER_RING_CAP;
+      if (frameJitterCount < JITTER_RING_CAP) frameJitterCount++;
+    }
+    prevFrameIntervalMs = interval;
+  }
+  lastFrameArrivalMs = nowMs;
+
+  if ((flags & FLAG_FRAME_META) !== 0) {
+    const parsedEnv = parseFrameEnvelope(payloadSlice);
+    if (!parsedEnv) {
+      requestKeyframeResync();
+      return;
+    }
+    const { envelope, payload: mediaPayload } = parsedEnv;
+    const isDirty = (envelope.frameFlags & FRAME_FLAG_DIRTY_RECTS) !== 0;
+
+    if (envelope.codec === FRAME_CODEC_H264_ANNEXB) {
+      if (isDirty) {
+        requestKeyframeResync();
+        return;
+      }
+      enqueueH264Frame(seq, envelope, mediaPayload);
+      return;
+    }
+
+    if (envelope.codec === FRAME_CODEC_JPEG || envelope.codec === FRAME_CODEC_WEBP) {
+      const mime: 'image/jpeg' | 'image/webp' =
+        envelope.codec === FRAME_CODEC_WEBP ? 'image/webp' : 'image/jpeg';
+      if (isDirty) {
+        const tiles = parseDirtyRectTiles(mediaPayload, envelope);
+        if (!tiles) {
+          requestKeyframeResync();
+          return;
+        }
+        enqueueImageFrame(seq, envelope, mime, null, tiles);
+      } else {
+        enqueueImageFrame(seq, envelope, mime, mediaPayload, null);
+      }
+      return;
+    }
+
+    if (envelope.codec === FRAME_CODEC_HEVC_ANNEXB) {
+      requestKeyframeResync();
+      return;
+    }
+    return;
+  }
+
+  // Legacy raw JPEG OP_FRAME (flags & FLAG_FRAME_META === 0)
+  if (
+    payloadSlice.length < 4 ||
+    payloadSlice[0] !== 0xff ||
+    payloadSlice[1] !== 0xd8 ||
+    payloadSlice[payloadSlice.length - 2] !== 0xff ||
+    payloadSlice[payloadSlice.length - 1] !== 0xd9
+  ) {
+    return;
+  }
+  enqueueImageFrame(seq, null, 'image/jpeg', payloadSlice, null);
+}
+
 function parseBinaryFrame(bytes: Uint8Array) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const parsed = parseValidatedFrame(dv);
   if (!parsed.isValid) return;
 
-  const { opcode, flags, sequenceId: seq, payloadLength: length } = parsed;
+  const { opcode, flags: headerFlags, sequenceId: headerSeq, payloadLength: length } = parsed;
+  let flags = headerFlags;
+  let seq = headerSeq;
   let payloadSlice = bytes.subarray(HEADER_SIZE, HEADER_SIZE + length);
 
   // Decrypt AEAD payload when WebCryptoVault is established (and strictly block plaintext downgrade)
+  // Note: decryptFrame binds the exact 12B wire header as AAD and enforces the RFC 6479 128-bit replay guard on dec.seq,
+  // while tolerating legacy OP_PING seq echoes without dropping subsequent video frames.
   if (vaultEstablished && sessionVault) {
     if ((flags & 0x02) === 0) {
       self.postMessage({
@@ -631,11 +1243,21 @@ function parseBinaryFrame(bytes: Uint8Array) {
       return;
     }
     const aad = bytes.subarray(0, HEADER_SIZE);
+    const decStart = opcode === Opcode.OP_SCREEN_FRAME ? performance.now() : 0;
     const dec = sessionVault.decryptFrame(payloadSlice, aad);
     if (!dec) {
       return;
     }
+    if (opcode === Opcode.OP_SCREEN_FRAME) {
+      const decMs = performance.now() - decStart;
+      decryptMsEwma = decryptMsEwma === 0 ? decMs : decryptMsEwma * 0.8 + decMs * 0.2;
+    }
     payloadSlice = dec.plaintext;
+    if (seq <= 0) {
+      seq = dec.seq >>> 0;
+    }
+    lastInboundActivityAt = performance.now();
+    missedPings = 0;
   } else if ((flags & 0x02) !== 0) {
     self.postMessage({
       type: 'JSON_FRAME',
@@ -647,7 +1269,7 @@ function parseBinaryFrame(bytes: Uint8Array) {
     return;
   }
 
-  // Fail-closed pre-authentication gate (00-shared-contracts §3.1)
+  // Fail-closed pre-authentication gate
   if (!sessionAuthenticated && opcode === Opcode.OP_ERR) {
     const errText = UTF8_DECODER.decode(payloadSlice).trim();
     authRejected = true;
@@ -678,43 +1300,33 @@ function parseBinaryFrame(bytes: Uint8Array) {
     return;
   }
 
-  // Enforce monotonic replay protection (seq >= 1) on operational binary frames
-  const replayExempt =
-    opcode === Opcode.OP_PING ||
-    opcode === Opcode.OP_HITL ||
-    opcode === Opcode.OP_AUTH ||
-    opcode === Opcode.OP_LLM_STREAM ||
-    opcode === Opcode.OP_FRAME_SYNC;
-  if (!replayExempt && !verifyInboundSequence(seq)) {
-    return;
+  // Application-layer fragment reassembly when FLAG_IS_FRAGMENTED (0x04) is set
+  let effectiveOpcode = opcode;
+  if ((flags & FLAG_IS_FRAGMENTED) !== 0) {
+    const reassembled = packetReassembler.ingestPacket(opcode, flags, seq, payloadSlice);
+    if (reassembled.needsFrameSync && isStreamRequested) {
+      requestKeyframeResync();
+    }
+    if (!reassembled.packet) {
+      return;
+    }
+    effectiveOpcode = reassembled.packet.opcode;
+    flags = reassembled.packet.flags;
+    seq = reassembled.packet.seq;
+    payloadSlice = reassembled.packet.payload;
   }
 
-  if (opcode === Opcode.OP_PING) {
+  if (effectiveOpcode === Opcode.OP_PING) {
     handlePongReceived(seq);
-  } else if (opcode === Opcode.OP_TELEMETRY) {
+  } else if (effectiveOpcode === Opcode.OP_TELEMETRY) {
     try {
       self.postMessage({ type: 'TELEMETRY', data: JSON.parse(UTF8_DECODER.decode(payloadSlice)) });
     } catch {
       // Ignore parse failure
     }
-  } else if (opcode === Opcode.OP_SCREEN_FRAME) {
-    // Validate JPEG SOI (0xFFD8) & EOI (0xFFD9) boundaries before transferring frame (00-shared-contracts §2)
-    if (
-      payloadSlice.length < 4 ||
-      payloadSlice[0] !== 0xff ||
-      payloadSlice[1] !== 0xd8 ||
-      payloadSlice[payloadSlice.length - 2] !== 0xff ||
-      payloadSlice[payloadSlice.length - 1] !== 0xd9
-    ) {
-      return;
-    }
-    // Zero-copy transfer when AEAD decrypt already allocated an exact-fit buffer
-    const frameBuffer =
-      payloadSlice.byteOffset === 0 && payloadSlice.byteLength === payloadSlice.buffer.byteLength
-        ? (payloadSlice.buffer as ArrayBuffer)
-        : payloadSlice.slice().buffer;
-    (self as unknown as Worker).postMessage({ type: 'SCREEN_FRAME', buffer: frameBuffer }, [frameBuffer]);
-  } else if (opcode === Opcode.OP_SHELL) {
+  } else if (effectiveOpcode === Opcode.OP_SCREEN_FRAME) {
+    handleInboundScreenFrame(seq, flags, payloadSlice, bytes.byteLength);
+  } else if (effectiveOpcode === Opcode.OP_SHELL) {
     try {
       self.postMessage({
         type: 'JSON_FRAME',
@@ -723,7 +1335,7 @@ function parseBinaryFrame(bytes: Uint8Array) {
     } catch {
       // Ignore
     }
-  } else if (opcode === Opcode.OP_HITL) {
+  } else if (effectiveOpcode === Opcode.OP_HITL) {
     try {
       self.postMessage({
         type: 'JSON_FRAME',
@@ -732,9 +1344,7 @@ function parseBinaryFrame(bytes: Uint8Array) {
     } catch {
       // Ignore
     }
-  } else if (opcode === Opcode.OP_AUTH) {
-    // Check explicit ASCII status strings first: 'OK_AUTHENTICATED' is 16 bytes long,
-    // which would otherwise be misclassified as a 16-byte HMAC nonce challenge.
+  } else if (effectiveOpcode === Opcode.OP_AUTH) {
     const statusStr = payloadSlice.length > 0 ? UTF8_DECODER.decode(payloadSlice).trim() : '';
     if (statusStr === 'OK_ECDH_VAULT') {
       if (!sessionVault || !sessionVault.isKeysReady) {
@@ -766,9 +1376,9 @@ function parseBinaryFrame(bytes: Uint8Array) {
       self.postMessage({ type: 'STATUS', status: 'connected', encrypted: true });
       self.postMessage({ type: 'JSON_FRAME', data: { event: 'AUTHENTICATED', status: 'OK', encrypted: true } });
       startHeartbeat();
+      startStreamStatsTimer();
       flushOutboundQueue();
       sendBinaryOpcode(Opcode.OP_DISPLAY_ENUM, new Uint8Array(0));
-      sendBinaryOpcode(Opcode.OP_FRAME_SYNC, UTF8_ENCODER.encode('{}'));
     } else if (
       vaultHandshakePending &&
       (flags & 0x01) !== 0 &&
@@ -831,7 +1441,7 @@ function parseBinaryFrame(bytes: Uint8Array) {
         // ignore
       }
     }
-  } else if (opcode === Opcode.OP_CLIP) {
+  } else if (effectiveOpcode === Opcode.OP_CLIP) {
     try {
       self.postMessage({
         type: 'JSON_FRAME',
@@ -840,7 +1450,7 @@ function parseBinaryFrame(bytes: Uint8Array) {
     } catch {
       // Ignore
     }
-  } else if (opcode === Opcode.OP_LLM_STREAM) {
+  } else if (effectiveOpcode === Opcode.OP_LLM_STREAM) {
     try {
       self.postMessage({
         type: 'JSON_FRAME',
@@ -849,14 +1459,14 @@ function parseBinaryFrame(bytes: Uint8Array) {
     } catch {
       // Ignore
     }
-  } else if (opcode === Opcode.OP_DISPLAY_ENUM) {
+  } else if (effectiveOpcode === Opcode.OP_DISPLAY_ENUM) {
     try {
       const parsedEnum = JSON.parse(UTF8_DECODER.decode(payloadSlice));
       self.postMessage({ type: 'JSON_FRAME', data: { event: 'DISPLAY_ENUM', ...parsedEnum } });
     } catch {
       // Ignore
     }
-  } else if (opcode === Opcode.OP_FRAME_SYNC) {
+  } else if (effectiveOpcode === Opcode.OP_FRAME_SYNC) {
     try {
       const rawSync = UTF8_DECODER.decode(payloadSlice);
       const parsedSync = rawSync.startsWith('{') ? JSON.parse(rawSync) : { detail: rawSync };
@@ -864,7 +1474,7 @@ function parseBinaryFrame(bytes: Uint8Array) {
     } catch {
       // Ignore
     }
-  } else if (opcode === Opcode.OP_ERR) {
+  } else if (effectiveOpcode === Opcode.OP_ERR) {
     try {
       const errText = UTF8_DECODER.decode(payloadSlice);
       const parsedErr = errText.startsWith('{') ? JSON.parse(errText) : { error: errText };
@@ -916,7 +1526,6 @@ function dispatchJsonOrEncrypted(envelope: Record<string, unknown>) {
     sendBinaryOpcode(Opcode.OP_INPUT, UTF8_ENCODER.encode(JSON.stringify(envelope)));
     return;
   }
-  // Never emit unencrypted JSON: route operational envelopes through the AEAD vault
   sendBinaryOpcode(Opcode.OP_INPUT, UTF8_ENCODER.encode(JSON.stringify(envelope)));
 }
 
@@ -947,7 +1556,18 @@ self.onmessage = (event: MessageEvent) => {
       break;
     }
 
-    case 'RETRY_NOW': {
+    case 'RETRY_NOW':
+    case 'NETWORK_ONLINE':
+    case 'PAGE_VISIBLE': {
+      if (type === 'NETWORK_ONLINE' || type === 'PAGE_VISIBLE') {
+        if (
+          !autoReconnectEnabled ||
+          authRejected ||
+          (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING))
+        ) {
+          break;
+        }
+      }
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectAttempts = 0;
       autoReconnectEnabled = true;
@@ -957,9 +1577,12 @@ self.onmessage = (event: MessageEvent) => {
 
     case 'DISCONNECT': {
       autoReconnectEnabled = false;
+      isStreamRequested = false;
       sessionAuthenticated = false;
       authChallengeResponded = false;
       resetVaultState();
+      packetReassembler.clear();
+      resetStreamPipelineState();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -967,6 +1590,7 @@ self.onmessage = (event: MessageEvent) => {
       clearConnectionWatchdog();
       clearAuthHandshakeTimer();
       stopHeartbeat();
+      stopStreamStatsTimer();
       if (socket) {
         const oldSocket = socket;
         socket = null;
@@ -985,8 +1609,89 @@ self.onmessage = (event: MessageEvent) => {
       break;
     }
 
+    case 'ATTACH_CANVAS': {
+      const offscreen = payload?.canvas as OffscreenCanvas | undefined;
+      if (offscreen) {
+        workerCanvas = offscreen;
+        workerCtx = offscreen.getContext('2d', { alpha: false, desynchronized: true } as any) as OffscreenCanvasRenderingContext2D | null;
+        canvasWidth = offscreen.width || 0;
+        canvasHeight = offscreen.height || 0;
+        baseImageReady = false;
+        firstFrameNotified = false;
+        if (workerCtx) {
+          workerCtx.imageSmoothingEnabled = true;
+          workerCtx.imageSmoothingQuality = 'high';
+        }
+      }
+      break;
+    }
+
+    case 'DETACH_CANVAS': {
+      workerCanvas = null;
+      workerCtx = null;
+      canvasWidth = 0;
+      canvasHeight = 0;
+      isStreamRequested = false;
+      resetStreamPipelineState();
+      break;
+    }
+
+    case 'PROBE_CODECS': {
+      void probeVideoDecoderSupport();
+      break;
+    }
+
+    case 'FRAME_ACK_MAIN': {
+      const seq = Number(payload?.seq || 0);
+      const decodeTimeUs = Number(payload?.decodeTimeUs || 0);
+      const queueDepth = Number(payload?.queueDepth || 0);
+      const mainDropped = Number(payload?.droppedDelta || 0);
+      if (mainDropped > 0) {
+        droppedFramesTotal += mainDropped;
+        droppedDelta += mainDropped;
+      }
+      if (decodeTimeUs > 0) {
+        const decodeMs = decodeTimeUs / 1000;
+        decodeMsEwma = decodeMsEwma === 0 ? decodeMs : decodeMsEwma * 0.8 + decodeMs * 0.2;
+      }
+      if (!payload?.skipStatsCount) {
+        presentedFramesWindow++;
+      }
+      if (seq > 0) {
+        sendFrameAck(seq, decodeTimeUs, queueDepth);
+      }
+      break;
+    }
+
+    case 'CAPTURE_SNAPSHOT': {
+      const reqId = String(payload?.reqId || '');
+      const quality = typeof payload?.quality === 'number' ? payload.quality : 0.92;
+      if (workerCanvas && baseImageReady && canvasWidth > 0 && canvasHeight > 0 && typeof workerCanvas.convertToBlob === 'function') {
+        void workerCanvas
+          .convertToBlob({ type: 'image/jpeg', quality })
+          .then((blob) => blob.arrayBuffer())
+          .then((buffer) => {
+            (self as unknown as Worker).postMessage(
+              { type: 'SNAPSHOT_RESULT', reqId, buffer, width: canvasWidth, height: canvasHeight },
+              [buffer]
+            );
+          })
+          .catch(() => {
+            self.postMessage({ type: 'SNAPSHOT_RESULT', reqId, buffer: null });
+          });
+      } else if (lastFullImageBytes && lastFullImageBytes.byteLength > 0) {
+        const buffer = lastFullImageBytes.slice().buffer as ArrayBuffer;
+        (self as unknown as Worker).postMessage(
+          { type: 'SNAPSHOT_RESULT', reqId, buffer, width: canvasWidth, height: canvasHeight },
+          [buffer]
+        );
+      } else {
+        self.postMessage({ type: 'SNAPSHOT_RESULT', reqId, buffer: null });
+      }
+      break;
+    }
+
     case 'SEND_JSON': {
-      // Never transmit legacy plaintext JSON AUTHENTICATE frames (binary OP_AUTH + ECDH AEAD only)
       if (payload?.action === 'AUTHENTICATE') {
         break;
       }
@@ -998,7 +1703,6 @@ self.onmessage = (event: MessageEvent) => {
         _nonce: `${Date.now()}-${seqNum}`,
       };
 
-      // Sign remote HITL approvals with HMAC-SHA256(secret, "${approval_id}:${nonce}:${command}")
       if (
         payload?.action === 'APPROVAL_RESPONSE' &&
         payload?.approved === true &&
@@ -1033,13 +1737,59 @@ self.onmessage = (event: MessageEvent) => {
       break;
     }
 
+    case 'SEND_OPCODE_BYTES': {
+      const rawOpcode = Number(payload?.opcode);
+      if (!Number.isInteger(rawOpcode) || rawOpcode <= 0 || rawOpcode > 0xff || rawOpcode === Opcode.OP_AUTH) {
+        return;
+      }
+      const opcode = rawOpcode & 0xff;
+      const bytes = payload?.bytes instanceof Uint8Array
+        ? payload.bytes
+        : payload?.buffer instanceof ArrayBuffer
+        ? new Uint8Array(payload.buffer)
+        : null;
+      if (!bytes || bytes.byteLength > MAX_PAYLOAD_SIZE) return;
+      if (socket && socket.readyState === WebSocket.OPEN && sessionAuthenticated && vaultEstablished && sessionVault) {
+        sendBinaryOpcode(opcode, bytes);
+      }
+      break;
+    }
+
     case 'SEND_OPCODE': {
       const rawOpcode = Number(payload?.opcode);
       if (!Number.isInteger(rawOpcode) || rawOpcode <= 0 || rawOpcode > 0xff || rawOpcode === Opcode.OP_AUTH) {
-        return; // Never coerce invalid/OP_UNKNOWN (0x00) or allow external OP_AUTH injection
+        return;
       }
       const opcode = rawOpcode & 0xff;
-      const rawText = typeof payload.data === 'string' ? payload.data : JSON.stringify(payload.data || {});
+      let rawObj: Record<string, unknown> | null = null;
+      let rawText: string;
+      if (typeof payload.data === 'string') {
+        rawText = payload.data;
+        if (opcode === Opcode.OP_VIEWPORT_RESIZE && rawText.trim().startsWith('{')) {
+          try {
+            rawObj = JSON.parse(rawText);
+          } catch {
+            rawObj = null;
+          }
+        }
+      } else {
+        rawObj = (payload.data || {}) as Record<string, unknown>;
+        rawText = JSON.stringify(rawObj);
+      }
+
+      if (opcode === Opcode.OP_VIEWPORT_RESIZE && rawObj) {
+        if (typeof rawObj.stream_enabled === 'boolean') {
+          isStreamRequested = rawObj.stream_enabled;
+          if (!rawObj.stream_enabled) {
+            imageQueue.length = 0;
+            needsH264Keyframe = true;
+          }
+        }
+        if (typeof rawObj.width === 'number' || typeof rawObj.height === 'number') {
+          needsH264Keyframe = true;
+        }
+      }
+
       const bodyBytes = UTF8_ENCODER.encode(rawText);
       if (bodyBytes.length > MAX_PAYLOAD_SIZE) {
         return;

@@ -1042,6 +1042,10 @@ async function dispatchLiveAgentCommand(
   authToken?: string
 ): Promise<{ ok: boolean; response?: any; error?: string; requiresHostApproval?: boolean }> {
   const secret = authToken?.trim() || (await getControlSecret());
+  const cfg = await loadDaemonConfig();
+  const isLocalTarget =
+    targetHost === '127.0.0.1' || targetHost === 'localhost' || targetHost === '::1';
+  const useTls = isLocalTarget ? Boolean(cfg.require_tls) : undefined;
   let dispatchTimer: ReturnType<typeof setTimeout> | null = null;
 
   const clearDispatchTimer = () => {
@@ -1056,6 +1060,7 @@ async function dispatchLiveAgentCommand(
       targetHost,
       port,
       secret,
+      useTls,
       timeoutMs,
       probeTimeoutMs: 500,
       closeReason: 'Control request complete',
@@ -1063,12 +1068,12 @@ async function dispatchLiveAgentCommand(
       onInvalidHost: (error) => ({ ok: false, error }),
       onOffline: (wsHost, safePort) => ({
         ok: false,
-        error: `Host Agent daemon is offline (no listener on ws://${wsHost}:${safePort}). Launch AI_NetController_HostAgent first.`,
+        error: `Host Agent daemon is offline (no listener on ${useTls ? 'wss' : 'ws'}://${wsHost}:${safePort}). Launch AI_NetController_HostAgent first.`,
       }),
       onError: (error) => ({ ok: false, error }),
       onTimeout: (wsHost, safePort) => ({
         ok: false,
-        error: `Timed out communicating with Host Agent on ws://${wsHost}:${safePort}`,
+        error: `Timed out communicating with Host Agent on ${useTls ? 'wss' : 'ws'}://${wsHost}:${safePort}`,
       }),
       onCloseBeforeFinish: (code, reason) => ({
         ok: false,
@@ -1937,7 +1942,7 @@ app.post('/api/daemon/action', requireControlAuth, async (req: Request, res: Res
       }
       case 'set_target_fps': {
         const nextFps = Number(fps);
-        if (nextFps === 60 || nextFps === 30 || nextFps === 15) {
+        if (nextFps === 120 || nextFps === 60 || nextFps === 30 || nextFps === 15) {
           await saveDaemonConfigPatch({ target_fps: nextFps });
           addServerLog('INFO', `Target capture rate set to ${nextFps} FPS.`);
         }

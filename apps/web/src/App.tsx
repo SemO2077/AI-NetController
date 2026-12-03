@@ -196,7 +196,6 @@ export default function App() {
         }
       }
       openModal('screen', dev);
-      currentAgent.requestScreenRefresh(dev.id, undefined, true);
     },
     [openModal, syncAgentWithHost]
   );
@@ -942,6 +941,11 @@ export default function App() {
           onSelectTarget={handleSelectHostTerminal}
           onViewScreen={handleViewScreen}
           onSendInputOpcode={agent.sendInputOpcode}
+          onSendBinaryInput={agent.sendBinaryInput}
+          onAttachOffscreenCanvas={agent.attachOffscreenCanvas}
+          onDetachOffscreenCanvas={agent.detachOffscreenCanvas}
+          onSendFrameAck={agent.sendFrameAckFromMain}
+          onCaptureOffscreenSnapshot={agent.captureOffscreenSnapshot}
           onRescanMdns={fleet.scanMdns}
           onToast={triggerToast}
         />
