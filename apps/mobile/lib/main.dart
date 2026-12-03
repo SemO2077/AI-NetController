@@ -1816,6 +1816,10 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                 .read(appPreferencesProvider.notifier)
                 .setStreamQualityPreset(preset);
           },
+          onTargetFpsChanged: (fps) {
+            if (!mounted) return;
+            ref.read(appPreferencesProvider.notifier).setTargetFps(fps);
+          },
           onTelemetry: (data) {
             if (!mounted) return;
             ref
@@ -4594,6 +4598,9 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                       onQualityPresetChanged: (preset) => ref
                           .read(appPreferencesProvider.notifier)
                           .setStreamQualityPreset(preset),
+                      onTargetFpsChanged: (fps) => ref
+                          .read(appPreferencesProvider.notifier)
+                          .setTargetFps(fps),
                       onTelemetry: (data) => ref
                           .read(fleetProvider.notifier)
                           .updateTelemetryByIp(host.ip, data),

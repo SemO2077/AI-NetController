@@ -1,17 +1,28 @@
 import 'dart:async';
-import 'dart:typed_data';
+import 'dart:collection';
+import 'dart:io';
 import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 
-/// Maximum retained JPEG frame size (4MB per slot).
-const int _maxFrameBytes = 4 * 1024 * 1024;
+import '../protocol/binary_protocol.dart';
+import 'frame_decrypt_isolate.dart';
+
+/// Maximum retained still-frame size (8MB per slot for 4K JPEG/WebP).
+const int _maxFrameBytes = 8 * 1024 * 1024;
+
+typedef FrameDecodedAckCallback = void Function(
+  int seq,
+  int decodeTimeUs,
+  int queueDepth,
+  int droppedDelta,
+);
 
 /// ============================================================================
 /// DOUBLE-BUFFERED REUSABLE FRAME RING BUFFER (LAZY ZERO-HEAP STEADY STATE)
 /// ============================================================================
-/// Alternates between two reusable buffers that grow on demand up to 4MB
-/// instead of eagerly reserving 8MB before any video frame arrives.
 class _DoubleFrameRingBuffer {
   Uint8List? _slotA;
   Uint8List? _slotB;
@@ -48,59 +59,82 @@ class _DoubleFrameRingBuffer {
   }
 
   void dispose() {
-    // Drop slot references without mutating in-place while an async native codec may read a slice.
     _slotA = null;
     _slotB = null;
   }
 }
 
 /// ============================================================================
-/// ZERO-GC 120HZ JITTER-FREE VIDEO STREAM RENDERER WIDGET
+/// ZERO-GC 120HZ VSYNC-PACED VIDEO & DIRTY-RECT TILE RENDERER WIDGET
 /// ============================================================================
 /// Features:
-/// - 120Hz Frame Pacing Engine with Latest-Frame Latch (Zero Drop Stutter)
-/// - ValueNotifier Direct Canvas Repaint (Bypasses Widget Tree Rebuilds)
-/// - Double-Buffered Zero-Heap Memory Slicing
-/// - Dedicated GPU RepaintBoundary Isolation
+/// - Vsync Presentation Latch (`SchedulerBinding.scheduleFrameCallback`)
+/// - `ui.ImmutableBuffer.fromUint8List` + `ui.instantiateImageCodecFromBuffer`
+/// - Protocol v2 Full-Frame (JPEG/WebP) + Dirty-Rect GPU Tile Compositor
+/// - Sharp Text Rendering (`FilterQuality.medium` default, `high` when zoomed)
+/// - Exact `seq` & `decodeTimeUs` callback before vsync paint for `OP_FRAME_ACK`
 class ZeroGcVideoRenderer extends StatefulWidget {
-  final Stream<Uint8List> frameStream;
+  final Stream<Uint8List>? frameStream;
+  final Stream<DecryptedVideoFrame>? videoFrameStream;
   final Uint8List? initialFrame;
   final void Function(int opcode)? onRequestKeyframe;
   final void Function(Size frameSize)? onFrameSizeChanged;
   final VoidCallback? onFramePresented;
   final VoidCallback? onFrameDropped;
+  final FrameDecodedAckCallback? onFrameDecoded;
+  final void Function(int decodeTimeUs, int droppedDelta)? onFrameStats;
   final BoxFit fit;
   final Alignment alignment;
+  final FilterQuality filterQuality;
   final bool showLoadingSpinner;
 
   const ZeroGcVideoRenderer({
     super.key,
-    required this.frameStream,
+    this.frameStream,
+    this.videoFrameStream,
     this.initialFrame,
     this.onRequestKeyframe,
     this.onFrameSizeChanged,
     this.onFramePresented,
     this.onFrameDropped,
+    this.onFrameDecoded,
+    this.onFrameStats,
     this.fit = BoxFit.contain,
     this.alignment = Alignment.center,
+    this.filterQuality = FilterQuality.medium,
     this.showLoadingSpinner = true,
-  });
+  }) : assert(
+          frameStream != null || videoFrameStream != null,
+          'Either frameStream or videoFrameStream must be provided.',
+        );
 
   @override
   State<ZeroGcVideoRenderer> createState() => ZeroGcVideoRendererState();
 }
 
 class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
-  final _DoubleFrameRingBuffer _ringBuffer = _DoubleFrameRingBuffer();
-  final ValueNotifier<ui.Image?> _activeImageNotifier = ValueNotifier<ui.Image?>(null);
+  static const int _maxPendingDirtyFrames = 4;
+  static const Duration _resyncCooldown = Duration(milliseconds: 1500);
 
-  StreamSubscription<Uint8List>? _streamSub;
+  final _DoubleFrameRingBuffer _ringBuffer = _DoubleFrameRingBuffer();
+  final ValueNotifier<ui.Image?> _activeImageNotifier =
+      ValueNotifier<ui.Image?>(null);
+  final ListQueue<DecryptedVideoFrame> _pendingQueue =
+      ListQueue<DecryptedVideoFrame>();
+
+  StreamSubscription<Uint8List>? _legacyStreamSub;
+  StreamSubscription<DecryptedVideoFrame>? _videoStreamSub;
+
   bool _isDecoding = false;
   bool _isDisposed = false;
-  Uint8List? _latchedPendingFrame;
+  bool _vsyncScheduled = false;
+  ui.Image? _pendingVsyncImage;
+  ui.Image? _compositorBaseImage;
+  int _compositorWidth = 0;
+  int _compositorHeight = 0;
   Size? _lastFrameSize;
   DateTime? _lastKeyframeResyncAt;
-  static const Duration _resyncCooldown = Duration(milliseconds: 1500);
+  int _droppedSinceLastAck = 0;
 
   /// The last decoded video frame dimensions reported by this renderer.
   Size? get lastFrameSize => _lastFrameSize;
@@ -113,7 +147,7 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
     if (seed != null && seed.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!_isDisposed && mounted && _activeImageNotifier.value == null) {
-          _onFrameArrival(seed);
+          _onLegacyFrameArrival(seed);
         }
       });
     }
@@ -122,135 +156,331 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
   @override
   void didUpdateWidget(ZeroGcVideoRenderer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.frameStream != widget.frameStream) {
-      _latchedPendingFrame = null;
+    if (oldWidget.frameStream != widget.frameStream ||
+        oldWidget.videoFrameStream != widget.videoFrameStream) {
+      _pendingQueue.clear();
       _lastFrameSize = null;
-      unawaited(_streamSub?.cancel());
+      unawaited(_legacyStreamSub?.cancel());
+      unawaited(_videoStreamSub?.cancel());
+      _legacyStreamSub = null;
+      _videoStreamSub = null;
       _subscribeToFrames();
       final seed = widget.initialFrame;
       if (seed != null && seed.isNotEmpty && _activeImageNotifier.value == null) {
-        _onFrameArrival(seed);
+        _onLegacyFrameArrival(seed);
       }
     } else if (oldWidget.initialFrame != widget.initialFrame &&
         _activeImageNotifier.value == null) {
       final seed = widget.initialFrame;
       if (seed != null && seed.isNotEmpty) {
-        _onFrameArrival(seed);
+        _onLegacyFrameArrival(seed);
       }
     }
   }
 
   void _subscribeToFrames() {
-    _streamSub = widget.frameStream.listen(
-      _onFrameArrival,
-      onError: (err) {
-        debugPrint('[ZeroGC-Pipeline] Frame stream error: $err');
-        _requestKeyframeResync();
-      },
+    if (widget.videoFrameStream != null) {
+      _videoStreamSub = widget.videoFrameStream!.listen(
+        _onVideoFrameArrival,
+        onError: (err) {
+          debugPrint('[ZeroGC-Pipeline] Video frame stream error: $err');
+          _requestKeyframeResync();
+        },
+      );
+      return;
+    }
+    if (widget.frameStream != null) {
+      _legacyStreamSub = widget.frameStream!.listen(
+        _onLegacyFrameArrival,
+        onError: (err) {
+          debugPrint('[ZeroGC-Pipeline] Frame stream error: $err');
+          _requestKeyframeResync();
+        },
+      );
+    }
+  }
+
+  void _onLegacyFrameArrival(Uint8List rawBytes) {
+    _onVideoFrameArrival(
+      DecryptedVideoFrame(
+        seq: 0,
+        outerFlags: ProtocolFlags.none,
+        plaintext: rawBytes,
+      ),
     );
   }
 
-  /// 120Hz Frame Pacing Handler: Decodes immediately or latches newest frame.
-  void _onFrameArrival(Uint8List rawBytes) {
+  /// Vsync-friendly arrival latch:
+  /// - Full still frames supersede older queued frames (latest-frame-wins).
+  /// - Dirty-rect deltas are preserved in order up to [_maxPendingDirtyFrames].
+  void _onVideoFrameArrival(DecryptedVideoFrame frame) {
     if (_isDisposed || !mounted) return;
     if (_isDecoding) {
-      // GPU codec busy: Latch newest frame to guarantee zero jitter and zero drops
-      if (_latchedPendingFrame != null) {
-        try {
-          widget.onFrameDropped?.call();
-        } catch (e) {
-          debugPrint('[ZeroGC-Pipeline] onFrameDropped error: $e');
+      final bool isDirty = frame.parsed?.isDirtyRects ?? false;
+      if (!isDirty) {
+        while (_pendingQueue.isNotEmpty) {
+          final dropped = _pendingQueue.removeFirst();
+          _droppedSinceLastAck++;
+          _emitDropped(dropped);
         }
+        _pendingQueue.add(frame);
+        return;
       }
-      _latchedPendingFrame = rawBytes;
+
+      if (_pendingQueue.length >= _maxPendingDirtyFrames) {
+        while (_pendingQueue.isNotEmpty) {
+          final dropped = _pendingQueue.removeFirst();
+          _droppedSinceLastAck++;
+          _emitDropped(dropped);
+        }
+        _requestKeyframeResync();
+      }
+      _pendingQueue.add(frame);
       return;
     }
 
-    _decodeAndPresent(rawBytes);
+    _decodeAndPresent(frame);
   }
 
-  /// Decodes frame via hardware codec iteratively so queued frames never recurse.
-  Future<void> _decodeAndPresent(Uint8List initialBytes) async {
+  void _emitDropped(DecryptedVideoFrame dropped) {
+    try {
+      widget.onFrameDropped?.call();
+      widget.onFrameDecoded?.call(
+        dropped.seq,
+        0,
+        _pendingQueue.length,
+        1,
+      );
+    } catch (e) {
+      debugPrint('[ZeroGC-Pipeline] onFrameDropped error: $e');
+    }
+  }
+
+  Future<ui.Image?> _decodeStillImage(Uint8List bytes, int codecId) async {
+    if (bytes.length < 4 || bytes.length > _maxFrameBytes) {
+      return null;
+    }
+    if (codecId == FrameCodec.jpeg && !isValidJpegBytes(bytes)) {
+      return null;
+    }
+    if (codecId == FrameCodec.webp && !isValidWebpBytes(bytes)) {
+      return null;
+    }
+
+    final bool isUnsharedSlice = bytes.offsetInBytes == 0 &&
+        bytes.lengthInBytes == bytes.buffer.lengthInBytes;
+    final Uint8List frameSlice =
+        isUnsharedSlice ? bytes : _ringBuffer.copy(bytes);
+
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    try {
+      buffer = await ui.ImmutableBuffer.fromUint8List(frameSlice);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      codec = await descriptor.instantiateCodec();
+      final ui.FrameInfo frameInfo = await codec.getNextFrame();
+      return frameInfo.image;
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+  }
+
+  Future<ui.Image?> _composeDirtyRects(
+    FrameEnvelopeHeader env,
+    List<DirtyRectTile> tiles,
+  ) async {
+    final ui.Image? base = _compositorBaseImage;
+    if (base == null ||
+        _compositorWidth != env.width ||
+        _compositorHeight != env.height) {
+      _requestKeyframeResync();
+      return null;
+    }
+
+    final List<({DirtyRectTile tile, ui.Image image})> decodedTiles =
+        <({DirtyRectTile tile, ui.Image image})>[];
+    ui.Picture? picture;
+    try {
+      for (final tile in tiles) {
+        final ui.Image? tileImg = await _decodeStillImage(tile.data, env.codec);
+        if (tileImg == null || _isDisposed || !mounted) {
+          tileImg?.dispose();
+          _requestKeyframeResync();
+          return null;
+        }
+        decodedTiles.add((tile: tile, image: tileImg));
+      }
+
+      final ui.PictureRecorder recorder = ui.PictureRecorder();
+      final ui.Canvas canvas = ui.Canvas(
+        recorder,
+        Rect.fromLTWH(0, 0, env.width.toDouble(), env.height.toDouble()),
+      );
+      final Paint copyPaint = Paint()..filterQuality = FilterQuality.none;
+      canvas.drawImage(base, Offset.zero, copyPaint);
+      for (final item in decodedTiles) {
+        final tile = item.tile;
+        final img = item.image;
+        if (img.width == tile.width && img.height == tile.height) {
+          canvas.drawImage(
+            img,
+            Offset(tile.x.toDouble(), tile.y.toDouble()),
+            copyPaint,
+          );
+        } else {
+          canvas.drawImageRect(
+            img,
+            Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble()),
+            Rect.fromLTWH(
+              tile.x.toDouble(),
+              tile.y.toDouble(),
+              tile.width.toDouble(),
+              tile.height.toDouble(),
+            ),
+            copyPaint,
+          );
+        }
+      }
+      picture = recorder.endRecording();
+      return await picture.toImage(env.width, env.height);
+    } finally {
+      picture?.dispose();
+      for (final item in decodedTiles) {
+        item.image.dispose();
+      }
+    }
+  }
+
+  void _scheduleVsyncPresentation(ui.Image image) {
+    _pendingVsyncImage?.dispose();
+    _pendingVsyncImage = image;
+    if (_vsyncScheduled) return;
+    _vsyncScheduled = true;
+    SchedulerBinding.instance.scheduleFrameCallback((_) {
+      _vsyncScheduled = false;
+      if (_isDisposed || !mounted) {
+        _pendingVsyncImage?.dispose();
+        _pendingVsyncImage = null;
+        return;
+      }
+      final ui.Image? nextImage = _pendingVsyncImage;
+      _pendingVsyncImage = null;
+      if (nextImage == null) return;
+
+      final Size decodedSize = Size(
+        nextImage.width.toDouble(),
+        nextImage.height.toDouble(),
+      );
+      final ui.Image? oldImage = _activeImageNotifier.value;
+      _activeImageNotifier.value = nextImage;
+      try {
+        widget.onFramePresented?.call();
+      } catch (e) {
+        debugPrint('[ZeroGC-Pipeline] onFramePresented error: $e');
+      }
+      if (oldImage != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          oldImage.dispose();
+        });
+      }
+      _reportFrameSizeIfChanged(decodedSize);
+    });
+  }
+
+  /// Decodes frames iteratively so queued frames never recurse.
+  Future<void> _decodeAndPresent(DecryptedVideoFrame initialFrame) async {
     if (!mounted) return;
     _isDecoding = true;
-    Uint8List? currentBytes = initialBytes;
+    DecryptedVideoFrame? current = initialFrame;
 
     try {
-      while (currentBytes != null && mounted) {
-        ui.Codec? codec;
-        ui.Image? pendingImage;
+      while (current != null && mounted) {
+        ui.Image? decodedImage;
+        final Stopwatch decodeSw = Stopwatch()..start();
         try {
-          if (currentBytes.length < 4 || currentBytes.length > _maxFrameBytes) {
-            debugPrint(
-                '[ZeroGC-Pipeline] Malformed frame size (${currentBytes.length}B). Dropping.');
-            _requestKeyframeResync();
-            try {
-              widget.onFrameDropped?.call();
-            } catch (_) {}
-          } else if (currentBytes[0] != 0xFF ||
-              currentBytes[1] != 0xD8 ||
-              currentBytes[currentBytes.length - 2] != 0xFF ||
-              currentBytes[currentBytes.length - 1] != 0xD9) {
-            debugPrint(
-                '[ZeroGC-Pipeline] Corrupted JPEG frame markers! Discarding chunk.');
-            _requestKeyframeResync();
-            try {
-              widget.onFrameDropped?.call();
-            } catch (_) {}
-          } else {
-            // Avoid redundant ring-buffer memcpy when currentBytes is already an
-            // unshared owned frame slice (e.g. from FrameDecryptIsolate).
-            final bool isUnsharedSlice = currentBytes.offsetInBytes == 0 &&
-                currentBytes.lengthInBytes == currentBytes.buffer.lengthInBytes;
-            final Uint8List frameSlice =
-                isUnsharedSlice ? currentBytes : _ringBuffer.copy(currentBytes);
+          final ParsedFramePayload? parsed = current.parsed ??
+              ((current.outerFlags & ProtocolFlags.frameMeta) != 0
+                  ? parseFrameEnvelopePayload(current.plaintext)
+                  : null);
 
-            // Decode at native stream resolution (already viewport-negotiated by host)
-            // so FILL (BoxFit.cover) and pinch-to-zoom remain razor-sharp.
-            codec = await ui.instantiateImageCodec(frameSlice);
-            pendingImage = (await codec.getNextFrame()).image;
-
-            if (!_isDisposed && mounted) {
-              final Size decodedSize = Size(
-                pendingImage.width.toDouble(),
-                pendingImage.height.toDouble(),
-              );
-              final ui.Image? oldImage = _activeImageNotifier.value;
-              _activeImageNotifier.value = pendingImage;
-              pendingImage = null; // Ownership transferred to notifier
-              try {
-                widget.onFramePresented?.call();
-              } catch (e) {
-                debugPrint('[ZeroGC-Pipeline] onFramePresented error: $e');
-              }
-              if (oldImage != null) {
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  oldImage.dispose();
-                });
-              }
-              _reportFrameSizeIfChanged(decodedSize);
+          if (parsed == null) {
+            if ((current.outerFlags & ProtocolFlags.frameMeta) != 0) {
+              _requestKeyframeResync();
+              _emitDropped(current);
             } else {
-              pendingImage.dispose();
-              pendingImage = null;
+              decodedImage = await _decodeStillImage(
+                current.plaintext,
+                FrameCodec.jpeg,
+              );
+              if (decodedImage == null) {
+                _requestKeyframeResync();
+                _emitDropped(current);
+              }
             }
+          } else if (parsed.isDirtyRects) {
+            decodedImage = await _composeDirtyRects(
+              parsed.envelope!,
+              parsed.tiles!,
+            );
+            if (decodedImage == null) {
+              _emitDropped(current);
+            }
+          } else if (parsed.codec == FrameCodec.jpeg ||
+              parsed.codec == FrameCodec.webp) {
+            decodedImage = await _decodeStillImage(
+              parsed.mediaBytes!,
+              parsed.codec,
+            );
+            if (decodedImage == null) {
+              _requestKeyframeResync();
+              _emitDropped(current);
+            }
+          }
+
+          decodeSw.stop();
+
+          if (decodedImage != null && !_isDisposed && mounted) {
+            final int decodeUs = decodeSw.elapsedMicroseconds;
+            final int droppedDelta = _droppedSinceLastAck + current.droppedDelta;
+            _droppedSinceLastAck = 0;
+
+            try {
+              widget.onFrameStats?.call(decodeUs, droppedDelta);
+              widget.onFrameDecoded?.call(
+                current.seq,
+                decodeUs,
+                _pendingQueue.length + current.queueDepth,
+                droppedDelta,
+              );
+            } catch (e) {
+              debugPrint('[ZeroGC-Pipeline] onFrameDecoded error: $e');
+            }
+
+            // Update persistent GPU compositor base before handing image to vsync latch
+            _compositorBaseImage?.dispose();
+            _compositorBaseImage = decodedImage.clone();
+            _compositorWidth = decodedImage.width;
+            _compositorHeight = decodedImage.height;
+
+            _scheduleVsyncPresentation(decodedImage);
+            decodedImage = null; // Ownership transferred to vsync latch
           }
         } catch (e) {
           debugPrint('[ZeroGC-Pipeline] Hardware decode exception: $e');
           _requestKeyframeResync();
-          try {
-            widget.onFrameDropped?.call();
-          } catch (_) {}
+          _emitDropped(current);
         } finally {
-          pendingImage?.dispose();
-          codec?.dispose();
+          decodedImage?.dispose();
         }
 
-        // Pull newest latched frame iteratively rather than recursing
-        currentBytes = _latchedPendingFrame;
-        _latchedPendingFrame = null;
+        current =
+            _pendingQueue.isNotEmpty ? _pendingQueue.removeFirst() : null;
       }
     } finally {
-      _latchedPendingFrame = null;
+      _pendingQueue.clear();
       _isDecoding = false;
     }
   }
@@ -283,7 +513,7 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
     }
   }
 
-  /// Dispatches Opcode 0xED (OP_FRAME_SYNC) with a 1500ms cooldown throttle
+  /// Dispatches Opcode 0xED (OP_FRAME_SYNC) with a 1500ms cooldown throttle.
   void _requestKeyframeResync() {
     final DateTime now = DateTime.now();
     if (_lastKeyframeResyncAt != null &&
@@ -292,13 +522,19 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
     }
     _lastKeyframeResyncAt = now;
     debugPrint('[ZeroGC-Pipeline] Requesting Keyframe Sync (Opcode 0xED)...');
-    widget.onRequestKeyframe?.call(0xED);
+    widget.onRequestKeyframe?.call(BinaryOpcode.frameSync);
   }
 
   @override
   void dispose() {
     _isDisposed = true;
-    unawaited(_streamSub?.cancel());
+    unawaited(_legacyStreamSub?.cancel());
+    unawaited(_videoStreamSub?.cancel());
+    _pendingQueue.clear();
+    _pendingVsyncImage?.dispose();
+    _pendingVsyncImage = null;
+    _compositorBaseImage?.dispose();
+    _compositorBaseImage = null;
     final ui.Image? currentImage = _activeImageNotifier.value;
     _activeImageNotifier.value = null;
     currentImage?.dispose();
@@ -309,7 +545,6 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
 
   @override
   Widget build(BuildContext context) {
-    // Dedicated GPU RepaintBoundary isolates high-frequency 120Hz repaints
     return RepaintBoundary(
       child: ValueListenableBuilder<ui.Image?>(
         valueListenable: _activeImageNotifier,
@@ -335,10 +570,150 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
             image: imageToRender,
             fit: widget.fit,
             alignment: widget.alignment,
-            filterQuality: FilterQuality.low, // Maximum throughput for 120 FPS
+            filterQuality: widget.filterQuality,
           );
         },
       ),
     );
+  }
+}
+
+/// Hardware Android `MediaCodec` H.264 Annex-B decoder bound to a Flutter
+/// `TextureRegistry.SurfaceProducer` (`Texture(textureId: ...)`).
+///
+/// Gracefully reports `isSupported() == false` on non-Android platforms or
+/// headless widget tests where the platform channel is not registered.
+class HardwareH264Decoder {
+  static const MethodChannel _channel = MethodChannel(
+    'com.cst.autonomouslan/video_decoder',
+  );
+
+  static bool? _supportedCache;
+  static Future<bool>? _probeFuture;
+
+  int? _textureId;
+  int _width = 0;
+  int _height = 0;
+  bool _disposed = false;
+
+  int? get textureId => _textureId;
+  int get width => _width;
+  int get height => _height;
+
+  /// Probes once whether Android hardware/platform H.264 decoding is available.
+  static Future<bool> isSupported() {
+    if (_supportedCache != null) {
+      return Future<bool>.value(_supportedCache!);
+    }
+    if (!Platform.isAndroid) {
+      _supportedCache = false;
+      return Future<bool>.value(false);
+    }
+    return _probeFuture ??= _probeInternal();
+  }
+
+  static Future<bool> _probeInternal() async {
+    try {
+      final bool? res = await _channel.invokeMethod<bool>('isSupported');
+      _supportedCache = res == true;
+    } on MissingPluginException {
+      _supportedCache = false;
+    } catch (_) {
+      _supportedCache = false;
+    }
+    return _supportedCache!;
+  }
+
+  Future<int?> createOrResize(
+    int width,
+    int height, {
+    double fps = 60.0,
+  }) async {
+    if (_disposed || !Platform.isAndroid || width <= 0 || height <= 0) {
+      return null;
+    }
+    if (_textureId != null && _width == width && _height == height) {
+      return _textureId;
+    }
+    try {
+      final int? id = await _channel.invokeMethod<int>(
+        'createDecoder',
+        <String, Object>{
+          'width': width,
+          'height': height,
+          'fps': fps,
+        },
+      );
+      if (_disposed) {
+        await release();
+        return null;
+      }
+      _textureId = id;
+      if (id != null) {
+        _width = width;
+        _height = height;
+      }
+      return id;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> feedAnnexB(
+    Uint8List bytes, {
+    required int ptsUs,
+    required bool isKeyframe,
+    int? width,
+    int? height,
+  }) async {
+    if (_disposed || !Platform.isAndroid || bytes.isEmpty) {
+      return false;
+    }
+    try {
+      final bool? ok = await _channel.invokeMethod<bool>(
+        'feedAnnexB',
+        <String, Object?>{
+          'bytes': bytes,
+          'ptsUs': ptsUs,
+          'isKeyframe': isKeyframe,
+          if (width != null) 'width': width,
+          if (height != null) 'height': height,
+        },
+      );
+      if (ok == true && width != null && height != null) {
+        _width = width;
+        _height = height;
+      }
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setFrameRate(double fps) async {
+    if (_disposed || _textureId == null || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<bool>(
+        'setFrameRate',
+        <String, Object>{'fps': fps},
+      );
+    } catch (_) {}
+  }
+
+  Future<void> release() async {
+    final bool hadTexture = _textureId != null;
+    _textureId = null;
+    _width = 0;
+    _height = 0;
+    if (!hadTexture || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<bool>('releaseDecoder');
+    } catch (_) {}
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    unawaited(release());
   }
 }

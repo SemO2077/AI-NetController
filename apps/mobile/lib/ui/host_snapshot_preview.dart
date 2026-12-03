@@ -71,6 +71,7 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
   bool _isRefreshing = false;
   bool _macCopied = false;
   bool _isAppActive = true;
+  bool _isTickerEnabled = true;
   String? _validationError;
 
   final ValueNotifier<int> _ageTickNotifier = ValueNotifier<int>(0);
@@ -82,6 +83,31 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
     final AppLifecycleState? lifecycle = WidgetsBinding.instance.lifecycleState;
     _isAppActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     _configureForCurrentProps(notify: false);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bool tickerEnabled = TickerMode.valuesOf(context).enabled;
+    if (tickerEnabled == _isTickerEnabled) return;
+    _isTickerEnabled = tickerEnabled;
+    if (!tickerEnabled) {
+      _stopRefreshTimer();
+      _stopAgeTimer();
+      return;
+    }
+    if (widget.isOnline &&
+        widget.sharedSecret.trim().isNotEmpty &&
+        _isAppActive) {
+      final HostConnectionClient? client = _client;
+      if (client != null &&
+          client.isVaultEstablished &&
+          !client.hasActiveLiveStream) {
+        _requestSnapshotNow(showSpinner: false);
+      }
+      _syncRefreshTimer();
+      _syncAgeTimer();
+    }
   }
 
   @override
@@ -214,9 +240,12 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
 
     _frameSub = client.frameStream.listen((Uint8List bytes) {
       if (!mounted || bytes.isEmpty) return;
+      // Suppress preview redraws while a live stream is active or this route is covered
+      // (e.g. FullscreenStreamPage pushed on top or tablet split view).
+      if (client.hasActiveLiveStream || !_isTickerEnabled || !_isAppActive) {
+        return;
+      }
       final DateTime now = DateTime.now();
-      // Throttle passive frameStream preview redraws when the same host is
-      // actively streaming at 60 FPS elsewhere (e.g. tablet split view).
       if (_previewBytes != null &&
           !_isRefreshing &&
           _lastUpdatedAt != null &&
@@ -247,16 +276,21 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
           }
         }
       });
-      if ((!wasVault || !_initialSnapshotRequested) && snap.isVaultEstablished) {
+      if ((!wasVault || !_initialSnapshotRequested) &&
+          snap.isVaultEstablished &&
+          !client.hasActiveLiveStream &&
+          _isTickerEnabled) {
         _initialSnapshotRequested = true;
         _requestSnapshotNow(showSpinner: false);
       }
     });
 
-    if (client.isVaultEstablished) {
+    if (client.isVaultEstablished &&
+        !client.hasActiveLiveStream &&
+        _isTickerEnabled) {
       _initialSnapshotRequested = true;
       _requestSnapshotNow(showSpinner: false);
-    } else {
+    } else if (!client.isVaultEstablished) {
       unawaited(client.ensureConnected().catchError((_) {}));
     }
 
@@ -270,16 +304,24 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
         widget.sharedSecret.trim().isEmpty ||
         _validationError != null ||
         widget.refreshIntervalSec <= 0 ||
-        !_isAppActive) {
+        !_isAppActive ||
+        !_isTickerEnabled) {
       return;
     }
 
     _refreshTimer = Timer.periodic(
       Duration(seconds: widget.refreshIntervalSec),
       (_) {
-        if (!mounted || !_isAppActive || !widget.isOnline) return;
+        if (!mounted ||
+            !_isAppActive ||
+            !_isTickerEnabled ||
+            !widget.isOnline) {
+          return;
+        }
         final HostConnectionClient? client = _client;
-        if (client != null && client.isVaultEstablished) {
+        if (client != null &&
+            client.isVaultEstablished &&
+            !client.hasActiveLiveStream) {
           _requestSnapshotNow(showSpinner: false);
         }
       },
@@ -314,6 +356,9 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
       if (widget.isOnline && widget.sharedSecret.trim().isNotEmpty) {
         _configureForCurrentProps(notify: true);
       }
+      return;
+    }
+    if (client.hasActiveLiveStream || !_isTickerEnabled) {
       return;
     }
 

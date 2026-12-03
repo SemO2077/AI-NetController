@@ -34,10 +34,11 @@ const List<String> kValidStreamQualityPresets = <String>[
   'low',
   'balanced',
   'crisp',
+  'ultra',
 ];
 
 /// Valid values for [AppPreferencesState.targetFps].
-const List<int> kValidTargetFps = <int>[15, 30, 60];
+const List<int> kValidTargetFps = <int>[15, 30, 60, 90, 120];
 
 /// Valid values (in seconds) for [AppPreferencesState.cardSnapshotIntervalSec]
 /// (`0` = manual refresh only).

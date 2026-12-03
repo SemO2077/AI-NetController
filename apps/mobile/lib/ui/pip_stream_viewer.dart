@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 import '../services/thermal_governor.dart';
+import '../services/zero_gc_video_pipeline.dart';
 import '../theme/fluid_theme.dart';
 
 /// Monitor display specification from Opcode 0x0D (DISPLAY_ENUMERATION)
@@ -64,6 +65,8 @@ class _PipStreamViewerState extends State<PipStreamViewer>
   final TransformationController _transformController =
       TransformationController();
   final ValueNotifier<double> _zoomScaleNotifier = ValueNotifier<double>(1.0);
+  final StreamController<Uint8List> _frameController =
+      StreamController<Uint8List>.broadcast(sync: true);
   StreamSubscription<AccelerometerEvent>? _sensorSub;
 
   @override
@@ -72,6 +75,10 @@ class _PipStreamViewerState extends State<PipStreamViewer>
     WidgetsBinding.instance.addObserver(this);
     ThermalGovernor.instance.addListener(_syncSensorSubscription);
     _transformController.addListener(_onTransformChanged);
+    final seed = widget.frameData;
+    if (seed != null && seed.isNotEmpty) {
+      _frameController.add(seed);
+    }
   }
 
   @override
@@ -91,6 +98,12 @@ class _PipStreamViewerState extends State<PipStreamViewer>
         _zoomScaleNotifier.value > 1.02) {
       _resetZoom();
     }
+    final nextFrame = widget.frameData;
+    if (nextFrame != null &&
+        nextFrame.isNotEmpty &&
+        !identical(nextFrame, oldWidget.frameData)) {
+      _frameController.add(nextFrame);
+    }
   }
 
   @override
@@ -100,6 +113,7 @@ class _PipStreamViewerState extends State<PipStreamViewer>
     _transformController.removeListener(_onTransformChanged);
     _transformController.dispose();
     _zoomScaleNotifier.dispose();
+    unawaited(_frameController.close());
     unawaited(_sensorSub?.cancel());
     _sensorSub = null;
     _gyroOffsetNotifier.dispose();
@@ -220,11 +234,12 @@ class _PipStreamViewerState extends State<PipStreamViewer>
             Positioned.fill(
               child: RepaintBoundary(
                 child: widget.frameData != null
-                    ? Image.memory(
-                        widget.frameData!,
-                        gaplessPlayback: true,
+                    ? ZeroGcVideoRenderer(
+                        frameStream: _frameController.stream,
+                        initialFrame: widget.frameData,
                         fit: BoxFit.contain,
                         filterQuality: FilterQuality.medium,
+                        showLoadingSpinner: false,
                       )
                     : Center(
                         child: CircularProgressIndicator(
@@ -356,11 +371,12 @@ class _PipStreamViewerState extends State<PipStreamViewer>
                                           _transformController,
                                       maxScale: 4.0,
                                       minScale: 1.0,
-                                      child: Image.memory(
-                                        widget.frameData!,
-                                        gaplessPlayback: true,
+                                      child: ZeroGcVideoRenderer(
+                                        frameStream: _frameController.stream,
+                                        initialFrame: widget.frameData,
                                         fit: BoxFit.contain,
                                         filterQuality: FilterQuality.medium,
+                                        showLoadingSpinner: false,
                                       ),
                                     )
                                   : _buildLoadingState(activeAccent),

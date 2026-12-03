@@ -1,10 +1,61 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../services/host_connection_client.dart';
 import '../theme/fluid_theme.dart';
+
+/// Live streaming pipeline telemetry snapshot for diagnostics & HUD.
+@immutable
+class StreamDiagnosticsMetrics {
+  final int presentedFps;
+  final int droppedFrames;
+  final double decodeMs;
+  final double decryptMs;
+  final double p95JitterMs;
+  final double bitrateMbps;
+  final String codecName;
+  final Size? negotiatedSize;
+  final Size? decodedSize;
+
+  const StreamDiagnosticsMetrics({
+    this.presentedFps = 0,
+    this.droppedFrames = 0,
+    this.decodeMs = 0.0,
+    this.decryptMs = 0.0,
+    this.p95JitterMs = 0.0,
+    this.bitrateMbps = 0.0,
+    this.codecName = 'JPEG',
+    this.negotiatedSize,
+    this.decodedSize,
+  });
+
+  StreamDiagnosticsMetrics copyWith({
+    int? presentedFps,
+    int? droppedFrames,
+    double? decodeMs,
+    double? decryptMs,
+    double? p95JitterMs,
+    double? bitrateMbps,
+    String? codecName,
+    Size? negotiatedSize,
+    Size? decodedSize,
+  }) {
+    return StreamDiagnosticsMetrics(
+      presentedFps: presentedFps ?? this.presentedFps,
+      droppedFrames: droppedFrames ?? this.droppedFrames,
+      decodeMs: decodeMs ?? this.decodeMs,
+      decryptMs: decryptMs ?? this.decryptMs,
+      p95JitterMs: p95JitterMs ?? this.p95JitterMs,
+      bitrateMbps: bitrateMbps ?? this.bitrateMbps,
+      codecName: codecName ?? this.codecName,
+      negotiatedSize: negotiatedSize ?? this.negotiatedSize,
+      decodedSize: decodedSize ?? this.decodedSize,
+    );
+  }
+}
 
 /// Liquid Glass bottom sheet displaying live host connection diagnostics,
 /// transport/AEAD vault security state, actionable troubleshooting hints, and
@@ -20,6 +71,8 @@ class ConnectionDiagnosticsSheet extends StatefulWidget {
   final String qualityPreset;
   final VoidCallback onReconnect;
   final VoidCallback? onRequestKeyframe;
+  final ValueListenable<StreamDiagnosticsMetrics>? liveMetrics;
+  final Stream<HostConnectionSnapshot>? stateStream;
 
   const ConnectionDiagnosticsSheet({
     super.key,
@@ -33,6 +86,8 @@ class ConnectionDiagnosticsSheet extends StatefulWidget {
     this.qualityPreset = 'auto',
     required this.onReconnect,
     this.onRequestKeyframe,
+    this.liveMetrics,
+    this.stateStream,
   });
 
   /// Presents [ConnectionDiagnosticsSheet] as a modal bottom sheet.
@@ -48,6 +103,8 @@ class ConnectionDiagnosticsSheet extends StatefulWidget {
     String qualityPreset = 'auto',
     required VoidCallback onReconnect,
     VoidCallback? onRequestKeyframe,
+    ValueListenable<StreamDiagnosticsMetrics>? liveMetrics,
+    Stream<HostConnectionSnapshot>? stateStream,
   }) {
     return showModalBottomSheet<void>(
       context: context,
@@ -64,6 +121,8 @@ class ConnectionDiagnosticsSheet extends StatefulWidget {
         qualityPreset: qualityPreset,
         onReconnect: onReconnect,
         onRequestKeyframe: onRequestKeyframe,
+        liveMetrics: liveMetrics,
+        stateStream: stateStream,
       ),
     );
   }
@@ -95,10 +154,40 @@ class _ConnectionDiagnosticsSheetState
     extends State<ConnectionDiagnosticsSheet> {
   String? _copiedBadge;
   Timer? _copiedTimer;
+  late HostConnectionSnapshot _snapshot;
+  StreamSubscription<HostConnectionSnapshot>? _stateSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _snapshot = widget.snapshot;
+    _stateSub = widget.stateStream?.listen((snap) {
+      if (mounted) {
+        setState(() => _snapshot = snap);
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant ConnectionDiagnosticsSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.snapshot != widget.snapshot) {
+      _snapshot = widget.snapshot;
+    }
+    if (oldWidget.stateStream != widget.stateStream) {
+      unawaited(_stateSub?.cancel());
+      _stateSub = widget.stateStream?.listen((snap) {
+        if (mounted) {
+          setState(() => _snapshot = snap);
+        }
+      });
+    }
+  }
 
   @override
   void dispose() {
     _copiedTimer?.cancel();
+    unawaited(_stateSub?.cancel());
     super.dispose();
   }
 
@@ -115,16 +204,27 @@ class _ConnectionDiagnosticsSheetState
     }
   }
 
-  String _buildDiagnosticReport(String phaseText, String? effectiveHint) {
-    final snap = widget.snapshot;
+  String _buildDiagnosticReport(
+    String phaseText,
+    String? effectiveHint,
+    StreamDiagnosticsMetrics? metrics,
+  ) {
+    final snap = _snapshot;
+    final int fps = metrics?.presentedFps ?? widget.currentFps;
     final lines = <String>[
       'AI NetController Diagnostics',
       'Host: ${widget.hostName}',
       'Endpoint: ${widget.hostIp}:${widget.wsPort}',
       'Phase: $phaseText',
       'Latency: ${snap.latencyMs != null ? '${snap.latencyMs} ms' : 'N/A'}',
-      'Frame Rate: ${widget.currentFps} FPS (Preset: ${widget.qualityPreset.toUpperCase()})',
-      'Video Frame: ${_resolutionLabel()}',
+      'Frame Rate: $fps FPS (Preset: ${widget.qualityPreset.toUpperCase()})',
+      'Video Frame: ${_resolutionLabel(metrics)}',
+      if (metrics != null) ...[
+        'Codec: ${metrics.codecName}',
+        'Bitrate: ${metrics.bitrateMbps.toStringAsFixed(2)} Mbps',
+        'Decode / Decrypt: ${metrics.decodeMs.toStringAsFixed(1)} ms / ${metrics.decryptMs.toStringAsFixed(1)} ms',
+        'Jitter (p95): ${metrics.p95JitterMs.toStringAsFixed(1)} ms • Dropped: ${metrics.droppedFrames}',
+      ],
       'Security: ${snap.isVaultEstablished ? 'AEAD Active' : 'Pending'} (${widget.useTls ? 'WSS TLS + X25519' : 'LAN WS + X25519'})',
       if (snap.errorMessage != null) 'Error: ${snap.errorMessage}',
       if (effectiveHint != null) 'Hint: $effectiveHint',
@@ -133,7 +233,7 @@ class _ConnectionDiagnosticsSheetState
   }
 
   Color _phaseColor(CyberPalette palette) {
-    return switch (widget.snapshot.phase) {
+    return switch (_snapshot.phase) {
       HostConnectionPhase.connected => palette.success,
       HostConnectionPhase.connecting ||
       HostConnectionPhase.authenticating ||
@@ -146,7 +246,7 @@ class _ConnectionDiagnosticsSheetState
   }
 
   IconData _phaseIcon() {
-    return switch (widget.snapshot.phase) {
+    return switch (_snapshot.phase) {
       HostConnectionPhase.connected => Icons.verified_user_rounded,
       HostConnectionPhase.connecting ||
       HostConnectionPhase.authenticating ||
@@ -179,18 +279,37 @@ class _ConnectionDiagnosticsSheetState
     return 'High Latency';
   }
 
-  String _resolutionLabel() {
-    final Size? sz = widget.frameSize;
+  String _resolutionLabel(StreamDiagnosticsMetrics? metrics) {
+    final Size? sz = metrics?.decodedSize ?? widget.frameSize;
     if (sz == null || sz.width <= 0 || sz.height <= 0) {
       return 'Pending';
     }
     return '${sz.width.round()}×${sz.height.round()}';
   }
 
+  String _negotiatedSublabel(StreamDiagnosticsMetrics? metrics) {
+    final Size? neg = metrics?.negotiatedSize;
+    if (neg == null || neg.width <= 0 || neg.height <= 0) {
+      return 'Decoded stream';
+    }
+    return 'Target ${neg.width.round()}×${neg.height.round()}';
+  }
+
   @override
   Widget build(BuildContext context) {
+    final live = widget.liveMetrics;
+    if (live != null) {
+      return ValueListenableBuilder<StreamDiagnosticsMetrics>(
+        valueListenable: live,
+        builder: (ctx, metrics, _) => _buildContent(ctx, metrics),
+      );
+    }
+    return _buildContent(context, null);
+  }
+
+  Widget _buildContent(BuildContext context, StreamDiagnosticsMetrics? metrics) {
     final CyberPalette palette = context.palette;
-    final HostConnectionSnapshot snapshot = widget.snapshot;
+    final HostConnectionSnapshot snapshot = _snapshot;
     final Color phaseColor = _phaseColor(palette);
     final String phaseText = ConnectionDiagnosticsSheet.phaseLabel(
       snapshot.phase,
@@ -205,6 +324,7 @@ class _ConnectionDiagnosticsSheetState
     final bool isAuthError = snapshot.phase == HostConnectionPhase.authFailed;
     final Color hintAccent = isAuthError ? palette.accent : palette.warning;
     final double maxHeight = MediaQuery.sizeOf(context).height * 0.88;
+    final int effectiveFps = metrics?.presentedFps ?? widget.currentFps;
 
     return SafeArea(
       child: Center(
@@ -311,7 +431,7 @@ class _ConnectionDiagnosticsSheetState
                         ),
                         onPressed: () => _copyWithBadge(
                           'Diagnostics copied',
-                          _buildDiagnosticReport(phaseText, effectiveHint),
+                          _buildDiagnosticReport(phaseText, effectiveHint, metrics),
                         ),
                       ),
                       IconButton(
@@ -439,7 +559,7 @@ class _ConnectionDiagnosticsSheetState
                             width: tileW,
                             icon: Icons.shutter_speed_rounded,
                             label: 'FRAME RATE',
-                            value: '${widget.currentFps} FPS',
+                            value: '$effectiveFps FPS',
                             sublabel:
                                 'Preset: ${widget.qualityPreset.toUpperCase()}',
                             accent: palette.primary,
@@ -449,8 +569,8 @@ class _ConnectionDiagnosticsSheetState
                             width: tileW,
                             icon: Icons.desktop_windows_rounded,
                             label: 'VIDEO FRAME',
-                            value: _resolutionLabel(),
-                            sublabel: 'Decoded stream',
+                            value: _resolutionLabel(metrics),
+                            sublabel: _negotiatedSublabel(metrics),
                             accent: palette.secondary,
                           ),
                           _buildMetricTile(
@@ -468,6 +588,30 @@ class _ConnectionDiagnosticsSheetState
                                 ? palette.success
                                 : palette.warning,
                           ),
+                          if (metrics != null) ...[
+                            _buildMetricTile(
+                              palette: palette,
+                              width: tileW,
+                              icon: Icons.memory_rounded,
+                              label: 'CODEC & BITRATE',
+                              value:
+                                  '${metrics.codecName} • ${metrics.bitrateMbps.toStringAsFixed(1)} Mbps',
+                              sublabel:
+                                  'Dropped: ${metrics.droppedFrames}',
+                              accent: palette.primary,
+                            ),
+                            _buildMetricTile(
+                              palette: palette,
+                              width: tileW,
+                              icon: Icons.timeline_rounded,
+                              label: 'PIPELINE TIMING',
+                              value:
+                                  '${metrics.decodeMs.toStringAsFixed(1)}ms dec',
+                              sublabel:
+                                  'AEAD ${metrics.decryptMs.toStringAsFixed(1)}ms • Jitter p95 ${metrics.p95JitterMs.toStringAsFixed(1)}ms',
+                              accent: palette.sky,
+                            ),
+                          ],
                         ],
                       );
                     },
