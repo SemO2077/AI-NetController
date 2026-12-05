@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import '../constants/version.dart';
 import '../protocol/binary_protocol.dart';
 import '../protocol/fragmentation_engine.dart';
 import '../security/biometric_security_gate.dart';
@@ -78,11 +79,11 @@ class HostConnectionSnapshot {
 /// communicating with `agent/agent.py` over the canonical 12-byte binary frame
 /// protocol (`0xC5 0x71`).
 class HostConnectionClient {
-  static const int kClientProtocolVersion = 3;
+  static const int kClientProtocolVersion = kProtocolVersion;
   static const int kMinSupportedHostProtocolVersion = 2;
 
   /// Live client app version populated at startup from `ApkUpdaterBridge.getAppIdentity()`.
-  static String clientAppVersion = '0.130.0';
+  static String clientAppVersion = kAppVersion;
 
   final String hostIp;
   final int port;

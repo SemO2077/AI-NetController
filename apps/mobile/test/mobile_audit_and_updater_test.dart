@@ -865,6 +865,8 @@ void main() {
 
       Hive.init(tmpDir.path);
       final box = await Hive.openBox(kAppPrefsBoxName);
+      // Seed legacy v1 data without schemaVersion so v1 -> v2 migration runs.
+      await box.put('targetFps', 60);
       final notifier = AppPreferencesNotifier(boxOverride: box);
 
       expect(box.get('schemaVersion'), equals(kAppPrefsSchemaVersion));

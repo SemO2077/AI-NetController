@@ -9,18 +9,19 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/legacy.dart';
 
+import '../constants/version.dart';
 import 'hive_box_guard.dart';
 import 'host_connection_client.dart';
 
 /// Embedded Ed25519 release-manifest public key (32-byte raw, base64).
-/// Matches `VERSION.json` / generated `lib/constants/version.dart`.
+/// Sourced from generated `lib/constants/version.dart` (`VERSION.json`).
 const String kDefaultReleaseManifestEd25519PubkeyB64 =
-    '4syU9xnzPSZecr7xEWZ1/xIGZWCa71S5PQKzRH8XtpI=';
+    RELEASE_MANIFEST_ED25519_PUBKEY_B64;
 
 /// Fallback version metadata used only on non-Android platforms or before
 /// `ApkUpdaterBridge.getAppIdentity()` completes.
-const String kFallbackAppVersion = '0.130.0';
-const int kFallbackAndroidVersionCode = 130000;
+const String kFallbackAppVersion = kAppVersion;
+const int kFallbackAndroidVersionCode = kAndroidVersionCode;
 
 const String kGitHubRepoSlug = 'SemO2077/AI-NetController';
 const String kGitLabProjectPath = 'ryu-group7483245/ai-netcontroller';

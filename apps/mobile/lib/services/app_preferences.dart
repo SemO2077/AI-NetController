@@ -333,7 +333,9 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
     final dynamic rawSchema = box.get('schemaVersion');
     final int existingSchema =
         (rawSchema is num && rawSchema.isFinite) ? rawSchema.toInt() : 1;
-    if (existingSchema < kAppPrefsSchemaVersion) {
+    if (box.isNotEmpty && existingSchema < kAppPrefsSchemaVersion) {
+      // Persist migrated schema marker only when non-empty data exists so
+      // empty widget-test boxes do not hold a FakeAsync write lock on close.
       unawaited(box.put('schemaVersion', kAppPrefsSchemaVersion));
     }
 
@@ -608,7 +610,14 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
   Future<void> _write(String key, Object value) async {
     final box = _box;
     if (box != null) {
-      await box.put(key, value);
+      if (box.get('schemaVersion') != kAppPrefsSchemaVersion) {
+        await box.putAll(<String, Object?>{
+          'schemaVersion': kAppPrefsSchemaVersion,
+          key: value,
+        });
+      } else {
+        await box.put(key, value);
+      }
     }
   }
 
@@ -1060,7 +1069,10 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
 
     final box = _box;
     if (box != null) {
-      await box.putAll(updates);
+      await box.putAll(<String, Object?>{
+        'schemaVersion': kAppPrefsSchemaVersion,
+        ...updates,
+      });
     }
   }
 
@@ -1069,9 +1081,10 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
     state = defaults;
     final box = _box;
     if (box != null) {
-      await box.putAll(
-        _preferencesPayloadMap(defaults, includeRuntimeMeta: true),
-      );
+      await box.putAll(<String, Object?>{
+        'schemaVersion': kAppPrefsSchemaVersion,
+        ..._preferencesPayloadMap(defaults, includeRuntimeMeta: true),
+      });
     }
   }
 
@@ -1187,9 +1200,10 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
       state = nextState;
       final box = _box;
       if (box != null) {
-        await box.putAll(
-          _preferencesPayloadMap(nextState, includeRuntimeMeta: false),
-        );
+        await box.putAll(<String, Object?>{
+          'schemaVersion': kAppPrefsSchemaVersion,
+          ..._preferencesPayloadMap(nextState, includeRuntimeMeta: false),
+        });
       }
     }
 

@@ -1,9 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -157,106 +155,37 @@ void main() {
   group('Mobile <-> Live PC Daemon End-to-End Integration', () {
     test('PIN PAIR exchange returns pairingToken and executes real OP_SHELL command', () async {
       final liveDaemon = daemon!;
-      final ws = await WebSocket.connect('ws://127.0.0.1:${liveDaemon.port}');
-      StreamSubscription<dynamic>? sub;
-      WebSocket? ws2;
-      StreamSubscription<dynamic>? sub2;
+      final pairResult = await HostConnectionClient.pairWithHostPin(
+        ip: '127.0.0.1',
+        port: liveDaemon.port,
+        pin: liveDaemon.pin,
+        deviceName: 'Flutter Test Mobile',
+      );
+      expect(
+        pairResult,
+        isNotNull,
+        reason: 'Expected encrypted PAIR_INIT/PAIR_FINISH handshake to succeed.\nstderr:\n${liveDaemon.stderrText}',
+      );
+      expect(pairResult!.pairingToken, equals('ainet_mobile_e2e_paired_token'));
 
+      final client = HostConnectionClient(
+        hostIp: '127.0.0.1',
+        port: liveDaemon.port,
+        sharedSecret: pairResult.pairingToken,
+      );
       try {
-        final completer = Completer<String>();
-        final shellCompleter = Completer<String>();
-        String? pairedToken;
-        var challengeReceived = false;
+        await client.ensureConnected(timeout: const Duration(seconds: 7));
+        expect(client.isAuthenticated, isTrue);
+        expect(client.isVaultEstablished, isTrue);
 
-        sub = ws.listen((msg) {
-          if (msg is String) {
-            final decoded = jsonDecode(msg) as Map<String, dynamic>;
-            if (decoded['event'] == 'AUTHENTICATED' && decoded['pairingToken'] is String) {
-              pairedToken = decoded['pairingToken'] as String;
-              if (!completer.isCompleted) completer.complete(pairedToken!);
-            }
-          } else if (msg is List<int>) {
-            final pkt = StreamBinaryPacket.parse(Uint8List.fromList(msg));
-            if (pkt == null) return;
-            if (pkt.opcode == StreamOpcode.auth && pkt.payload.length == 16) {
-              challengeReceived = true;
-            } else if (pkt.opcode == StreamOpcode.shell && !shellCompleter.isCompleted) {
-              shellCompleter.complete(utf8.decode(pkt.payload, allowMalformed: true));
-            }
-          }
-        });
-
-        // Exchange 6-digit PIN for persistent pairing token
-        ws.add(jsonEncode({
-          'action': 'PAIR',
-          'pin': liveDaemon.pin,
-          'device': 'Flutter Test Mobile',
-        }));
-
-        final token = await completer.future.timeout(
-          const Duration(seconds: 5),
-          onTimeout: () => throw TimeoutException('PAIR timed out. stderr:\n${liveDaemon.stderrText}'),
+        final shellRes = await client.executeCommand(
+          'echo MOBILE_DAEMON_E2E_OK',
+          timeout: const Duration(seconds: 6),
         );
-        expect(challengeReceived, isTrue);
-        expect(token, equals('ainet_mobile_e2e_paired_token'));
-
-        // Now open a second WebSocket and authenticate binaries via paired token HMAC
-        await sub.cancel();
-        sub = null;
-        await ws.close();
-
-        ws2 = await WebSocket.connect('ws://127.0.0.1:${liveDaemon.port}');
-        final authOk = Completer<bool>();
-        final cmdOut = Completer<Map<String, dynamic>>();
-        var sentShell = false;
-
-        sub2 = ws2.listen((msg) {
-          if (msg is List<int>) {
-            final pkt = StreamBinaryPacket.parse(Uint8List.fromList(msg));
-            if (pkt == null) return;
-            if (pkt.opcode == StreamOpcode.auth) {
-              final status = utf8.decode(pkt.payload, allowMalformed: true).trim();
-              if (status == 'OK_AUTHENTICATED' || status == 'AUTH_OK') {
-                if (!authOk.isCompleted) authOk.complete(true);
-                if (!sentShell) {
-                  sentShell = true;
-                  ws2?.add(StreamBinaryPacket.pack(
-                    StreamOpcode.shell,
-                    1,
-                    Uint8List.fromList(utf8.encode('echo MOBILE_DAEMON_E2E_OK')),
-                  ));
-                }
-              } else if (pkt.payload.length == 16) {
-                final digest = Hmac(sha256, utf8.encode(token)).convert(pkt.payload);
-                ws2?.add(StreamBinaryPacket.pack(
-                  StreamOpcode.auth,
-                  pkt.seqId,
-                  Uint8List.fromList(digest.bytes),
-                ));
-              }
-            } else if (pkt.opcode == StreamOpcode.shell && !cmdOut.isCompleted) {
-              cmdOut.complete(jsonDecode(utf8.decode(pkt.payload)) as Map<String, dynamic>);
-            }
-          }
-        });
-
-        expect(
-          await authOk.future.timeout(
-            const Duration(seconds: 5),
-            onTimeout: () => throw TimeoutException('ws2 OP_AUTH timed out. stderr:\n${liveDaemon.stderrText}'),
-          ),
-          isTrue,
-        );
-        final shellJson = await cmdOut.future.timeout(
-          const Duration(seconds: 5),
-          onTimeout: () => throw TimeoutException('ws2 OP_SHELL timed out. stderr:\n${liveDaemon.stderrText}'),
-        );
-        expect(shellJson['output'].toString(), contains('MOBILE_DAEMON_E2E_OK'));
+        expect(shellRes.exitCode, equals(0));
+        expect(shellRes.output, contains('MOBILE_DAEMON_E2E_OK'));
       } finally {
-        await sub?.cancel();
-        await sub2?.cancel();
-        await ws.close();
-        await ws2?.close();
+        client.dispose();
       }
     });
 
