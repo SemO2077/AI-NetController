@@ -34,6 +34,7 @@ import {
 } from '../utils/binaryFramer.ts';
 import { computeContainedScreenRect } from '../utils/viewportScale.ts';
 import { extractAvcCodecFromAnnexB } from '../utils/h264AnnexB.ts';
+import { resolveH264ChunkTimestampUs, transferVideoFrameToBitmap } from '../utils/h264FrameHandler.ts';
 
 let total = 0;
 let passed = 0;
@@ -466,6 +467,69 @@ console.log('================================================================\n'
     c1 === 'avc1.424020' && c2 === 'avc1.42C01F' && c3 === 'avc1.640028' && c4 === null,
     'H.264 Annex-B SPS Codec Extraction',
     `Extracted QSV=${c1}, NVENC(3B)=${c2}, High(after AUD)=${c3}, non-SPS=${c4}`
+  );
+}
+
+// 7. WebCodecs VideoFrame async close & real captureTsUs timestamp regression tests
+{
+  const realTs1 = resolveH264ChunkTimestampUs(1733412000123456, 0);
+  const realTs2 = resolveH264ChunkTimestampUs(1733412000140122, realTs1);
+  const fallbackTs = resolveH264ChunkTimestampUs(0, realTs2);
+  check(
+    realTs1 === 1733412000123456 && realTs2 === 1733412000140122 && fallbackTs === realTs2 + 1,
+    'H.264 Real Capture Timestamp',
+    'Uses real envelope.captureTsUs and preserves strict monotonicity on 0/regressing timestamps'
+  );
+
+  let closedDuringRead = false;
+  let closedAfterSuccess = false;
+  let receivedBitmap: string | null = null;
+  const mockFrameSuccess = {
+    closed: false,
+    close() {
+      this.closed = true;
+      closedAfterSuccess = true;
+    },
+  };
+  const ok = await transferVideoFrameToBitmap(
+    mockFrameSuccess,
+    async (f) => {
+      await new Promise((r) => setTimeout(r, 10));
+      if (f.closed) {
+        closedDuringRead = true;
+        throw new Error('InvalidStateError: VideoFrame closed before createImageBitmap read');
+      }
+      return 'bitmap-ok';
+    },
+    (bmp) => {
+      receivedBitmap = bmp;
+    }
+  );
+
+  let closedAfterReject = false;
+  const mockFrameFail = {
+    close() {
+      closedAfterReject = true;
+    },
+  };
+  const failRes = await transferVideoFrameToBitmap(
+    mockFrameFail,
+    async () => {
+      await new Promise((r) => setTimeout(r, 5));
+      throw new Error('decode failed');
+    },
+    () => {}
+  );
+
+  check(
+    ok === true &&
+      !closedDuringRead &&
+      closedAfterSuccess &&
+      receivedBitmap === 'bitmap-ok' &&
+      failRes === false &&
+      closedAfterReject,
+    'VideoFrame Async Bitmap Close',
+    'Awaits createImageBitmap(frame) before closing frame in .finally() on both resolve and reject'
   );
 }
 

@@ -122,6 +122,7 @@ export interface FleetHostRef {
   diskUsage?: string;
   tags?: string[];
   authToken?: string;
+  tlsFingerprint?: string;
 }
 
 export interface PerHostExecutionResult {
@@ -787,6 +788,7 @@ export class AiCompanionService {
   private hostTokenCache = new Map<string, string>();
   private storeCache: MtimeCacheEntry<PersistedAiStore> | null = null;
   private memoryCache: MtimeCacheEntry<Record<string, HostAiMemoryRecord>> | null = null;
+  private memoryWriteQueue: Promise<unknown> = Promise.resolve();
   private groupsCache: MtimeCacheEntry<HostGroup[]> | null = null;
   private routinesCache: MtimeCacheEntry<AiRoutine[]> | null = null;
 
@@ -1063,7 +1065,7 @@ export class AiCompanionService {
         if (!lanCheck.valid) return { ok: false, error: lanCheck.error };
         validatedEndpoint = lanCheck.normalized;
       } else if (provider !== 'host_relay') {
-        const check = await this.deps.validateExternalHttpUrl(rawUrl, { allowLoopback: false });
+        const check = await this.deps.validateExternalHttpUrl(rawUrl, { requireHttps: true, allowLoopback: false });
         if (!check.valid) return { ok: false, error: check.error };
         validatedEndpoint = check.normalized;
       }
@@ -1256,9 +1258,9 @@ export class AiCompanionService {
   async testModel(modelId: string): Promise<{ ok: boolean; latencyMs: number; status?: string; error?: string }> {
     const start = performance.now();
     const allModels = this.getAllModels();
-    const model = allModels.find((m) => m.id === modelId) || allModels[0];
+    const model = allModels.find((m) => m.id === modelId);
     if (!model) {
-      return { ok: false, latencyMs: 1, error: 'Model not found' };
+      return { ok: false, latencyMs: 1, error: `Unknown or unsupported AI model: "${modelId}"` };
     }
     try {
       if (model.provider === 'gemini') {
@@ -1331,7 +1333,7 @@ export class AiCompanionService {
         const lanCheck = isPrivateLanOrLoopbackUrl(probeUrl);
         if (!lanCheck.valid) return { ok: false, latencyMs: 1, error: lanCheck.error };
       } else {
-        const extCheck = await this.deps.validateExternalHttpUrl(probeUrl, { allowLoopback: false });
+        const extCheck = await this.deps.validateExternalHttpUrl(probeUrl, { requireHttps: true, allowLoopback: false });
         if (!extCheck.valid) return { ok: false, latencyMs: 1, error: extCheck.error };
       }
       const resp = await fetch(probeUrl, {
@@ -1422,10 +1424,43 @@ export class AiCompanionService {
       : { defaults: {}, aliases: {}, persistent: [], session: [], updatedAt: 0 };
   }
 
+  private runMemoryMutex<T>(fn: () => Promise<T> | T): Promise<T> {
+    const run = this.memoryWriteQueue.then(() => fn());
+    this.memoryWriteQueue = run.catch(() => {});
+    return run;
+  }
+
+  private mutateHostMemorySerialized(
+    hostId: string,
+    mutator: (current: HostAiMemoryRecord) => HostAiMemoryRecord | void
+  ): Promise<HostAiMemoryRecord> {
+    if (!isSafeObjectKey(hostId)) {
+      return Promise.resolve({ defaults: {}, aliases: {}, persistent: [], session: [], updatedAt: 0 });
+    }
+    return this.runMemoryMutex(() => {
+      // Force fresh read inside mutex to prevent mtime/size-collision stale cache reads
+      this.memoryCache = null;
+      const all = this.readAllMemory();
+      const current: HostAiMemoryRecord = Object.prototype.hasOwnProperty.call(all, hostId)
+        ? all[hostId]
+        : { defaults: {}, aliases: {}, persistent: [], session: [], updatedAt: 0 };
+      const maybeReplacement = mutator(current);
+      const nextRaw = maybeReplacement ?? current;
+      const clean = this.normalizeMemoryRecord({ ...nextRaw, updatedAt: nextRaw.updatedAt || Date.now() });
+      clean.updatedAt = Date.now();
+      all[hostId] = clean;
+      writeJsonAtomic(this.memoryFile, all);
+      const stamp = statFileStamp(this.memoryFile);
+      this.memoryCache = { ...stamp, data: structuredClone(all) };
+      return clean;
+    });
+  }
+
   saveHostMemoryLocal(hostId: string, record: HostAiMemoryRecord): HostAiMemoryRecord {
     if (!isSafeObjectKey(hostId)) {
       return { defaults: {}, aliases: {}, persistent: [], session: [], updatedAt: 0 };
     }
+    this.memoryCache = null;
     const all = this.readAllMemory();
     const clean = this.normalizeMemoryRecord({ ...record, updatedAt: record.updatedAt || Date.now() });
     clean.updatedAt = Date.now();
@@ -1456,44 +1491,42 @@ export class AiCompanionService {
         syncError: 'Invalid hostId',
       };
     }
-    const current = this.getHostMemory(hostId);
     const op = patch.op || 'merge';
-
-    if (op === 'set_default' && patch.category && patch.app) {
-      const catKey = patch.category.trim().toLowerCase();
-      if (isSafeObjectKey(catKey)) {
-        current.defaults[catKey] = { ...patch.app, category: catKey };
-      }
-    } else if (op === 'clear_default' && patch.category) {
-      const catKey = patch.category.trim().toLowerCase();
-      if (isSafeObjectKey(catKey)) {
-        delete current.defaults[catKey];
-      }
-    } else if (op === 'add_fact' && patch.fact?.trim()) {
-      const text = patch.fact.trim();
-      if (!current.persistent.some((f) => f.toLowerCase() === text.toLowerCase())) {
-        current.persistent = [...current.persistent, text].slice(0, 200);
-      }
-    } else if (op === 'remove_fact' && patch.fact?.trim()) {
-      const needle = patch.fact.trim().toLowerCase();
-      current.persistent = current.persistent.filter((f) => !f.toLowerCase().includes(needle));
-    } else if (op === 'set_facts' && Array.isArray(patch.facts)) {
-      current.persistent = patch.facts.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 200);
-    } else if (op === 'set_session' && Array.isArray(patch.session)) {
-      current.session = patch.session.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 100);
-    } else {
-      if (patch.defaults && typeof patch.defaults === 'object') {
-        current.defaults = { ...current.defaults, ...this.sanitizeAppMap(patch.defaults) };
-      }
-      if (Array.isArray(patch.facts)) {
+    const saved = await this.mutateHostMemorySerialized(hostId, (current) => {
+      if (op === 'set_default' && patch.category && patch.app) {
+        const catKey = patch.category.trim().toLowerCase();
+        if (isSafeObjectKey(catKey)) {
+          current.defaults[catKey] = { ...patch.app, category: catKey };
+        }
+      } else if (op === 'clear_default' && patch.category) {
+        const catKey = patch.category.trim().toLowerCase();
+        if (isSafeObjectKey(catKey)) {
+          delete current.defaults[catKey];
+        }
+      } else if (op === 'add_fact' && patch.fact?.trim()) {
+        const text = patch.fact.trim();
+        if (!current.persistent.some((f) => f.toLowerCase() === text.toLowerCase())) {
+          current.persistent = [...current.persistent, text].slice(0, 200);
+        }
+      } else if (op === 'remove_fact' && patch.fact?.trim()) {
+        const needle = patch.fact.trim().toLowerCase();
+        current.persistent = current.persistent.filter((f) => !f.toLowerCase().includes(needle));
+      } else if (op === 'set_facts' && Array.isArray(patch.facts)) {
         current.persistent = patch.facts.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 200);
-      }
-      if (Array.isArray(patch.session)) {
+      } else if (op === 'set_session' && Array.isArray(patch.session)) {
         current.session = patch.session.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 100);
+      } else {
+        if (patch.defaults && typeof patch.defaults === 'object') {
+          current.defaults = { ...current.defaults, ...this.sanitizeAppMap(patch.defaults) };
+        }
+        if (Array.isArray(patch.facts)) {
+          current.persistent = patch.facts.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 200);
+        }
+        if (Array.isArray(patch.session)) {
+          current.session = patch.session.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 100);
+        }
       }
-    }
-
-    const saved = this.saveHostMemoryLocal(hostId, current);
+    });
     let syncedToHost = false;
     let syncError: string | undefined;
 
@@ -1530,31 +1563,32 @@ export class AiCompanionService {
 
   async syncHostMemoryFromAgent(host: FleetHostRef, includeApps = true): Promise<{ ok: boolean; memory: HostAiMemoryRecord; apps?: AppRef[]; error?: string }> {
     const rpc = await this.dispatchAiControl(host, { action: 'memory_get', include_apps: includeApps }, 4500);
-    // Re-read fresh local state AFTER async network RPC to avoid clobbering concurrent edits
-    const local = this.getHostMemory(host.id);
     if (!rpc.ok || !rpc.memory) {
+      const local = this.getHostMemory(host.id);
       return { ok: false, memory: local, apps: local.discoveredApps, error: rpc.error };
     }
     const remote = this.normalizeMemoryRecord(rpc.memory);
-    // Merge: keep non-conflicting defaults & facts from both, preferring newer timestamp on conflict
-    const mergedDefaults: Record<string, AppRef> =
-      remote.updatedAt >= local.updatedAt
-        ? { ...local.defaults, ...remote.defaults }
-        : { ...remote.defaults, ...local.defaults };
-    const mergedFacts = Array.from(new Set([...local.persistent, ...remote.persistent])).slice(0, 200);
-    const mergedSession = remote.session.length > 0 ? remote.session : local.session;
-    const apps: AppRef[] | undefined = Array.isArray(rpc.apps) ? rpc.apps : local.discoveredApps;
-
-    const merged = this.saveHostMemoryLocal(host.id, {
-      defaults: mergedDefaults,
-      aliases: { ...local.aliases, ...remote.aliases },
-      persistent: mergedFacts,
-      session: mergedSession,
-      discoveredApps: apps,
-      updatedAt: Math.max(local.updatedAt, remote.updatedAt, Date.now()),
+    let mergedApps: AppRef[] | undefined;
+    const merged = await this.mutateHostMemorySerialized(host.id, (local) => {
+      // Merge inside mutex: keep non-conflicting defaults & facts from both, preferring newer timestamp on conflict
+      const mergedDefaults: Record<string, AppRef> =
+        remote.updatedAt >= local.updatedAt
+          ? { ...local.defaults, ...remote.defaults }
+          : { ...remote.defaults, ...local.defaults };
+      const mergedFacts = Array.from(new Set([...local.persistent, ...remote.persistent])).slice(0, 200);
+      const mergedSession = remote.session.length > 0 ? remote.session : local.session;
+      mergedApps = Array.isArray(rpc.apps) ? rpc.apps : local.discoveredApps;
+      return {
+        defaults: mergedDefaults,
+        aliases: { ...local.aliases, ...remote.aliases },
+        persistent: mergedFacts,
+        session: mergedSession,
+        discoveredApps: mergedApps,
+        updatedAt: Math.max(local.updatedAt, remote.updatedAt, Date.now()),
+      };
     });
 
-    return { ok: true, memory: merged, apps };
+    return { ok: true, memory: merged, apps: mergedApps };
   }
 
   // -------------------------------------------------------------------
@@ -1691,6 +1725,7 @@ export class AiCompanionService {
       targetHost: host.ip,
       port: host.port || 8765,
       secret,
+      tlsFingerprint: host.tlsFingerprint,
       timeoutMs,
       probeTimeoutMs: 600,
       closeReason: 'OP_AI_CONTROL complete',
@@ -1755,6 +1790,7 @@ export class AiCompanionService {
       targetHost: host.ip,
       port: host.port || 8765,
       secret,
+      tlsFingerprint: host.tlsFingerprint,
       timeoutMs,
       probeTimeoutMs: 600,
       closeReason: 'OP_LLM_STREAM complete',
@@ -1854,8 +1890,10 @@ export class AiCompanionService {
           isSelfHosted: true,
           endpointUrl: store.providers.ollama?.endpointUrl || DEFAULT_OLLAMA_BASE,
         };
+      } else if (!params.modelId || !params.modelId.trim()) {
+        resolvedModel = allModels.find((m) => m.id === store.activeModelId) || DEFAULT_BUILTIN_MODELS[0];
       } else {
-        resolvedModel = DEFAULT_BUILTIN_MODELS[0];
+        throw new Error(`Unknown or unsupported AI model ID: "${params.modelId}"`);
       }
     }
     const model: AiModelEntry = resolvedModel;
@@ -2020,7 +2058,7 @@ export class AiCompanionService {
       if (!lanCheck.valid) throw new Error(lanCheck.error);
       normalizedUrl = lanCheck.normalized!;
     } else {
-      const extCheck = await this.deps.validateExternalHttpUrl(endpointUrl, { allowLoopback: false });
+      const extCheck = await this.deps.validateExternalHttpUrl(endpointUrl, { requireHttps: true, allowLoopback: false });
       if (!extCheck.valid) throw new Error(extCheck.error);
       normalizedUrl = extCheck.normalized!;
     }
@@ -2288,16 +2326,18 @@ Rules:
 
   parseToolCalls(text: string): Array<{ tool: string; args: Record<string, any> }> {
     const calls: Array<{ tool: string; args: Record<string, any> }> = [];
-    // Match [TOOL:{...}] supporting nested braces cleanly via scanner
-    const marker = '[TOOL:';
+    // Match [TOOL:{...}] case-insensitively supporting nested braces cleanly via scanner
+    const markerRe = /\[tool\s*:/gi;
     let pos = 0;
     while (pos < text.length) {
-      const idx = text.indexOf(marker, pos);
-      if (idx < 0) break;
-      const jsonStart = text.indexOf('{', idx + marker.length);
+      markerRe.lastIndex = pos;
+      const m = markerRe.exec(text);
+      if (!m) break;
+      const markerEnd = m.index + m[0].length;
+      const jsonStart = text.indexOf('{', markerEnd);
       if (jsonStart < 0) break;
-      if (text.slice(idx + marker.length, jsonStart).trim() !== '') {
-        pos = idx + marker.length;
+      if (text.slice(markerEnd, jsonStart).trim() !== '') {
+        pos = markerEnd;
         continue;
       }
       const endIdx = this.scanBalancedJsonEnd(text, jsonStart);
@@ -2323,26 +2363,28 @@ Rules:
   }
 
   stripToolTags(text: string): string {
-    const marker = '[TOOL:';
-    const upper = text.toUpperCase();
+    const markerRe = /\[tool\s*:/gi;
     let out = '';
     let pos = 0;
     while (pos < text.length) {
-      const idx = upper.indexOf(marker, pos);
-      if (idx < 0) {
+      markerRe.lastIndex = pos;
+      const m = markerRe.exec(text);
+      if (!m) {
         out += text.slice(pos);
         break;
       }
-      const jsonStart = text.indexOf('{', idx + marker.length);
-      if (jsonStart < 0 || text.slice(idx + marker.length, jsonStart).trim() !== '') {
-        out += text.slice(pos, idx + marker.length);
-        pos = idx + marker.length;
+      const idx = m.index;
+      const markerEnd = idx + m[0].length;
+      const jsonStart = text.indexOf('{', markerEnd);
+      if (jsonStart < 0 || text.slice(markerEnd, jsonStart).trim() !== '') {
+        out += text.slice(pos, markerEnd);
+        pos = markerEnd;
         continue;
       }
       const endIdx = this.scanBalancedJsonEnd(text, jsonStart);
       if (endIdx < 0) {
-        out += text.slice(pos, idx + marker.length);
-        pos = idx + marker.length;
+        out += text.slice(pos, markerEnd);
+        pos = markerEnd;
         continue;
       }
       let closeEnd = endIdx + 1;
@@ -2663,12 +2705,12 @@ Rules:
             return { hostId: host.id, hostName: host.name, hostIp: host.ip, status: 'error', summary: rpc.error || 'App scan failed', durationMs: Date.now() - t0 };
           }
           const apps: AppRef[] = Array.isArray(rpc.apps) ? rpc.apps : [];
-          const mem = this.getHostMemory(host.id);
-          mem.discoveredApps = apps;
-          if (rpc.defaults && typeof rpc.defaults === 'object') {
-            mem.defaults = { ...mem.defaults, ...this.sanitizeAppMap(rpc.defaults) };
-          }
-          this.saveHostMemoryLocal(host.id, mem);
+          await this.mutateHostMemorySerialized(host.id, (mem) => {
+            mem.discoveredApps = apps;
+            if (rpc.defaults && typeof rpc.defaults === 'object') {
+              mem.defaults = { ...mem.defaults, ...this.sanitizeAppMap(rpc.defaults) };
+            }
+          });
           return {
             hostId: host.id,
             hostName: host.name,

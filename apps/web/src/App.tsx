@@ -291,7 +291,6 @@ export default function App() {
         agent.setWsUrl(wsUri);
         if (pairToken) {
           saveAuthToken(pairToken, wsUri);
-          saveAuthToken(pairToken);
           agent.connect(wsUri);
           fetch('/api/auth/session', {
             method: 'POST',

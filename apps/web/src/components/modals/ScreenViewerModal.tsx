@@ -559,6 +559,7 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
 
       const cleanReply = String(data.reply || '')
         .replace(/```pc_action[\s\S]*?```/gi, '')
+        .replace(/\[ACTION:[^\]]*\]/gi, '')
         .replace(/\*\*/g, '')
         .trim();
 
@@ -963,7 +964,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
         transferredCanvases.add(canvasEl);
         usingOffscreenRef.current = true;
         onAttachOffscreenCanvasRef.current(offscreen);
-        onRefreshFrameRef.current?.(undefined, true);
 
         const unsubFirst = subscribeFirstFrameReady(({ width, height }) => {
           if (cancelled) return;

@@ -147,7 +147,6 @@ export const WsConfigModal: React.FC<WsConfigModalProps> = ({
       if (token) {
         setAuthToken(token);
         saveAuthToken(token, cleanUrl);
-        saveAuthToken(token);
         setWsUrl(cleanUrl);
         setPairingPin('');
         setPinStatusMsg({
@@ -186,7 +185,6 @@ export const WsConfigModal: React.FC<WsConfigModalProps> = ({
     setUrlError(null);
     triggerHapticFeedback('medium');
     saveAuthToken(authToken, cleanUrl);
-    saveAuthToken(authToken);
     setWsUrl(cleanUrl);
     setLocalConnecting(true);
     connectFn(cleanUrl);
@@ -207,7 +205,6 @@ export const WsConfigModal: React.FC<WsConfigModalProps> = ({
   const handleSaveTokenOnly = () => {
     triggerHapticFeedback('light');
     saveAuthToken(authToken, inputUrl.trim());
-    saveAuthToken(authToken);
     setTokenSavedBadge(true);
     if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
     feedbackTimerRef.current = window.setTimeout(() => {
