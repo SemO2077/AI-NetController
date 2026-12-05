@@ -11,7 +11,7 @@ numpy>=2.5.4
 PyTurboJPEG>=2.6.1
 
 # Cryptographic Engine Acceleration (RFC 7748 / RFC 8439)
-cryptography>=50.0.2
+cryptography>=51.0.0
 
 # System Tray & Hardware Telemetry
 pystray>=0.19.5
