@@ -87,6 +87,8 @@ export interface ScreenViewerModalProps {
   onCaptureOffscreenSnapshot?: (quality?: number) => Promise<ArrayBuffer | null>;
 }
 
+const transferredCanvases = new WeakSet<HTMLCanvasElement>();
+
 const QUALITY_PRESETS: Record<StreamQualityPreset, { label: string; maxW: number; maxH: number; q: number }> = {
   '4k': { label: '4K', maxW: 3840, maxH: 2160, q: 90 },
   '1440p': { label: '1440p', maxW: 2560, maxH: 1440, q: 88 },
@@ -952,10 +954,16 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       Boolean(onAttachOffscreenCanvasRef.current);
 
     if (canOffscreen && canvasEl && onAttachOffscreenCanvasRef.current) {
+      if (transferredCanvases.has(canvasEl)) {
+        setCanvasEpoch((c) => c + 1);
+        return;
+      }
       try {
         const offscreen = canvasEl.transferControlToOffscreen();
+        transferredCanvases.add(canvasEl);
         usingOffscreenRef.current = true;
         onAttachOffscreenCanvasRef.current(offscreen);
+        onRefreshFrameRef.current?.(undefined, true);
 
         const unsubFirst = subscribeFirstFrameReady(({ width, height }) => {
           if (cancelled) return;
@@ -985,18 +993,30 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
           }
         });
 
+        const unsubStats = subscribeStreamStats((stats) => {
+          if (cancelled) return;
+          if (!hasFrameRef.current && stats.presentedFps > 0 && stats.width > 0) {
+            hasFrameRef.current = true;
+            setHasFrame(true);
+            setStreamTimedOut(false);
+          }
+        });
+
         return () => {
           cancelled = true;
           usingOffscreenRef.current = false;
           setScreenViewerActive(false);
           unsubFirst();
           unsubDims();
+          unsubStats();
           onDetachOffscreenCanvasRef.current?.();
-          // Fresh DOM <canvas> on next open since transferControlToOffscreen() can only run once per element
-          setCanvasEpoch((c) => c + 1);
         };
       } catch {
         usingOffscreenRef.current = false;
+        if (transferredCanvases.has(canvasEl)) {
+          setCanvasEpoch((c) => c + 1);
+          return;
+        }
       }
     }
 
@@ -1261,7 +1281,7 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       pendingTilesQueueRef.current.length = 0;
       decodingRef.current = false;
     };
-  }, [isOpen, device?.id, isDeviceOnline, isWsReady]);
+  }, [isOpen, device?.id, isDeviceOnline, isWsReady, canvasEpoch]);
 
   // Reset transient AI proposals, in-flight requests & context menu when switching target host or closing
   useEffect(() => {
@@ -1372,6 +1392,27 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       onSendInputOpcodeRef.current?.(0x0a, { stream_enabled: false });
     };
   }, [isOpen, device?.id, isDeviceOnline, isWsReady]);
+
+  // Immediate renegotiation when H.264 runtime fallback disables H.264 during an active stream
+  const prevH264SupportedRef = useRef<boolean>(codecCaps.h264Supported);
+  useEffect(() => {
+    const wasSupported = prevH264SupportedRef.current;
+    prevH264SupportedRef.current = codecCaps.h264Supported;
+    if (
+      wasSupported &&
+      !codecCaps.h264Supported &&
+      isOpen &&
+      device &&
+      isDeviceOnline &&
+      isWsReady &&
+      !isPaused &&
+      !isTabHidden &&
+      streamWasActiveRef.current
+    ) {
+      onSendInputOpcodeRef.current?.(0x0a, buildViewportPayloadRef.current());
+      onRefreshFrameRef.current?.(undefined, true);
+    }
+  }, [codecCaps.h264Supported, isOpen, device, isDeviceOnline, isWsReady, isPaused, isTabHidden]);
 
   // Debounced renegotiation when user changes quality preset, quality mode, FPS, zoom, or display while streaming
   useEffect(() => {

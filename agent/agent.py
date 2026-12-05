@@ -1641,6 +1641,7 @@ class AdaptiveScreenPipeline:
         self._h264_encoder: Optional[Any] = None
         self._h264_lock = threading.Lock()
         self._h264_probed: Optional[bool] = None
+        self._h264_probe_started: bool = False
         self._h264_backend_name: str = ""
         self._h264_needs_idr: bool = True
         self._webp_supported: Optional[bool] = None
@@ -1671,6 +1672,40 @@ class AdaptiveScreenPipeline:
             else:
                 self._webp_supported = True
         return bool(self._webp_supported)
+
+    def start_h264_probe_async(self) -> None:
+        """Schedules a one-time non-blocking H.264 MFT probe on a background daemon thread."""
+        if (
+            self._h264_probed is not None
+            or self._h264_encoder is not None
+            or self._h264_probe_started
+        ):
+            return
+        if (
+            MediaFoundationH264Encoder is None
+            or platform.system() != "Windows"
+            or os.environ.get("AI_HEADLESS") == "1"
+            or os.environ.get("AI_DISABLE_MF_H264") == "1"
+        ):
+            self._h264_probed = False
+            return
+        self._h264_probe_started = True
+        threading.Thread(
+            target=self.is_h264_available,
+            daemon=True,
+            name="H264Probe",
+        ).start()
+
+    def is_h264_available_nonblocking(self) -> bool:
+        """Returns cached H.264 MFT availability without blocking the event loop."""
+        enc = self._h264_encoder
+        if enc is not None:
+            return bool(enc.available)
+        probed = self._h264_probed
+        if probed is not None:
+            return bool(probed)
+        self.start_h264_probe_async()
+        return False
 
     def is_h264_available(self) -> bool:
         if (
@@ -2079,27 +2114,44 @@ class AdaptiveScreenPipeline:
         return True
 
     def _capture_producer_loop(self) -> None:
-        while not self._cap_stop_event.is_set():
-            if not self._cap_active_event.is_set():
-                self._cap_active_event.wait(timeout=0.25)
-                continue
-            t0 = time.perf_counter()
+        com_inited = False
+        ole32 = None
+        if platform.system() == "Windows":
             try:
-                self._capture_once_to_slot()
-            except Exception as exc:
-                self._consecutive_grab_errors += 1
-                self._reset_local_mss()
-                now_mono = time.monotonic()
-                if (now_mono - self._last_capture_err_log) >= 15.0:
-                    self._last_capture_err_log = now_mono
-                    logger.warning("Capture producer error (self-healing): %s", exc)
-            period = 1.0 / float(max(5, min(120, self.target_fps)))
-            if self.consecutive_static > 10:
-                period = max(period, 0.04)
-            rem = period - (time.perf_counter() - t0)
-            if rem > 0.0005:
-                self._cap_wake_event.wait(timeout=rem)
-            self._cap_wake_event.clear()
+                import ctypes
+                ole32 = ctypes.windll.ole32
+                hr = ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+                com_inited = hr in (0, 1)
+            except Exception:
+                com_inited = False
+        try:
+            while not self._cap_stop_event.is_set():
+                if not self._cap_active_event.is_set():
+                    self._cap_active_event.wait(timeout=0.25)
+                    continue
+                t0 = time.perf_counter()
+                try:
+                    self._capture_once_to_slot()
+                except Exception as exc:
+                    self._consecutive_grab_errors += 1
+                    self._reset_local_mss()
+                    now_mono = time.monotonic()
+                    if (now_mono - self._last_capture_err_log) >= 15.0:
+                        self._last_capture_err_log = now_mono
+                        logger.warning("Capture producer error (self-healing): %s", exc)
+                period = 1.0 / float(max(5, min(120, self.target_fps)))
+                if self.consecutive_static > 10:
+                    period = max(period, 0.04)
+                rem = period - (time.perf_counter() - t0)
+                if rem > 0.0005:
+                    self._cap_wake_event.wait(timeout=rem)
+                self._cap_wake_event.clear()
+        finally:
+            if com_inited and ole32 is not None:
+                try:
+                    ole32.CoUninitialize()
+                except Exception:
+                    pass
 
     def set_target_resolution(self, width: int, height: int):
         """Dynamically adjusts target capture resolution matching client viewport (VIEWPORT_RESIZE)."""
@@ -2633,9 +2685,12 @@ class AdaptiveScreenPipeline:
         legacy_target: Optional[Any] = None,
         need_v2_keyframe: bool = False,
         need_h264_keyframe: bool = False,
+        need_legacy_keyframe: bool = False,
     ) -> Dict[str, Any]:
         """Captures (from triple-buffer or sync grab) and encodes heterogeneous client payloads."""
-        force_send = bool(self.force_keyframe or need_v2_keyframe or need_h264_keyframe)
+        force_send = bool(
+            self.force_keyframe or need_v2_keyframe or need_h264_keyframe or need_legacy_keyframe
+        )
         bundle: Dict[str, Any] = {
             "has_update": False,
             "is_settling": False,
@@ -2685,9 +2740,15 @@ class AdaptiveScreenPipeline:
                             self._cap_consumed_seq = meta.seq
 
             # 2. Fallback to synchronous capture when capture thread is not active / no slot yet
+            cap_thread_alive = self._cap_thread is not None and self._cap_thread.is_alive()
             if bgra_arr is None:
                 sct, monitors, idx, monitor, m_left, m_top, exp_w, exp_h = self._get_active_monitor_info()
-                dx_res = self._grab_native_dxgi(idx, m_left, m_top, exp_w, exp_h, timeout_ms=8)
+                # Preserve COM thread affinity: never spin up DXGI on ScreenEncoder thread while ScreenCapture thread is alive.
+                dx_res = (
+                    self._grab_native_dxgi(idx, m_left, m_top, exp_w, exp_h, timeout_ms=8)
+                    if not cap_thread_alive
+                    else None
+                )
                 if dx_res is not None:
                     from_dxgi = True
                     pointer_visible = dx_res.pointer_visible
@@ -2796,8 +2857,8 @@ class AdaptiveScreenPipeline:
                 )
                 composited_bgra = self._work_bgra
 
-            # A. H.264 stream encoding (motion ticks when not settling)
-            if h264_target is not None and pack_frame_envelope is not None and not is_settling:
+            # A. H.264 stream encoding (keep H.264 clients on H.264 across settling to avoid codec thrashing)
+            if h264_target is not None and pack_frame_envelope is not None:
                 h_w, h_h = self._compute_scaled_dims(
                     w_shot, h_shot, h264_target.width, h264_target.height,
                     align_16=(w_shot > h264_target.width or h_shot > h264_target.height),
@@ -2806,7 +2867,7 @@ class AdaptiveScreenPipeline:
                     h_w, h_h, h264_target.fps, h264_target.h264_bitrate_bps
                 )
                 if enc is not None:
-                    force_idr = bool(need_h264_keyframe or self._h264_needs_idr)
+                    force_idr = bool(need_h264_keyframe or self._h264_needs_idr or is_settling)
                     enc_res = enc.encode_bgra(
                         composited_bgra, force_keyframe=force_idr, timestamp_us=ts_us
                     )
@@ -2815,6 +2876,8 @@ class AdaptiveScreenPipeline:
                         if annexb_bytes:
                             self._h264_needs_idr = False
                             fflags = FRAME_FLAG_KEYFRAME if is_idr else 0
+                            if is_settling:
+                                fflags |= FRAME_FLAG_SETTLING
                             bundle["h264_payload"] = pack_frame_envelope(
                                 CODEC_H264_ANNEXB,
                                 fflags,
@@ -2833,10 +2896,9 @@ class AdaptiveScreenPipeline:
             # Determine if any v2 image / fallback clients need JPEG or WebP
             eff_img_target = v2_image_target
             if eff_img_target is None and h264_target is not None and bundle["h264_payload"] is None:
-                # Settling frame or H.264 fallback -> emit crisp JPEG/WebP envelope for H.264 peers
+                # H.264 encoder unavailable or returned None -> emit crisp JPEG/WebP fallback for H.264 peers
                 eff_img_target = h264_target
-                if is_settling:
-                    self._h264_needs_idr = True
+                self._h264_needs_idr = True
 
             cached_full_jpeg: Optional[Tuple[Tuple[int, int, int, bool], bytes]] = None
 
@@ -3017,6 +3079,7 @@ class AdaptiveScreenPipeline:
         legacy_target: Optional[Any] = None,
         need_v2_keyframe: bool = False,
         need_h264_keyframe: bool = False,
+        need_legacy_keyframe: bool = False,
     ) -> Dict[str, Any]:
         if not self.is_running:
             return {"has_update": False}
@@ -3030,6 +3093,7 @@ class AdaptiveScreenPipeline:
                 legacy_target=legacy_target,
                 need_v2_keyframe=need_v2_keyframe,
                 need_h264_keyframe=need_h264_keyframe,
+                need_legacy_keyframe=need_legacy_keyframe,
             ),
         )
 
@@ -4054,6 +4118,8 @@ class HostAgentDaemon:
         await self._start_udp_discovery()
         await self._start_mdns()
         self._start_system_tray()
+        if hasattr(self.screen_pipeline, "start_h264_probe_async"):
+            self.screen_pipeline.start_h264_probe_async()
 
         self._background_tasks.append(asyncio.create_task(self._telemetry_heartbeat_loop()))
         self._background_tasks.append(asyncio.create_task(self._screen_stream_loop()))
@@ -7501,20 +7567,25 @@ class HostAgentDaemon:
             return "dxgi"
         return "mss"
 
-    def _get_encoder_telemetry_fields(self) -> Tuple[Optional[str], str, List[str]]:
+    def _get_encoder_telemetry_fields(self, *, nonblocking: bool = False) -> Tuple[Optional[str], str, List[str]]:
         h264_enc = getattr(self.screen_pipeline, "_h264_encoder", None)
+        h264_avail = (
+            self.screen_pipeline.is_h264_available_nonblocking()
+            if nonblocking and hasattr(self.screen_pipeline, "is_h264_available_nonblocking")
+            else self.screen_pipeline.is_h264_available()
+        )
         hw_name: Optional[str] = None
         if h264_enc is not None:
             hw_name = getattr(h264_enc, "backend_name", None) or getattr(h264_enc, "encoder_name", None) or "media_foundation"
-        elif self.screen_pipeline.is_h264_available():
-            hw_name = "media_foundation"
+        elif h264_avail:
+            hw_name = getattr(self.screen_pipeline, "_h264_backend_name", "") or "media_foundation"
         codecs: List[str] = []
-        if self.screen_pipeline.is_h264_available():
+        if h264_avail:
             codecs.append("h264")
         if self.screen_pipeline.is_webp_supported():
             codecs.append("webp")
         codecs.append("jpeg")
-        active_codec = "h264" if (h264_enc is not None and self.screen_pipeline.is_h264_available()) else "jpeg"
+        active_codec = "h264" if (h264_enc is not None and h264_avail) else "jpeg"
         return hw_name, active_codec, codecs
 
     def _enqueue_client_frame(
@@ -7914,7 +7985,11 @@ class HostAgentDaemon:
                     if hasattr(self.screen_pipeline, "start_capture_thread"):
                         self.screen_pipeline.start_capture_thread()
 
-                    h264_avail = self.screen_pipeline.is_h264_available()
+                    h264_avail = (
+                        self.screen_pipeline.is_h264_available_nonblocking()
+                        if hasattr(self.screen_pipeline, "is_h264_available_nonblocking")
+                        else self.screen_pipeline.is_h264_available()
+                    )
                     webp_avail = self.screen_pipeline.is_webp_supported()
                     h264_clients: List[WebSocketServerProtocol] = []
                     v2_img_clients: List[WebSocketServerProtocol] = []
@@ -7974,6 +8049,7 @@ class HostAgentDaemon:
 
                     need_h264_kf = any(c in self._clients_need_keyframe for c in h264_clients)
                     need_v2_kf = any(c in self._clients_need_keyframe for c in v2_img_clients)
+                    need_legacy_kf = any(c in self._clients_need_keyframe for c in legacy_clients)
 
                     bundle = await self.screen_pipeline.get_next_frame_bundle(
                         h264_target=h264_target,
@@ -7981,6 +8057,7 @@ class HostAgentDaemon:
                         legacy_target=legacy_target,
                         need_h264_keyframe=need_h264_kf,
                         need_v2_keyframe=need_v2_kf,
+                        need_legacy_keyframe=need_legacy_kf,
                     )
                     now_mono = time.monotonic()
                     if bundle.get("has_update"):
@@ -8236,17 +8313,7 @@ class HostAgentDaemon:
                     ram_total_gb = 0.0
                     disk_pct = 0.0
                 cap_backend = self._get_capture_backend_label()
-                if self.screen_pipeline.is_running and self.screen_pipeline._h264_probed is None:
-                    try:
-                        loop = asyncio.get_running_loop()
-                        hw_enc_name, active_codec, codecs = await loop.run_in_executor(
-                            self.screen_pipeline.executor,
-                            self._get_encoder_telemetry_fields,
-                        )
-                    except RuntimeError:
-                        hw_enc_name, active_codec, codecs = self._get_encoder_telemetry_fields()
-                else:
-                    hw_enc_name, active_codec, codecs = self._get_encoder_telemetry_fields()
+                hw_enc_name, active_codec, codecs = self._get_encoder_telemetry_fields(nonblocking=True)
                 jpeg_enc = "turbojpeg" if self.screen_pipeline.turbo is not None else "pillow"
                 workstation_locked = bool(self._lock_check_cache[1])
                 telemetry = {

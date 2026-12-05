@@ -33,6 +33,7 @@ import {
   PacketReassembler,
 } from '../utils/binaryFramer.ts';
 import { computeContainedScreenRect } from '../utils/viewportScale.ts';
+import { extractAvcCodecFromAnnexB } from '../utils/h264AnnexB.ts';
 
 let total = 0;
 let passed = 0;
@@ -444,6 +445,27 @@ console.log('================================================================\n'
       Math.abs(rectPortrait.width - 608) <= 2,
     'Adaptive Source Aspect Fit',
     `Fitted 21:9 (${rect219.width}x${rect219.height}) and 9:16 portrait (${rectPortrait.width}x${rectPortrait.height}) inside 1920x1080 stage`
+  );
+}
+
+// 6. H.264 Annex-B SPS -> avc1.PPCCLL codec string extraction
+{
+  const qsvSps = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x27, 0x42, 0x40, 0x20, 0x95]);
+  const nvencSps3 = new Uint8Array([0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1f, 0x8b]);
+  const highAfterAud = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, 0x09, 0x10,
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xac,
+  ]);
+  const nonSpsOnly = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22, 0x33]);
+
+  const c1 = extractAvcCodecFromAnnexB(qsvSps);
+  const c2 = extractAvcCodecFromAnnexB(nvencSps3);
+  const c3 = extractAvcCodecFromAnnexB(highAfterAud);
+  const c4 = extractAvcCodecFromAnnexB(nonSpsOnly);
+  check(
+    c1 === 'avc1.424020' && c2 === 'avc1.42C01F' && c3 === 'avc1.640028' && c4 === null,
+    'H.264 Annex-B SPS Codec Extraction',
+    `Extracted QSV=${c1}, NVENC(3B)=${c2}, High(after AUD)=${c3}, non-SPS=${c4}`
   );
 }
 

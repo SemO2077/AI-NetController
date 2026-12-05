@@ -445,6 +445,55 @@ class TestHostStreamingUpgrade(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(fake_guard.acquire_global.call_count, 1)
         self.assertEqual(fake_guard.acquire_global.call_count, fake_guard.release_global.call_count)
 
+    def test_10_h264_settling_stays_h264_and_legacy_keyframe_forced(self):
+        p = self.daemon.screen_pipeline
+        p.set_target_resolution(640, 360)
+        p.set_quality(80)
+
+        base = _make_bgra(640, 360, fill=(25, 55, 85))
+        fake_sct = MagicMock()
+        fake_sct.monitors = [{"left": 0, "top": 0, "width": 640, "height": 360}]
+        fake_sct.grab.side_effect = lambda _m: _make_shot(base)
+        p._local.sct = fake_sct
+
+        fake_h264 = MagicMock()
+        fake_h264.width = 640
+        fake_h264.height = 360
+        fake_h264.bitrate_bps = 6_000_000
+        fake_h264.encode_bgra.return_value = (b"\x00\x00\x00\x01\x67SPS\x00\x00\x00\x01\x65IDR", True)
+        p._h264_encoder = fake_h264
+        p._h264_disabled = False
+
+        h264_t = EffectiveStreamTarget(640, 360, 80, 60, False, CODEC_H264_ANNEXB, True, False, 1, 6_000_000)
+        leg_t = EffectiveStreamTarget(640, 360, 80, 60, False, CODEC_JPEG, False, False, 1, 6_000_000)
+
+        with patch.object(p, "is_h264_available", return_value=True), \
+             patch.object(p.cursor_compositor, "get_monitor_cursor", return_value=None):
+            # Initial keyframe
+            b1 = p._grab_and_encode_bundle_sync(
+                h264_target=h264_t, need_h264_keyframe=True,
+            )
+            self.assertIsNotNone(b1["h264_payload"])
+            self.assertFalse(b1["is_settling"])
+
+            # Settling frame (identical pixels): MUST keep encoding H.264 IDR, never thrash to JPEG
+            b2 = p._grab_and_encode_bundle_sync(
+                h264_target=h264_t, need_h264_keyframe=False,
+            )
+            self.assertTrue(b2["is_settling"])
+            self.assertIsNotNone(b2["h264_payload"])
+            self.assertIsNone(b2["v2_full_payload"])
+            env2, _ = unpack_frame_envelope(b2["h264_payload"])
+            self.assertEqual(env2.codec_id, CODEC_H264_ANNEXB)
+            self.assertTrue(env2.frame_flags & FRAME_FLAG_SETTLING)
+
+            # Subsequent static frame with legacy client joining (need_legacy_keyframe=True) MUST emit legacy JPEG
+            b3 = p._grab_and_encode_bundle_sync(
+                legacy_target=leg_t, need_legacy_keyframe=True,
+            )
+            self.assertTrue(b3["has_update"])
+            self.assertIsNotNone(b3["legacy_jpeg"])
+
 
 if __name__ == "__main__":
     unittest.main()

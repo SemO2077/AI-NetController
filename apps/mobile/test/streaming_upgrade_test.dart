@@ -830,5 +830,33 @@ void main() {
       await tester.pump();
       expect(tester.takeException(), isNull);
     });
+
+    test('H264FeedResult parses structured map, legacy bool, and null responses safely', () {
+      final okRendered = H264FeedResult.fromPlatformResponse(<String, Object>{
+        'ok': true,
+        'rendered': true,
+      });
+      expect(okRendered.ok, isTrue);
+      expect(okRendered.rendered, isTrue);
+
+      final okNotRendered = H264FeedResult.fromPlatformResponse(<String, Object>{
+        'ok': true,
+        'rendered': false,
+      });
+      expect(okNotRendered.ok, isTrue);
+      expect(okNotRendered.rendered, isFalse);
+
+      final legacyTrue = H264FeedResult.fromPlatformResponse(true);
+      expect(legacyTrue.ok, isTrue);
+      expect(legacyTrue.rendered, isTrue);
+
+      final legacyFalse = H264FeedResult.fromPlatformResponse(false);
+      expect(legacyFalse.ok, isFalse);
+      expect(legacyFalse.rendered, isFalse);
+
+      final invalid = H264FeedResult.fromPlatformResponse(null);
+      expect(invalid.ok, isFalse);
+      expect(invalid.rendered, isFalse);
+    });
   });
 }

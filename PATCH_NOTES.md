@@ -34,6 +34,18 @@
   - Added `PacketReassembler`, 12B `OP_FRAME_ACK` (`!IIHH`), worker `OffscreenCanvas` rendering (`desynchronized: true`, `imageSmoothingQuality = 'high'`) + dirty-rect compositing, `[SecureContext]` `WebCodecs VideoDecoder` H.264 support (auto-falling back on plain HTTP LAN), `4K/1440p/1080p` + `Sharp Text (4:4:4)` + `120 FPS` presets, 60 Hz binary mouse moves, isolated HUD memoization, stall watchdog, and `wss://` TLS support in `agentRpc.ts`.
   - Added backwards-compatible Protocol v2 negotiation (`OP_VIEWPORT_RESIZE` `0x0A`, `OP_TELEMETRY.stream_caps`, and 18B `FLAG_FRAME_META` `0x10` frame envelopes).
 
+### 4. Streaming Black-Screen & Pipeline Reliability Fixes
+- **Windows Host Agent (`agent/dxgi_capture.py`, `agent/hw_video_encoder.py`, `agent/agent.py`)**:
+  - Rejected initial `LastPresentTime == 0` / all-black uninitialized DXGI Desktop Duplication frames until DWM presents valid pixels (falling back seamlessly to `mss` for instant initial keyframes).
+  - Enforced COM `COINIT_MULTITHREADED` initialization inside the `ScreenCapture` thread and preserved single-thread DXGI session affinity.
+  - Set `MF_MT_DEFAULT_STRIDE` on `CLSID_VideoProcessorMFT` (`ARGB32 -> NV12`) to fix vertically flipped H.264 output, offloaded H.264 MFT startup probing so `OP_TELEMETRY` / event-loop latency never stalls, kept H.264 clients on H.264 IDR refresh across settling frames (eliminating mid-stream codec thrashing), and propagated `need_legacy_keyframe` on initial connect.
+- **Flutter Android Companion (`MainActivity.kt`, `zero_gc_video_pipeline.dart`, `viewport_stream_widget.dart`)**:
+  - Dispatched `SurfaceProducer` creation, resizing, and teardown onto the Android main thread without holding `decoderLock`.
+  - Fixed `MediaCodec` Surface frame rendering (`render = !isCodecConfig && !isEos` rather than `info.size > 0`), split Annex-B SPS/PPS NALUs into `BUFFER_FLAG_CODEC_CONFIG`, added crop-rect output sizing and non-zero `dequeueOutputBuffer` wait timeouts, exempted H.264 from UI FPS jitter drops, and gated `Texture(textureId)` activation on rendered output with automatic fallback to `ZeroGcVideoRenderer`.
+- **Web Console (`apps/web/src/utils/h264AnnexB.ts`, `networkWorker.ts`, `ScreenViewerModal.tsx`)**:
+  - Added required `avc: { format: 'annexb' }` WebCodecs `VideoDecoder` configuration, dynamic `avc1.PPCCLL` parsing from Annex-B SPS bytes, and a zero-output fallback watchdog with immediate `0x0A` renegotiation.
+  - Replaced self-resetting `OffscreenCanvas` cleanup with loop-free `WeakSet` + `canvasEpoch` element tracking, cached-frame/keyframe repaint on `ATTACH_CANVAS`, and `STREAM_STATS` `hasFrame` recovery.
+
 ---
 
 ## Release Deliverables (`v0.120.0` / `0.120.00`)

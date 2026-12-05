@@ -30,6 +30,7 @@ import {
   DirtyRectTile,
 } from '../utils/binaryFramer';
 import { WebCryptoVault, hmacSha256 } from '../utils/cryptoVault';
+import { extractAvcCodecFromAnnexB } from '../utils/h264AnnexB';
 import type { StreamCodecName } from '../types';
 
 const PING_PAYLOAD = new Uint8Array([0x50, 0x49, 0x4e, 0x47]); // "PING"
@@ -94,6 +95,7 @@ let baseImageReady = false;
 let isStreamRequested = false;
 let lastKeyframeSyncAt = 0;
 let lastFullImageBytes: Uint8Array | null = null;
+let lastFullImageMime: 'image/jpeg' | 'image/webp' = 'image/jpeg';
 
 interface QueuedImageFrame {
   seq: number;
@@ -114,6 +116,11 @@ let supportedAvcCodec: string | null = null;
 let h264FallbackTriggered = false;
 let videoDecoder: VideoDecoder | null = null;
 let videoDecoderCodecConfigured: string | null = null;
+let videoDecoderWidth = 0;
+let videoDecoderHeight = 0;
+let h264OutputCount = 0;
+let h264ChunksFedSinceOutput = 0;
+let h264FirstChunkAtMs = 0;
 let needsH264Keyframe = true;
 let syntheticH264TsCounter = 1;
 let h264ErrorTimestamps: number[] = [];
@@ -166,6 +173,11 @@ function resetVideoDecoder() {
     videoDecoder = null;
   }
   videoDecoderCodecConfigured = null;
+  videoDecoderWidth = 0;
+  videoDecoderHeight = 0;
+  h264OutputCount = 0;
+  h264ChunksFedSinceOutput = 0;
+  h264FirstChunkAtMs = 0;
   needsH264Keyframe = true;
   pendingH264Meta.clear();
 }
@@ -188,13 +200,14 @@ async function probeVideoDecoderSupport() {
     typeof VideoDecoder !== 'undefined' &&
     typeof EncodedVideoChunk !== 'undefined'
   ) {
-    const candidates = ['avc1.640028', 'avc1.42E01F'];
+    const candidates = ['avc1.424020', 'avc1.42E01F', 'avc1.42001E', 'avc1.4D401F', 'avc1.640028'];
     for (const codec of candidates) {
       try {
         const res = await VideoDecoder.isConfigSupported({
           codec,
           optimizeForLatency: true,
-        });
+          avc: { format: 'annexb' },
+        } as VideoDecoderConfig);
         if (res.supported) {
           detectedCodec = codec;
           break;
@@ -362,6 +375,7 @@ async function pumpWorkerImageDecode() {
       const exactCopy = new Uint8Array(item.fullBytes.byteLength);
       exactCopy.set(item.fullBytes);
       lastFullImageBytes = exactCopy;
+      lastFullImageMime = item.mime;
 
       const bitmap = await createImageBitmap(new Blob([exactCopy], { type: item.mime }));
       const decodeUs = Math.round((performance.now() - t0) * 1000);
@@ -500,30 +514,50 @@ function enqueueImageFrame(
   void pumpWorkerImageDecode();
 }
 
+function disableH264AndFallback() {
+  h264FallbackTriggered = true;
+  h264Supported = false;
+  supportedAvcCodec = null;
+  resetVideoDecoder();
+  self.postMessage({
+    type: 'CODEC_CAPS',
+    h264Supported: false,
+    webpSupported: true,
+    secureContext: typeof self !== 'undefined' && self.isSecureContext !== false,
+  });
+  requestKeyframeResync(true);
+}
+
 function handleH264DecoderFailure() {
   const now = performance.now();
   h264ErrorTimestamps.push(now);
   h264ErrorTimestamps = h264ErrorTimestamps.filter((ts) => now - ts < 5000);
-  resetVideoDecoder();
-  if (h264ErrorTimestamps.length >= 3) {
-    h264FallbackTriggered = true;
-    h264Supported = false;
-    supportedAvcCodec = null;
-    self.postMessage({
-      type: 'CODEC_CAPS',
-      h264Supported: false,
-      webpSupported: true,
-      secureContext: typeof self !== 'undefined' && self.isSecureContext !== false,
-    });
+  if (h264OutputCount === 0 || h264ErrorTimestamps.length >= 3) {
+    disableH264AndFallback();
+    return;
   }
+  resetVideoDecoder();
   requestKeyframeResync(true);
 }
 
-function ensureVideoDecoder(): VideoDecoder | null {
-  if (!h264Supported || !supportedAvcCodec || typeof VideoDecoder === 'undefined') {
+function ensureVideoDecoder(
+  width?: number,
+  height?: number,
+  codecOverride?: string | null
+): VideoDecoder | null {
+  const targetCodec = codecOverride || supportedAvcCodec;
+  if (!h264Supported || !targetCodec || typeof VideoDecoder === 'undefined') {
     return null;
   }
-  if (videoDecoder && videoDecoder.state === 'configured') {
+  const targetW = width && width > 0 ? width : 0;
+  const targetH = height && height > 0 ? height : 0;
+  if (
+    videoDecoder &&
+    videoDecoder.state === 'configured' &&
+    videoDecoderCodecConfigured === targetCodec &&
+    (targetW === 0 || videoDecoderWidth === targetW) &&
+    (targetH === 0 || videoDecoderHeight === targetH)
+  ) {
     return videoDecoder;
   }
   resetVideoDecoder();
@@ -531,6 +565,10 @@ function ensureVideoDecoder(): VideoDecoder | null {
     const decoder = new VideoDecoder({
       output: (frame: VideoFrame) => {
         try {
+          h264OutputCount++;
+          h264ChunksFedSinceOutput = 0;
+          h264FirstChunkAtMs = 0;
+
           const meta = pendingH264Meta.get(frame.timestamp);
           if (meta) {
             pendingH264Meta.delete(frame.timestamp);
@@ -572,12 +610,20 @@ function ensureVideoDecoder(): VideoDecoder | null {
       },
     });
 
-    decoder.configure({
-      codec: supportedAvcCodec,
+    const cfg: VideoDecoderConfig & { avc?: { format: 'annexb' | 'avc' } } = {
+      codec: targetCodec,
       optimizeForLatency: true,
-    });
+      avc: { format: 'annexb' },
+    };
+    if (targetW > 0 && targetH > 0) {
+      cfg.codedWidth = targetW;
+      cfg.codedHeight = targetH;
+    }
+    decoder.configure(cfg);
     videoDecoder = decoder;
-    videoDecoderCodecConfigured = supportedAvcCodec;
+    videoDecoderCodecConfigured = targetCodec;
+    videoDecoderWidth = targetW;
+    videoDecoderHeight = targetH;
     needsH264Keyframe = true;
     return decoder;
   } catch {
@@ -600,7 +646,22 @@ function enqueueH264Frame(seq: number, envelope: FrameEnvelope, annexBBytes: Uin
     return;
   }
 
-  const decoder = ensureVideoDecoder();
+  // Zero-output watchdog: fall back cleanly to WebP/JPEG if WebCodecs produces no frames
+  if (
+    h264OutputCount === 0 &&
+    h264ChunksFedSinceOutput > 0 &&
+    (h264ChunksFedSinceOutput >= 6 ||
+      (h264FirstChunkAtMs > 0 && performance.now() - h264FirstChunkAtMs > 1500))
+  ) {
+    droppedFramesTotal++;
+    droppedDelta++;
+    sendFrameAck(seq, 0, 0);
+    disableH264AndFallback();
+    return;
+  }
+
+  const spsCodec = isKeyframe ? extractAvcCodecFromAnnexB(annexBBytes) : null;
+  const decoder = ensureVideoDecoder(envelope.width, envelope.height, spsCodec);
   if (!decoder || !videoDecoderCodecConfigured) {
     droppedFramesTotal++;
     droppedDelta++;
@@ -631,6 +692,10 @@ function enqueueH264Frame(seq: number, envelope: FrameEnvelope, annexBBytes: Uin
       data: annexBBytes,
     });
     decoder.decode(chunk);
+    h264ChunksFedSinceOutput++;
+    if (h264FirstChunkAtMs === 0) {
+      h264FirstChunkAtMs = performance.now();
+    }
     if (isKeyframe) {
       needsH264Keyframe = false;
     }
@@ -1621,6 +1686,30 @@ self.onmessage = (event: MessageEvent) => {
         if (workerCtx) {
           workerCtx.imageSmoothingEnabled = true;
           workerCtx.imageSmoothingQuality = 'high';
+        }
+        if (lastFullImageBytes && lastFullImageBytes.byteLength > 0 && workerCtx && typeof createImageBitmap === 'function') {
+          const cachedBytes = new Uint8Array(lastFullImageBytes.byteLength);
+          cachedBytes.set(lastFullImageBytes);
+          const cachedMime = lastFullImageMime;
+          void createImageBitmap(new Blob([cachedBytes], { type: cachedMime }))
+            .then((bitmap) => {
+              if (!workerCanvas || !workerCtx) {
+                try { bitmap.close(); } catch { /* ignore */ }
+                return;
+              }
+              const w = bitmap.width;
+              const h = bitmap.height;
+              ensureWorkerCanvasSize(w, h);
+              workerCtx.drawImage(bitmap, 0, 0, w, h);
+              baseImageReady = true;
+              recordDecodeCompletion(1000, cachedMime === 'image/webp' ? 'webp' : 'jpeg', w, h);
+              try { bitmap.close(); } catch { /* ignore */ }
+            })
+            .catch(() => {});
+        }
+        if (sessionAuthenticated && vaultEstablished) {
+          isStreamRequested = true;
+          requestKeyframeResync(true);
         }
       }
       break;

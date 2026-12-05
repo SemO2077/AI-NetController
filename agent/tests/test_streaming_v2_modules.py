@@ -376,6 +376,44 @@ class TestDxgiCaptureAndDirtyRects(unittest.TestCase):
         finally:
             dup.close()
 
+    def test_dxgi_first_frame_zero_present_rejected(self):
+        import ctypes
+        from unittest.mock import patch
+        import dxgi_capture as dc
+
+        dup = DxgiDesktopDuplicator(cooldown_sec=0.2)
+        try:
+            dup._dupl = ctypes.c_void_p(0x1234)
+            dup._output_rect = (0, 0, 1280, 720)
+            dup._target_monitor_idx = 1
+            dup._has_first_frame = False
+            calls = []
+
+            def _fake_vcall(ptr, index, restype, argtypes, *args):
+                calls.append(index)
+                if index == 8:  # AcquireNextFrame
+                    # Leave info.LastPresentTime == 0, info.AccumulatedFrames == 0, set res.value
+                    res_ptr = ctypes.cast(args[2], ctypes.POINTER(ctypes.c_void_p))
+                    res_ptr[0] = 0x5678
+                    return 0
+                if index == 14:  # ReleaseFrame
+                    return 0
+                return 0
+
+            with patch.object(dc, "_com_vcall", side_effect=_fake_vcall), \
+                 patch.object(dc, "_com_release"):
+                dup._is_available = True  # only if attribute exists; ensure grab enters lock
+                # If non-Windows host lacks COM, skip gracefully
+                if not dup.is_available:
+                    self.skipTest("DXGI module requires Windows COM runtime")
+                res = dup.grab(timeout_ms=0, monitor_index=1)
+                self.assertIsNone(res)
+                self.assertFalse(dup._has_first_frame)
+                self.assertIn(14, calls)  # ReleaseFrame called cleanly
+        finally:
+            dup._dupl = None
+            dup.close()
+
     def test_live_dxgi_desktop_duplicator(self):
         if platform.system() != "Windows" or os.environ.get("AI_HEADLESS") == "1":
             self.skipTest("DXGI Desktop Duplication requires Windows interactive session")
@@ -395,6 +433,44 @@ class TestDxgiCaptureAndDirtyRects(unittest.TestCase):
             if res2 is not None and not res2.unchanged:
                 self.assertEqual(res2.frame_bgra.shape, (res.height, res.width, 4))
         finally:
+            dup.close()
+
+    def test_dxgi_first_frame_zero_present_rejected(self):
+        import ctypes
+        from unittest.mock import patch
+        import dxgi_capture as dc
+
+        dup = DxgiDesktopDuplicator(cooldown_sec=0.2)
+        try:
+            dup._dupl = ctypes.c_void_p(0x1234)
+            dup._output_rect = (0, 0, 1280, 720)
+            dup._target_monitor_idx = 1
+            dup._has_first_frame = False
+            calls = []
+
+            def _fake_vcall(ptr, index, restype, argtypes, *args):
+                calls.append(index)
+                if index == 8:  # AcquireNextFrame
+                    # Leave info.LastPresentTime == 0, info.AccumulatedFrames == 0, set res.value
+                    res_ptr = ctypes.cast(args[2], ctypes.POINTER(ctypes.c_void_p))
+                    res_ptr[0] = 0x5678
+                    return 0
+                if index == 14:  # ReleaseFrame
+                    return 0
+                return 0
+
+            with patch.object(dc, "_com_vcall", side_effect=_fake_vcall), \
+                 patch.object(dc, "_com_release"):
+                dup._is_available = True  # only if attribute exists; ensure grab enters lock
+                # If non-Windows host lacks COM, skip gracefully
+                if not dup.is_available:
+                    self.skipTest("DXGI module requires Windows COM runtime")
+                res = dup.grab(timeout_ms=0, monitor_index=1)
+                self.assertIsNone(res)
+                self.assertFalse(dup._has_first_frame)
+                self.assertIn(14, calls)  # ReleaseFrame called cleanly
+        finally:
+            dup._dupl = None
             dup.close()
 
 
@@ -488,6 +564,47 @@ class TestMediaFoundationH264(unittest.TestCase):
             self.skipTest("Media Foundation H.264 requires Windows")
         self._run_encoder_roundtrip(prefer_hardware=True)
         self._run_encoder_roundtrip(prefer_hardware=False)
+
+    def test_nv12_videoprocessor_preserves_top_down_orientation(self):
+        if platform.system() != "Windows":
+            self.skipTest("Media Foundation H.264 requires Windows")
+        import ctypes
+        from hw_video_encoder import _com_vcall, _wintypes
+
+        enc = MediaFoundationH264Encoder(width=640, height=360, fps=60, bitrate_bps=4_000_000)
+        try:
+            self.assertTrue(enc.available, f"MF H.264 encoder unavailable: {enc.last_error}")
+            bgra = np.zeros((360, 640, 4), dtype=np.uint8)
+            bgra[:180, :, :3] = 240
+            bgra[180:, :, :3] = 20
+            bgra[:, :, 3] = 255
+            with enc._lock:
+                sample = enc._convert_bgra_to_nv12_sample_locked(bgra, 0, 166667)
+                self.assertIsNotNone(sample)
+                if enc._vp_out_buf is not None:
+                    ptr = ctypes.c_void_p()
+                    cur_len = _wintypes.DWORD(0)
+                    hr = _com_vcall(
+                        enc._vp_out_buf,
+                        3,
+                        ctypes.c_long,
+                        [
+                            ctypes.POINTER(ctypes.c_void_p),
+                            ctypes.POINTER(_wintypes.DWORD),
+                            ctypes.POINTER(_wintypes.DWORD),
+                        ],
+                        ctypes.byref(ptr),
+                        None,
+                        ctypes.byref(cur_len),
+                    )
+                    self.assertEqual(hr, 0)
+                    raw = ctypes.string_at(ptr.value, cur_len.value)
+                    _com_vcall(enc._vp_out_buf, 4, ctypes.c_long, [])
+                    y_plane = np.frombuffer(raw[: 640 * 360], dtype=np.uint8).reshape((360, 640))
+                    self.assertGreater(float(y_plane[:180].mean()), float(y_plane[180:].mean()) + 100.0)
+                _com_vcall(sample, 2, ctypes.c_ulong, [])
+        finally:
+            enc.close()
 
 
 if __name__ == "__main__":

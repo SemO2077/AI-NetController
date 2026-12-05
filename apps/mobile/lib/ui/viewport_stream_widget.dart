@@ -269,6 +269,9 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   bool _hwH264Failed = false;
   bool _isPumpingH264 = false;
   bool _h264HasKeyframe = false;
+  bool _h264RenderedAtLeastOnce = false;
+  int _h264FramesFedWithoutRender = 0;
+  int _h264FirstFedAtUs = 0;
   int _lastArrivalUs = 0;
   double _emaDecodeMs = 0.0;
   double _emaDecryptMs = 0.0;
@@ -978,7 +981,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       final cfg = ThermalGovernor.instance.currentConfig;
       final int effectiveFps = _effectiveTargetFps(cfg);
       final int nowUs = _fpsGateClock.elapsedMicroseconds;
-      if (effectiveFps < 120) {
+      if (effectiveFps < 120 && frame.codec != FrameCodec.h264AnnexB) {
         final int minIntervalUs = (1000000 ~/ effectiveFps).clamp(1000, 1000000);
         final int jitterSlackUs = (minIntervalUs * 0.80).round();
         if (_lastUiFrameUs > 0 && (nowUs - _lastUiFrameUs) < jitterSlackUs) {
@@ -1004,6 +1007,9 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
         if (_activeTextureIdNotifier.value != null) {
           _activeTextureIdNotifier.value = null;
           _h264HasKeyframe = false;
+          _h264RenderedAtLeastOnce = false;
+          _h264FramesFedWithoutRender = 0;
+          _h264FirstFedAtUs = 0;
           _h264Queue.clear();
           unawaited(_hwDecoder.release());
         }
@@ -1079,7 +1085,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
           _fallbackFromHardwareH264();
           return;
         }
-        final bool ok = await _hwDecoder.feedAnnexB(
+        final H264FeedResult feedRes = await _hwDecoder.feedAnnexB(
           bytes,
           ptsUs: env.captureTsUs > 0 ? env.captureTsUs : _fpsGateClock.elapsedMicroseconds,
           isKeyframe: env.isKeyframe,
@@ -1088,9 +1094,29 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
         );
         decodeSw.stop();
         if (!mounted) return;
-        if (!ok) {
+        if (!feedRes.ok) {
           _fallbackFromHardwareH264();
           return;
+        }
+
+        if (feedRes.rendered) {
+          _h264RenderedAtLeastOnce = true;
+          _h264FramesFedWithoutRender = 0;
+          _h264FirstFedAtUs = 0;
+          if (_activeTextureIdNotifier.value != texId) {
+            _activeTextureIdNotifier.value = texId;
+          }
+        } else if (!_h264RenderedAtLeastOnce) {
+          final int nowUs = _fpsGateClock.elapsedMicroseconds;
+          if (_h264FirstFedAtUs == 0) {
+            _h264FirstFedAtUs = nowUs;
+          }
+          _h264FramesFedWithoutRender++;
+          if (_h264FramesFedWithoutRender >= 6 ||
+              (nowUs - _h264FirstFedAtUs) > 1500000) {
+            _fallbackFromHardwareH264();
+            return;
+          }
         }
 
         final double decMs = decodeSw.elapsedMicroseconds / 1000.0;
@@ -1099,9 +1125,6 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
         _totalDroppedFrames += frame.droppedDelta;
         _fpsCount++;
 
-        if (_activeTextureIdNotifier.value != texId) {
-          _activeTextureIdNotifier.value = texId;
-        }
         final Size nextSize = Size(env.width.toDouble(), env.height.toDouble());
         if (_decodedFrameSize != nextSize) {
           setState(() => _decodedFrameSize = nextSize);
@@ -1121,6 +1144,9 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   void _fallbackFromHardwareH264() {
     _hwH264Failed = true;
     _h264HasKeyframe = false;
+    _h264RenderedAtLeastOnce = false;
+    _h264FramesFedWithoutRender = 0;
+    _h264FirstFedAtUs = 0;
     _h264Queue.clear();
     _activeTextureIdNotifier.value = null;
     unawaited(_hwDecoder.release());
@@ -1130,6 +1156,9 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
 
   void _handleReconnect() {
     _hapticLight();
+    _h264RenderedAtLeastOnce = false;
+    _h264FramesFedWithoutRender = 0;
+    _h264FirstFedAtUs = 0;
     final client = _client;
     if (client == null) {
       _connect();

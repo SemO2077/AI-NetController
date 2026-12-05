@@ -282,6 +282,7 @@ if _IS_WINDOWS:
     _MF_MT_FRAME_SIZE = _GUID.from_str("1652c33d-d6b2-4012-b834-72030849a37d")
     _MF_MT_FRAME_RATE = _GUID.from_str("c459a2e8-3d2c-4e44-b132-fee5156c7bb0")
     _MF_MT_MPEG2_PROFILE = _GUID.from_str("ad76a80b-2d5c-4e0b-b375-64e520137036")
+    _MF_MT_DEFAULT_STRIDE = _GUID.from_str("644b4e48-1e02-4516-b0eb-c01ca9d49ac6")
 
     _IID_IMFTransform = _GUID.from_str("bf94c121-5b05-4e6f-8000-ba598961414d")
     _IID_IMFMediaEventGenerator = _GUID.from_str("2cd0bd52-bcd5-4b89-b62c-eadc0c031e7d")
@@ -701,6 +702,8 @@ class MediaFoundationH264Encoder:
             _com_vcall(in_mt, 24, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.POINTER(_GUID)], ctypes.byref(_MF_MT_SUBTYPE), ctypes.byref(_MFVideoFormat_ARGB32))
             _com_vcall(in_mt, 21, ctypes.c_long, [ctypes.POINTER(_GUID), _wintypes.UINT], ctypes.byref(_MF_MT_INTERLACE_MODE), 2)
             _com_vcall(in_mt, 22, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.c_uint64], ctypes.byref(_MF_MT_FRAME_SIZE), _pack_u32_pair(src_w, src_h))
+            # MFVideoFormat_ARGB32 defaults to bottom-up BMP orientation unless positive top-down stride is specified
+            _com_vcall(in_mt, 21, ctypes.c_long, [ctypes.POINTER(_GUID), _wintypes.UINT], ctypes.byref(_MF_MT_DEFAULT_STRIDE), src_w * 4)
             hr_si = _com_vcall(vp, 15, ctypes.c_long, [_wintypes.DWORD, ctypes.c_void_p, _wintypes.DWORD], 0, in_mt, 0)
             _com_release(in_mt)
 
@@ -710,6 +713,7 @@ class MediaFoundationH264Encoder:
             _com_vcall(out_mt, 24, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.POINTER(_GUID)], ctypes.byref(_MF_MT_SUBTYPE), ctypes.byref(_MFVideoFormat_NV12))
             _com_vcall(out_mt, 21, ctypes.c_long, [ctypes.POINTER(_GUID), _wintypes.UINT], ctypes.byref(_MF_MT_INTERLACE_MODE), 2)
             _com_vcall(out_mt, 22, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.c_uint64], ctypes.byref(_MF_MT_FRAME_SIZE), _pack_u32_pair(self.width, self.height))
+            _com_vcall(out_mt, 21, ctypes.c_long, [ctypes.POINTER(_GUID), _wintypes.UINT], ctypes.byref(_MF_MT_DEFAULT_STRIDE), self.width)
             hr_so = _com_vcall(vp, 16, ctypes.c_long, [_wintypes.DWORD, ctypes.c_void_p, _wintypes.DWORD], 0, out_mt, 0)
             _com_release(out_mt)
 
@@ -849,6 +853,7 @@ class MediaFoundationH264Encoder:
                 _com_vcall(self._vp_in_buf, 6, ctypes.c_long, [_wintypes.DWORD], in_bytes)
                 _com_vcall(self._vp_in_sample, 36, ctypes.c_long, [ctypes.c_int64], pts_100ns)
                 _com_vcall(self._vp_in_sample, 38, ctypes.c_long, [ctypes.c_int64], dur_100ns)
+                _com_vcall(self._vp_out_buf, 6, ctypes.c_long, [_wintypes.DWORD], 0)
                 hr_pi = _com_vcall(
                     self._vp_mft, 24, ctypes.c_long, [_wintypes.DWORD, ctypes.c_void_p, _wintypes.DWORD], 0, self._vp_in_sample, 0
                 )

@@ -28,11 +28,15 @@ import io.flutter.plugin.common.BinaryCodec
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.UnrecoverableKeyException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -102,6 +106,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var decoderWidth: Int = 0
     private var decoderHeight: Int = 0
     private var desiredSurfaceFps: Float = 60.0f
+    @Volatile private var hasRenderedFirstFrame: Boolean = false
     private var chachaSupportedCached: Boolean? = null
     private var h264SupportedCached: Boolean? = null
 
@@ -286,7 +291,7 @@ class MainActivity : FlutterFragmentActivity() {
                         val width = call.argument<Int>("width")
                         val height = call.argument<Int>("height")
                         if (bytes == null || bytes.isEmpty()) {
-                            result.success(false)
+                            result.success(mapOf("ok" to false, "rendered" to false))
                         } else {
                             result.success(feedH264AnnexB(bytes, ptsUs, isKeyframe, width, height))
                         }
@@ -500,6 +505,32 @@ class MainActivity : FlutterFragmentActivity() {
         return ok
     }
 
+    private fun <T> runOnMainThreadSync(timeoutMs: Long = 2000L, block: () -> T): T? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return block()
+        }
+        val latch = CountDownLatch(1)
+        val resRef = AtomicReference<T?>(null)
+        val errRef = AtomicReference<Throwable?>(null)
+        mainHandler.post {
+            try {
+                resRef.set(block())
+            } catch (t: Throwable) {
+                errRef.set(t)
+            } finally {
+                latch.countDown()
+            }
+        }
+        val completed = try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        errRef.get()?.let { throw it }
+        return if (completed) resRef.get() else null
+    }
+
     private fun applySurfaceFrameRate(surface: Surface?, fps: Float) {
         if (surface == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         try {
@@ -510,36 +541,52 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun updateDecoderFrameRate(fps: Float) {
+        val clamped = fps.coerceIn(5.0f, 120.0f)
         synchronized(decoderLock) {
-            desiredSurfaceFps = fps.coerceIn(5.0f, 120.0f)
+            desiredSurfaceFps = clamped
+        }
+        mainHandler.post {
             val surface = try {
                 surfaceProducer?.surface
             } catch (_: Throwable) {
                 null
             }
-            applySurfaceFrameRate(surface, desiredSurfaceFps)
+            applySurfaceFrameRate(surface, clamped)
         }
     }
 
     private fun createOrResizeH264Decoder(width: Int, height: Int, fps: Float): Long? {
         val reg = textureRegistry ?: return null
+        val clampedFps = fps.coerceIn(5.0f, 120.0f)
+
+        var existingProd: TextureRegistry.SurfaceProducer? = null
+        var fastPathId: Long? = null
         synchronized(decoderLock) {
-            desiredSurfaceFps = fps.coerceIn(5.0f, 120.0f)
+            desiredSurfaceFps = clampedFps
             if (mediaCodec != null && surfaceProducer != null && decoderWidth == width && decoderHeight == height) {
-                applySurfaceFrameRate(surfaceProducer?.surface, desiredSurfaceFps)
-                return surfaceProducer!!.id()
+                fastPathId = surfaceProducer!!.id()
+            } else {
+                stopCodecOnlyLocked()
+                existingProd = surfaceProducer
             }
+        }
+        if (fastPathId != null) {
+            mainHandler.post {
+                val s = try { surfaceProducer?.surface } catch (_: Throwable) { null }
+                applySurfaceFrameRate(s, clampedFps)
+            }
+            return fastPathId
+        }
 
-            // Tear down existing MediaCodec before reconfiguring dimensions, reusing SurfaceProducer if present
-            stopCodecOnlyLocked()
-
-            var producer = surfaceProducer
-            if (producer == null) {
-                producer = reg.createSurfaceProducer()
-                producer.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
+        // CRITICAL: Never hold decoderLock while blocking on Main Thread (callbacks also acquire decoderLock)
+        val surfaceAndId: Triple<TextureRegistry.SurfaceProducer, Surface, Long>? = runOnMainThreadSync {
+            var prod = existingProd
+            if (prod == null) {
+                prod = reg.createSurfaceProducer()
+                prod.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
                     override fun onSurfaceAvailable() {
                         synchronized(decoderLock) {
-                            val surf = surfaceProducer?.surface
+                            val surf = try { surfaceProducer?.surface } catch (_: Throwable) { null }
                             if (surf != null && mediaCodec != null) {
                                 try {
                                     mediaCodec?.setOutputSurface(surf)
@@ -555,25 +602,77 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                     }
                 })
-                surfaceProducer = producer
             }
-            producer.setSize(width, height)
-            val surface = producer.surface
-            applySurfaceFrameRate(surface, desiredSurfaceFps)
-
-            val format = MediaFormat.createVideoFormat(AVC_MIME, width, height)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            val codec = MediaCodec.createDecoderByType(AVC_MIME)
-            codec.configure(format, surface, null, 0)
-            codec.start()
-
-            mediaCodec = codec
-            decoderWidth = width
-            decoderHeight = height
-            return producer.id()
+            prod.setSize(width, height)
+            val surf = prod.surface
+            applySurfaceFrameRate(surf, clampedFps)
+            Triple(prod, surf, prod.id())
         }
+        if (surfaceAndId == null) return null
+
+        val (producer, surface, texId) = surfaceAndId
+        synchronized(decoderLock) {
+            stopCodecOnlyLocked()
+            var codec: MediaCodec? = null
+            return try {
+                val format = MediaFormat.createVideoFormat(AVC_MIME, width, height)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                codec = MediaCodec.createDecoderByType(AVC_MIME)
+                codec.configure(format, surface, null, 0)
+                codec.start()
+
+                surfaceProducer = producer
+                mediaCodec = codec
+                decoderWidth = width
+                decoderHeight = height
+                hasRenderedFirstFrame = false
+                texId
+            } catch (_: Throwable) {
+                try { codec?.release() } catch (_: Throwable) {}
+                null
+            }
+        }
+    }
+
+    private fun extractAnnexBSpsPpsAndSlice(bytes: ByteArray): Pair<ByteArray, ByteArray> {
+        val starts = ArrayList<Pair<Int, Int>>()
+        var i = 0
+        val n = bytes.size
+        while (i < n - 2) {
+            if (bytes[i].toInt() == 0 && bytes[i + 1].toInt() == 0) {
+                if (i + 3 < n && bytes[i + 2].toInt() == 0 && bytes[i + 3].toInt() == 1) {
+                    starts.add(i to 4)
+                    i += 4
+                    continue
+                }
+                if (bytes[i + 2].toInt() == 1) {
+                    starts.add(i to 3)
+                    i += 3
+                    continue
+                }
+            }
+            i++
+        }
+        if (starts.isEmpty()) {
+            return ByteArray(0) to bytes
+        }
+        val csdOut = ByteArrayOutputStream()
+        val sliceOut = ByteArrayOutputStream()
+        val sc4 = byteArrayOf(0, 0, 0, 1)
+        for (idx in starts.indices) {
+            val (pos, scLen) = starts[idx]
+            val end = if (idx + 1 < starts.size) starts[idx + 1].first else n
+            val nalStart = pos + scLen
+            val nalLen = end - nalStart
+            if (nalLen <= 0) continue
+            val nalType = bytes[nalStart].toInt() and 0x1F
+            val dst = if (nalType == 7 || nalType == 8) csdOut else sliceOut
+            dst.write(sc4)
+            dst.write(bytes, nalStart, nalLen)
+        }
+        return csdOut.toByteArray() to sliceOut.toByteArray()
     }
 
     private fun feedH264AnnexB(
@@ -582,62 +681,139 @@ class MainActivity : FlutterFragmentActivity() {
         isKeyframe: Boolean,
         width: Int?,
         height: Int?
-    ): Boolean {
-        synchronized(decoderLock) {
-            if (width != null && height != null && width > 0 && height > 0 &&
-                (width != decoderWidth || height != decoderHeight || mediaCodec == null)
-            ) {
-                createOrResizeH264Decoder(width, height, desiredSurfaceFps) ?: return false
+    ): Map<String, Boolean> {
+        val needsInitOrResize = synchronized(decoderLock) {
+            (width != null && height != null && width > 0 && height > 0 &&
+                (width != decoderWidth || height != decoderHeight)) || mediaCodec == null
+        }
+        if (needsInitOrResize) {
+            val targetW = if (width != null && width > 0) width else decoderWidth
+            val targetH = if (height != null && height > 0) height else decoderHeight
+            if (targetW <= 0 || targetH <= 0) {
+                return mapOf("ok" to false, "rendered" to false)
             }
+            createOrResizeH264Decoder(targetW, targetH, desiredSurfaceFps)
+                ?: return mapOf("ok" to false, "rendered" to false)
+        }
 
-            val codec = mediaCodec ?: return false
-            val producer = surfaceProducer ?: return false
+        val (csdBytes, frameBytes) = extractAnnexBSpsPpsAndSlice(bytes)
+        var renderedAny = false
 
-            return try {
-                val inputIdx = codec.dequeueInputBuffer(10_000)
-                if (inputIdx < 0) {
-                    return false
+        synchronized(decoderLock) {
+            val codec = mediaCodec ?: return mapOf("ok" to false, "rendered" to false)
+            if (surfaceProducer == null) return mapOf("ok" to false, "rendered" to false)
+
+            try {
+                if (csdBytes.isNotEmpty()) {
+                    val csdIdx = codec.dequeueInputBuffer(10_000)
+                    if (csdIdx >= 0) {
+                        val csdBuf = codec.getInputBuffer(csdIdx)
+                        if (csdBuf != null) {
+                            csdBuf.clear()
+                            if (csdBytes.size <= csdBuf.remaining()) {
+                                csdBuf.put(csdBytes)
+                                codec.queueInputBuffer(
+                                    csdIdx,
+                                    0,
+                                    csdBytes.size,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                                )
+                            } else {
+                                codec.queueInputBuffer(csdIdx, 0, 0, 0L, 0)
+                            }
+                        }
+                    }
                 }
-                val inputBuf = codec.getInputBuffer(inputIdx) ?: return false
-                inputBuf.clear()
-                if (bytes.size > inputBuf.remaining()) {
-                    codec.queueInputBuffer(inputIdx, 0, 0, ptsUs, 0)
-                    return false
+
+                val slicePayload = when {
+                    frameBytes.isNotEmpty() -> frameBytes
+                    csdBytes.isEmpty() -> bytes
+                    else -> null
                 }
-                inputBuf.put(bytes)
-                val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                codec.queueInputBuffer(inputIdx, 0, bytes.size, ptsUs, flags)
+                if (slicePayload != null) {
+                    val inputIdx = codec.dequeueInputBuffer(10_000)
+                    if (inputIdx < 0) {
+                        return mapOf("ok" to false, "rendered" to false)
+                    }
+                    val inputBuf = codec.getInputBuffer(inputIdx)
+                        ?: return mapOf("ok" to false, "rendered" to false)
+                    inputBuf.clear()
+                    if (slicePayload.size > inputBuf.remaining()) {
+                        codec.queueInputBuffer(inputIdx, 0, 0, ptsUs, 0)
+                        return mapOf("ok" to false, "rendered" to false)
+                    }
+                    inputBuf.put(slicePayload)
+                    val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    codec.queueInputBuffer(inputIdx, 0, slicePayload.size, ptsUs, flags)
+                }
 
                 val info = MediaCodec.BufferInfo()
-                var renderedAny = false
-                while (true) {
-                    val outIdx = codec.dequeueOutputBuffer(info, 0)
+                var loops = 0
+                while (loops < 32) {
+                    val waitUs = when {
+                        loops == 0 && (!hasRenderedFirstFrame || isKeyframe) -> 15_000L
+                        loops == 0 -> 4_000L
+                        !renderedAny && !hasRenderedFirstFrame -> 8_000L
+                        else -> 0L
+                    }
+                    loops++
+                    val outIdx = codec.dequeueOutputBuffer(info, waitUs)
                     if (outIdx >= 0) {
-                        val render = info.size > 0
+                        val isCodecConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        // Hardware Surface MediaCodec buffers frequently report info.size == 0
+                        val render = !isCodecConfig && !isEos
                         codec.releaseOutputBuffer(outIdx, render)
                         if (render) {
                             renderedAny = true
+                            hasRenderedFirstFrame = true
                         }
                     } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val newFmt = codec.outputFormat
-                        val w = if (newFmt.containsKey(MediaFormat.KEY_WIDTH)) newFmt.getInteger(MediaFormat.KEY_WIDTH) else decoderWidth
-                        val h = if (newFmt.containsKey(MediaFormat.KEY_HEIGHT)) newFmt.getInteger(MediaFormat.KEY_HEIGHT) else decoderHeight
-                        if (w > 0 && h > 0) {
-                            producer.setSize(w, h)
+                        val hasCrop = newFmt.containsKey("crop-right") && newFmt.containsKey("crop-left") &&
+                            newFmt.containsKey("crop-bottom") && newFmt.containsKey("crop-top")
+                        val w = if (hasCrop) {
+                            newFmt.getInteger("crop-right") - newFmt.getInteger("crop-left") + 1
+                        } else if (newFmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                            newFmt.getInteger(MediaFormat.KEY_WIDTH)
+                        } else {
+                            decoderWidth
                         }
+                        val h = if (hasCrop) {
+                            newFmt.getInteger("crop-bottom") - newFmt.getInteger("crop-top") + 1
+                        } else if (newFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                            newFmt.getInteger(MediaFormat.KEY_HEIGHT)
+                        } else {
+                            decoderHeight
+                        }
+                        if (w > 0 && h > 0) {
+                            mainHandler.post {
+                                try {
+                                    surfaceProducer?.setSize(w, h)
+                                } catch (_: Throwable) {}
+                            }
+                        }
+                    } else if (outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
+                        continue
                     } else {
                         break
                     }
                 }
-                if (renderedAny) {
-                    producer.scheduleFrame()
-                }
-                true
             } catch (_: Throwable) {
                 stopCodecOnlyLocked()
-                false
+                return mapOf("ok" to false, "rendered" to false)
             }
         }
+
+        if (renderedAny) {
+            mainHandler.post {
+                try {
+                    surfaceProducer?.scheduleFrame()
+                } catch (_: Throwable) {}
+            }
+        }
+        return mapOf("ok" to true, "rendered" to renderedAny)
     }
 
     private fun stopCodecOnlyLocked() {
@@ -652,18 +828,31 @@ class MainActivity : FlutterFragmentActivity() {
         mediaCodec = null
         decoderWidth = 0
         decoderHeight = 0
+        hasRenderedFirstFrame = false
     }
 
     private fun releaseH264Decoder() {
+        val prod: TextureRegistry.SurfaceProducer?
         synchronized(decoderLock) {
             stopCodecOnlyLocked()
-            surfaceProducer?.let { prod ->
+            prod = surfaceProducer
+            surfaceProducer = null
+        }
+        if (prod != null) {
+            val released = runOnMainThreadSync(timeoutMs = 1000L) {
                 try {
                     prod.setCallback(null)
                     prod.release()
                 } catch (_: Throwable) {}
             }
-            surfaceProducer = null
+            if (released == null && Looper.myLooper() != Looper.getMainLooper()) {
+                mainHandler.post {
+                    try {
+                        prod.setCallback(null)
+                        prod.release()
+                    } catch (_: Throwable) {}
+                }
+            }
         }
     }
 

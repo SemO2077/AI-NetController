@@ -578,6 +578,27 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
   }
 }
 
+/// Result of feeding a single H.264 Annex-B access unit into [HardwareH264Decoder].
+class H264FeedResult {
+  final bool ok;
+  final bool rendered;
+
+  const H264FeedResult({required this.ok, required this.rendered});
+
+  factory H264FeedResult.fromPlatformResponse(dynamic resp) {
+    if (resp is Map) {
+      return H264FeedResult(
+        ok: resp['ok'] == true,
+        rendered: resp['rendered'] == true,
+      );
+    }
+    if (resp is bool) {
+      return H264FeedResult(ok: resp, rendered: resp);
+    }
+    return const H264FeedResult(ok: false, rendered: false);
+  }
+}
+
 /// Hardware Android `MediaCodec` H.264 Annex-B decoder bound to a Flutter
 /// `TextureRegistry.SurfaceProducer` (`Texture(textureId: ...)`).
 ///
@@ -659,7 +680,7 @@ class HardwareH264Decoder {
     }
   }
 
-  Future<bool> feedAnnexB(
+  Future<H264FeedResult> feedAnnexB(
     Uint8List bytes, {
     required int ptsUs,
     required bool isKeyframe,
@@ -667,10 +688,10 @@ class HardwareH264Decoder {
     int? height,
   }) async {
     if (_disposed || !Platform.isAndroid || bytes.isEmpty) {
-      return false;
+      return const H264FeedResult(ok: false, rendered: false);
     }
     try {
-      final bool? ok = await _channel.invokeMethod<bool>(
+      final dynamic resp = await _channel.invokeMethod<dynamic>(
         'feedAnnexB',
         <String, Object?>{
           'bytes': bytes,
@@ -680,13 +701,14 @@ class HardwareH264Decoder {
           if (height != null) 'height': height,
         },
       );
-      if (ok == true && width != null && height != null) {
+      final H264FeedResult res = H264FeedResult.fromPlatformResponse(resp);
+      if (res.ok && width != null && height != null) {
         _width = width;
         _height = height;
       }
-      return ok == true;
+      return res;
     } catch (_) {
-      return false;
+      return const H264FeedResult(ok: false, rendered: false);
     }
   }
 

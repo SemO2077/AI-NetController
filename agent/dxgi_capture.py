@@ -990,6 +990,15 @@ class DxgiDesktopDuplicator:
             tex = ctypes.c_void_p()
             mapped_active = False
             try:
+                # Before the very first non-black frame, do NOT treat an uninitialized
+                # LastPresentTime == 0 / AccumulatedFrames == 0 texture as valid desktop pixels.
+                if (
+                    not self._has_first_frame
+                    and info.LastPresentTime == 0
+                    and info.AccumulatedFrames == 0
+                ):
+                    return None
+
                 # If only pointer moved without desktop pixels presenting, we still inspect metadata
                 no_desktop_update = (
                     self._has_first_frame
@@ -1093,6 +1102,12 @@ class DxgiDesktopDuplicator:
                 if fmt == DXGI_FORMAT_R8G8B8A8_UNORM:
                     # Swap R and B in-place to normalize to BGRA
                     self._frame_buf[:, :, [0, 2]] = self._frame_buf[:, :, [2, 0]]
+
+                # Guard against DWM presenting an all-zero black frame on the very first DXGI acquisition
+                if not self._has_first_frame:
+                    sample_rgb = self._frame_buf[::16, ::16, :3]
+                    if not np.any(sample_rgb) and not np.any(self._frame_buf[:, :, :3]):
+                        return None
 
                 self._has_first_frame = True
                 return DxgiCaptureResult(

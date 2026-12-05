@@ -21,6 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Replaced BigInt Poly1305 with 26-bit limb integer math + `Uint32Array` ChaCha20, added `PacketReassembler`, 12B `OP_FRAME_ACK`, worker `OffscreenCanvas` rendering + dirty-rect compositing, `[SecureContext]` `WebCodecs VideoDecoder` H.264 support, `4K/1440p/1080p` + `Sharp Text (4:4:4)` + `120 FPS` presets, 60 Hz binary mouse moves, isolated HUD memoization, stall watchdog, and `wss://` TLS support in `agentRpc.ts`.
 - **Unified `v0.120.0` Release Alignment**:
   - Updated all version strings, manifests, Windows PE (`0.120.0.0`), and Android `versionCode 1200` (`0.120.00-beta`) to `v0.120.0`.
+- **Streaming Black-Screen & Pipeline Reliability Fixes**:
+  - Fixed Windows DXGI initial all-black `LastPresentTime == 0` capture latch, COM `COINIT_MULTITHREADED` thread affinity, `VideoProcessorMFT` top-down `MF_MT_DEFAULT_STRIDE` orientation, non-blocking H.264 MFT probing, H.264 settling stability, and legacy initial keyframe emission.
+  - Fixed Android `MainActivity.kt` main-thread `SurfaceProducer` lifecycle, `MediaCodec` opaque Surface rendering (`render = !isCodecConfig && !isEos`), Annex-B SPS/PPS `BUFFER_FLAG_CODEC_CONFIG` splitting, crop-rect sizing, output dequeue wait timeouts, H.264 UI jitter-gate exemption, and automatic zero-render fallback to `ZeroGcVideoRenderer`.
+  - Fixed Web `VideoDecoder` `avc: { format: 'annexb' }` configuration + dynamic SPS `avc1.PPCCLL` extraction + zero-output fallback watchdog + immediate `0x0A` renegotiation, and loop-free `WeakSet`/`canvasEpoch` `OffscreenCanvas` reattach & instant keyframe paint.
 
 ---
 
