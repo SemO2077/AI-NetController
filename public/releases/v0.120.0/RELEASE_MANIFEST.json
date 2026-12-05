@@ -2,24 +2,24 @@
   "version": "v0.120.0",
   "tag": "v0.120.0",
   "releaseName": "AI NetController v0.120.0 (Beta 0.120.00)",
-  "publishedAt": "2026-12-03T15:00:10.154326+00:00",
+  "publishedAt": "2026-12-05T09:57:39.960281+00:00",
   "artifacts": [
     {
       "filename": "AI_NetController_HostAgent_v0.120.0_win64.exe",
       "kind": "exe",
       "platform": "Windows 10/11 x64 (Standalone Host Agent .EXE)",
-      "sizeBytes": 38446264,
+      "sizeBytes": 38450000,
       "sizeFormatted": "36.67 MB",
-      "sha256": "da8f1693ddb369e81f75bf2ab1f93856c4e56b5c108444a3fc36e7d3d1047fc5",
+      "sha256": "0657490a6bd04b76035e48a910f8468d7fbdaea371be4b11095706cd5fabe9dc",
       "downloadUrl": "/releases/v0.120.0/AI_NetController_HostAgent_v0.120.0_win64.exe"
     },
     {
       "filename": "AI_NetController_HostAgent_v0.120.0_win64_portable.zip",
       "kind": "zip",
       "platform": "Windows Signed --onedir Bundle + Source & MSIX Manifest (.ZIP)",
-      "sizeBytes": 39486154,
+      "sizeBytes": 39489064,
       "sizeFormatted": "37.66 MB",
-      "sha256": "34ca1fc541c4f25c66d3d03f2bb9c53ba4b323f689d0c7fabac60218c1f56cf2",
+      "sha256": "eabae32887c0aef15341e612f63e2716a04511781c62f9b9105e1c4c7672e04c",
       "downloadUrl": "/releases/v0.120.0/AI_NetController_HostAgent_v0.120.0_win64_portable.zip"
     },
     {
@@ -28,7 +28,7 @@
       "platform": "Android 10\u201315 arm64-v8a (Mobile Companion .APK)",
       "sizeBytes": 21121679,
       "sizeFormatted": "20.14 MB",
-      "sha256": "8b644dc6f55349ad4ff78fad7000fdc04e9babf6816327d2d3d784085faabdbd",
+      "sha256": "7b67c138b946256fe03501d1d3a13d8d7f05828dccf1aa03b5476f177470f1f4",
       "downloadUrl": "/releases/v0.120.0/AI_NetController_v0.120.0_arm64-v8a.apk"
     },
     {
@@ -37,7 +37,7 @@
       "platform": "Android Universal (Mobile Companion .APK)",
       "sizeBytes": 59581978,
       "sizeFormatted": "56.82 MB",
-      "sha256": "6d97fe0be959ff8213e3b0225bb8558455edcfdc3712d8c3c267964bd1844c07",
+      "sha256": "a9adcaa31dbbec185ecf601d3ba25a306453bbf260be0559366c89a5fa59a95c",
       "downloadUrl": "/releases/v0.120.0/AI_NetController_v0.120.0.apk"
     }
   ]
