@@ -1,0 +1,44 @@
+{
+  "version": "v0.120.0",
+  "tag": "v0.120.0",
+  "releaseName": "AI NetController v0.120.0 (Beta 0.120.00)",
+  "publishedAt": "2026-12-03T15:00:10.154326+00:00",
+  "artifacts": [
+    {
+      "filename": "AI_NetController_HostAgent_v0.120.0_win64.exe",
+      "kind": "exe",
+      "platform": "Windows 10/11 x64 (Standalone Host Agent .EXE)",
+      "sizeBytes": 38446264,
+      "sizeFormatted": "36.67 MB",
+      "sha256": "da8f1693ddb369e81f75bf2ab1f93856c4e56b5c108444a3fc36e7d3d1047fc5",
+      "downloadUrl": "/releases/v0.120.0/AI_NetController_HostAgent_v0.120.0_win64.exe"
+    },
+    {
+      "filename": "AI_NetController_HostAgent_v0.120.0_win64_portable.zip",
+      "kind": "zip",
+      "platform": "Windows Signed --onedir Bundle + Source & MSIX Manifest (.ZIP)",
+      "sizeBytes": 39486154,
+      "sizeFormatted": "37.66 MB",
+      "sha256": "34ca1fc541c4f25c66d3d03f2bb9c53ba4b323f689d0c7fabac60218c1f56cf2",
+      "downloadUrl": "/releases/v0.120.0/AI_NetController_HostAgent_v0.120.0_win64_portable.zip"
+    },
+    {
+      "filename": "AI_NetController_v0.120.0_arm64-v8a.apk",
+      "kind": "apk",
+      "platform": "Android 10\u201315 arm64-v8a (Mobile Companion .APK)",
+      "sizeBytes": 21121679,
+      "sizeFormatted": "20.14 MB",
+      "sha256": "8b644dc6f55349ad4ff78fad7000fdc04e9babf6816327d2d3d784085faabdbd",
+      "downloadUrl": "/releases/v0.120.0/AI_NetController_v0.120.0_arm64-v8a.apk"
+    },
+    {
+      "filename": "AI_NetController_v0.120.0.apk",
+      "kind": "apk",
+      "platform": "Android Universal (Mobile Companion .APK)",
+      "sizeBytes": 59581978,
+      "sizeFormatted": "56.82 MB",
+      "sha256": "6d97fe0be959ff8213e3b0225bb8558455edcfdc3712d8c3c267964bd1844c07",
+      "downloadUrl": "/releases/v0.120.0/AI_NetController_v0.120.0.apk"
+    }
+  ]
+}
