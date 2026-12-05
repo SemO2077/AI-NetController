@@ -369,6 +369,7 @@ export function setHostQuarantined(hostId: string, quarantined: boolean): string
  */
 const STORAGE_KEY_AUTH_TOKEN = 'ai_netcontroller_auth_token_v1';
 const LEGACY_STORAGE_KEY_AUTH_TOKEN = 'cst_auth_token_v1';
+const inMemoryHostTokens = new Map<string, string>();
 
 function normalizeHostTokenKey(hostKey?: string): string {
   if (!hostKey) return '';
@@ -377,7 +378,8 @@ function normalizeHostTokenKey(hostKey?: string): string {
     if (!trimmed) return '';
     if (trimmed.includes('://')) {
       const u = new URL(trimmed);
-      return `${STORAGE_KEY_AUTH_TOKEN}::${u.hostname.toLowerCase()}:${u.port || '8765'}`;
+      const hn = u.hostname.toLowerCase();
+      return `${STORAGE_KEY_AUTH_TOKEN}::${hn}:${u.port || '8765'}`;
     }
     return `${STORAGE_KEY_AUTH_TOKEN}::${trimmed.toLowerCase()}`;
   } catch {
@@ -386,52 +388,43 @@ function normalizeHostTokenKey(hostKey?: string): string {
 }
 
 export function getStoredAuthToken(hostKey?: string): string {
-  if (typeof window === 'undefined') return '';
+  const scopedKey = normalizeHostTokenKey(hostKey);
+  if (!scopedKey) return '';
+  if (typeof window === 'undefined') {
+    return inMemoryHostTokens.get(scopedKey) || '';
+  }
   try {
-    const scopedKey = normalizeHostTokenKey(hostKey);
-    if (scopedKey) {
-      const hostToken = window.sessionStorage.getItem(scopedKey) || '';
-      if (hostToken.trim()) return hostToken.trim();
-    }
-    const sessionToken = window.sessionStorage.getItem(STORAGE_KEY_AUTH_TOKEN) || '';
-    // One-time cleanup of any legacy localStorage plaintext keys
-    const legacyToken =
-      window.localStorage.getItem(STORAGE_KEY_AUTH_TOKEN) ||
-      window.localStorage.getItem(LEGACY_STORAGE_KEY_AUTH_TOKEN) ||
-      '';
-    if (
-      window.localStorage.getItem(STORAGE_KEY_AUTH_TOKEN) !== null ||
-      window.localStorage.getItem(LEGACY_STORAGE_KEY_AUTH_TOKEN) !== null
-    ) {
-      window.localStorage.removeItem(STORAGE_KEY_AUTH_TOKEN);
-      window.localStorage.removeItem(LEGACY_STORAGE_KEY_AUTH_TOKEN);
-      if (!sessionToken && legacyToken.trim()) {
-        const clean = legacyToken.trim();
-        window.sessionStorage.setItem(STORAGE_KEY_AUTH_TOKEN, clean);
-        return clean;
-      }
-    }
-    return sessionToken;
+    // Purge legacy global plaintext/session keys so Host A's token never leaks to Host B
+    window.localStorage.removeItem(STORAGE_KEY_AUTH_TOKEN);
+    window.localStorage.removeItem(LEGACY_STORAGE_KEY_AUTH_TOKEN);
+    window.sessionStorage.removeItem(STORAGE_KEY_AUTH_TOKEN);
+    const hostToken = window.sessionStorage.getItem(scopedKey) || '';
+    return hostToken.trim();
   } catch {
     return '';
   }
 }
 
 export function saveAuthToken(token: string, hostKey?: string) {
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.removeItem(STORAGE_KEY_AUTH_TOKEN);
-      window.localStorage.removeItem(LEGACY_STORAGE_KEY_AUTH_TOKEN);
-      const clean = token.trim();
-      const targetKey = normalizeHostTokenKey(hostKey) || STORAGE_KEY_AUTH_TOKEN;
-      if (clean) {
-        window.sessionStorage.setItem(targetKey, clean);
-      } else {
-        window.sessionStorage.removeItem(targetKey);
-      }
-    } catch {
-      // Ignore storage failures in restricted contexts
+  const scopedKey = normalizeHostTokenKey(hostKey);
+  if (!scopedKey) return;
+  const clean = token.trim();
+  if (typeof window === 'undefined') {
+    if (clean) inMemoryHostTokens.set(scopedKey, clean);
+    else inMemoryHostTokens.delete(scopedKey);
+    return;
+  }
+  try {
+    window.localStorage.removeItem(STORAGE_KEY_AUTH_TOKEN);
+    window.localStorage.removeItem(LEGACY_STORAGE_KEY_AUTH_TOKEN);
+    window.sessionStorage.removeItem(STORAGE_KEY_AUTH_TOKEN);
+    if (clean) {
+      window.sessionStorage.setItem(scopedKey, clean);
+    } else {
+      window.sessionStorage.removeItem(scopedKey);
     }
+  } catch {
+    // Ignore storage failures in restricted contexts
   }
 }
 
@@ -539,14 +532,12 @@ export function pairHostWithPin(
             const decoded = decryptEncryptedPairResult(pairSession, String(msg.ciphertext || ''));
             if (decoded && typeof decoded.pairingToken === 'string' && decoded.pairingToken) {
               saveAuthToken(decoded.pairingToken, wsUri);
-              saveAuthToken(decoded.pairingToken);
               finish(decoded.pairingToken);
             } else {
               finish(null);
             }
           } else if (msg.event === 'AUTHENTICATED' && typeof msg.pairingToken === 'string' && msg.pairingToken) {
             saveAuthToken(msg.pairingToken, wsUri);
-            saveAuthToken(msg.pairingToken);
             finish(msg.pairingToken);
           } else if (msg.event === 'ERROR') {
             // Anti-downgrade: never transmit the 6-digit PIN in cleartext over unencrypted ws://

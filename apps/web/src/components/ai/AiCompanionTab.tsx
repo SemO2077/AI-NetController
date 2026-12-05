@@ -326,7 +326,7 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
   const buildFleetPayload = useCallback(() => {
     return hosts.map((h) => {
       const uri = buildHostWsUri(h.ip, h.port || 8765);
-      const token = getStoredAuthToken(uri) || getStoredAuthToken();
+      const token = getStoredAuthToken(uri);
       return {
         id: h.id,
         name: h.name,

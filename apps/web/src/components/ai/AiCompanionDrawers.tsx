@@ -30,7 +30,7 @@ import { SPRING_POP, MODAL_BUBBLE_VARIANTS } from '../../utils/springPhysics';
 function toAuthorizedHostPayload(h: HostDevice) {
   const port = h.port || 8765;
   const uri = buildHostWsUri(h.ip, port);
-  const token = getStoredAuthToken(uri) || getStoredAuthToken();
+  const token = getStoredAuthToken(uri);
   return {
     id: h.id,
     name: h.name,

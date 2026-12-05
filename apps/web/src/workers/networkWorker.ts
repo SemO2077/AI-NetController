@@ -31,6 +31,8 @@ import {
 } from '../utils/binaryFramer';
 import { WebCryptoVault, hmacSha256 } from '../utils/cryptoVault';
 import { extractAvcCodecFromAnnexB } from '../utils/h264AnnexB';
+import { resolveH264ChunkTimestampUs, transferVideoFrameToBitmap } from '../utils/h264FrameHandler';
+import { APP_VERSION } from '../constants/version';
 import type { StreamCodecName } from '../types';
 
 const PING_PAYLOAD = new Uint8Array([0x50, 0x49, 0x4e, 0x47]); // "PING"
@@ -122,7 +124,7 @@ let h264OutputCount = 0;
 let h264ChunksFedSinceOutput = 0;
 let h264FirstChunkAtMs = 0;
 let needsH264Keyframe = true;
-let syntheticH264TsCounter = 1;
+let lastH264TsUs = 0;
 let h264ErrorTimestamps: number[] = [];
 const pendingH264Meta = new Map<number, { seq: number; startedMs: number }>();
 
@@ -179,6 +181,7 @@ function resetVideoDecoder() {
   h264ChunksFedSinceOutput = 0;
   h264FirstChunkAtMs = 0;
   needsH264Keyframe = true;
+  lastH264TsUs = 0;
   pendingH264Meta.clear();
 }
 
@@ -564,6 +567,7 @@ function ensureVideoDecoder(
   try {
     const decoder = new VideoDecoder({
       output: (frame: VideoFrame) => {
+        let ownershipTransferred = false;
         try {
           h264OutputCount++;
           h264ChunksFedSinceOutput = 0;
@@ -588,9 +592,13 @@ function ensureVideoDecoder(
             baseImageReady = true;
             recordDecodeCompletion(decodeUs, 'h264', w, h);
           } else {
-            // Main-thread VideoFrame fallback via transferable ImageBitmap
-            void createImageBitmap(frame)
-              .then((bitmap) => {
+            // Main-thread VideoFrame fallback via transferable ImageBitmap;
+            // transferVideoFrameToBitmap awaits createImageBitmap(frame) before closing frame in finally().
+            ownershipTransferred = true;
+            void transferVideoFrameToBitmap(
+              frame,
+              (f) => createImageBitmap(f),
+              (bitmap) => {
                 canvasWidth = w;
                 canvasHeight = h;
                 recordDecodeCompletion(decodeUs, 'h264', w, h);
@@ -598,11 +606,13 @@ function ensureVideoDecoder(
                   { type: 'SCREEN_BITMAP', bitmap, width: w, height: h, seq, codec: 'h264' },
                   [bitmap]
                 );
-              })
-              .catch(() => {});
+              }
+            );
           }
         } finally {
-          frame.close();
+          if (!ownershipTransferred) {
+            frame.close();
+          }
         }
       },
       error: () => {
@@ -678,7 +688,8 @@ function enqueueH264Frame(seq: number, envelope: FrameEnvelope, annexBBytes: Uin
     return;
   }
 
-  const tsUs = syntheticH264TsCounter++;
+  const tsUs = resolveH264ChunkTimestampUs(envelope.captureTsUs, lastH264TsUs);
+  lastH264TsUs = tsUs;
   pendingH264Meta.set(tsUs, { seq, startedMs: performance.now() });
   if (pendingH264Meta.size > 32) {
     const oldest = pendingH264Meta.keys().next().value;
@@ -1400,6 +1411,15 @@ function parseBinaryFrame(bytes: Uint8Array) {
     } catch {
       // Ignore
     }
+  } else if (effectiveOpcode === Opcode.OP_HELLO) {
+    try {
+      self.postMessage({
+        type: 'JSON_FRAME',
+        data: JSON.parse(UTF8_DECODER.decode(payloadSlice)),
+      });
+    } catch {
+      // Ignore parse failure
+    }
   } else if (effectiveOpcode === Opcode.OP_HITL) {
     try {
       self.postMessage({
@@ -1443,6 +1463,25 @@ function parseBinaryFrame(bytes: Uint8Array) {
       startHeartbeat();
       startStreamStatsTimer();
       flushOutboundQueue();
+      sendBinaryOpcode(
+        Opcode.OP_HELLO,
+        UTF8_ENCODER.encode(
+          JSON.stringify({
+            app_version: APP_VERSION,
+            protocol_version: 3,
+            capabilities: [
+              'frame_ack',
+              'frame_ack_v2',
+              'frame_envelope',
+              'dirty_rects',
+              'h264',
+              'webp',
+              'x25519_aead',
+              'op_hello',
+            ],
+          })
+        )
+      );
       sendBinaryOpcode(Opcode.OP_DISPLAY_ENUM, new Uint8Array(0));
     } else if (
       vaultHandshakePending &&
@@ -1709,7 +1748,6 @@ self.onmessage = (event: MessageEvent) => {
         }
         if (sessionAuthenticated && vaultEstablished) {
           isStreamRequested = true;
-          requestKeyframeResync(true);
         }
       }
       break;
@@ -1885,6 +1923,13 @@ self.onmessage = (event: MessageEvent) => {
       }
 
       if (socket && socket.readyState === WebSocket.OPEN && sessionAuthenticated && vaultEstablished && sessionVault) {
+        if (opcode === Opcode.OP_FRAME_SYNC) {
+          const now = performance.now();
+          if (now - lastKeyframeSyncAt < 250) {
+            break;
+          }
+          lastKeyframeSyncAt = now;
+        }
         sendBinaryOpcode(opcode, bodyBytes);
       } else if (autoReconnectEnabled || (socket && socket.readyState === WebSocket.OPEN && (!sessionAuthenticated || !vaultEstablished))) {
         if (outboundQueue.length < MAX_QUEUE_SIZE) {

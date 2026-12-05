@@ -4,6 +4,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   x25519,
@@ -21,7 +22,20 @@ import {
 } from '../utils/cryptoVault.ts';
 import { validateLanAgentHost } from '../utils/networkGuard.ts';
 import { packFrame, Opcode } from '../utils/binaryFramer.ts';
-import { deobfuscateShellCommand, inspectCommandSecurity } from '../services/securityService.ts';
+import {
+  buildHostWsUri,
+  deobfuscateShellCommand,
+  getStoredAuthToken,
+  inspectCommandSecurity,
+  saveAuthToken,
+} from '../services/securityService.ts';
+import { isTrustedControlHostHeader } from '../../server.ts';
+import { compareSemver } from '../utils/semver.ts';
+import { selectLatestReleaseRecord, verifyManifestEd25519, canonicalizeManifestJson } from '../../releaseUpdater.ts';
+import {
+  applyUpdateExecutionOutcome,
+  reconcileUpdateComponentsFromServer,
+} from '../utils/updateStateHelpers.ts';
 
 let totalTests = 0;
 let passedTests = 0;
@@ -437,6 +451,121 @@ print(json.dumps({
     unblocked.length === 0 && winPathPreserved,
     'Command Firewall Evasion',
     `Blocked all ${dangerousVariants.length} destructive rm/POSIX-escape variants while preserving Windows drive paths`
+  );
+}
+
+// 7. DNS Rebinding Host Validation, PSK Host Isolation, IPv6 URI & Semver/Update Honest State
+{
+  const trustedOk =
+    isTrustedControlHostHeader('localhost') &&
+    isTrustedControlHostHeader('localhost:3000') &&
+    isTrustedControlHostHeader('127.0.0.1:3000') &&
+    isTrustedControlHostHeader('[::1]:3000') &&
+    isTrustedControlHostHeader('192.168.1.50:3000', { extraAllowed: ['192.168.1.50'] });
+
+  const untrustedBlocked =
+    !isTrustedControlHostHeader('evil.attacker.com:3000') &&
+    !isTrustedControlHostHeader('127.0.0.1.nip.io:3000') &&
+    !isTrustedControlHostHeader('localhost@evil.com') &&
+    !isTrustedControlHostHeader('192.168.1.99:3000', { allowLanWeb: false }) &&
+    !isTrustedControlHostHeader('') &&
+    !isTrustedControlHostHeader(undefined);
+
+  assert(
+    trustedOk && untrustedBlocked,
+    'DNS Rebinding Host Guard',
+    'Accepts localhost/127.0.0.1/[::1]/configured LAN IP and rejects rebound domains & spoofs'
+  );
+
+  // Per-host PSK isolation (never falls back to Host A token for Host B)
+  saveAuthToken('secret-host-a-token', 'ws://192.168.1.10:8765');
+  const tokA = getStoredAuthToken('ws://192.168.1.10:8765');
+  const tokB = getStoredAuthToken('ws://192.168.1.20:8765');
+  const tokGlobal = getStoredAuthToken();
+  const ipv6Uri = buildHostWsUri('::1', 8765);
+  assert(
+    tokA === 'secret-host-a-token' && tokB === '' && tokGlobal === '' && ipv6Uri === 'ws://[::1]:8765',
+    'PSK Host Isolation & IPv6 URI',
+    'Host A PSK never leaks to Host B or global scope; IPv6 brackets formatted cleanly'
+  );
+
+  // Semver prerelease ordering & non-data[0] release sorting
+  const semverOk =
+    compareSemver('0.130.0', '0.130.0-beta.1') > 0 &&
+    compareSemver('0.130.0-beta.10', '0.130.0-beta.2') > 0 &&
+    compareSemver('0.130.0-beta.1', '0.130.0-alpha.9') > 0 &&
+    compareSemver('v0.130.0', '0.130.0') === 0;
+  const picked = selectLatestReleaseRecord(
+    [
+      { tag_name: 'v0.110.0', draft: false, prerelease: false },
+      { tag_name: 'v0.130.0', draft: false, prerelease: false },
+      { tag_name: 'v0.120.0', draft: false, prerelease: false },
+    ],
+    true
+  );
+  assert(
+    semverOk && picked?.tag_name === 'v0.130.0',
+    'Semver Prerelease & Release Sort',
+    'Enforces SemVer 2.0.0 prerelease precedence and selects highest semver across all releases'
+  );
+
+  // Ed25519 manifest signature verification & tamper detection
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const pubPem = publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  const manifestObj = {
+    schemaVersion: 2,
+    version: '0.130.0',
+    tag: 'v0.130.0',
+    artifacts: [
+      {
+        filename: 'AI_NetController_HostAgent_v0.130.0_win64.exe',
+        kind: 'exe',
+        platform: 'Windows x64',
+        sizeBytes: 1024,
+        sha256: 'a'.repeat(64),
+        downloadUrl: '/releases/v0.130.0/AI_NetController_HostAgent_v0.130.0_win64.exe',
+      },
+    ],
+  };
+  const canonical = canonicalizeManifestJson(manifestObj);
+  const sigB64 = crypto.sign(null, Buffer.from(canonical, 'utf-8'), privateKey).toString('base64');
+  const validVerify = verifyManifestEd25519(canonical, manifestObj as any, sigB64, pubPem);
+  const tamperedObj = { ...manifestObj, tag: 'v0.999.0' };
+  const invalidVerify = verifyManifestEd25519(JSON.stringify(tamperedObj), tamperedObj as any, sigB64, pubPem);
+  assert(
+    validVerify.ed25519Status === 'verified' && invalidVerify.ed25519Status === 'invalid',
+    'Ed25519 Manifest Signature',
+    'Verified valid Ed25519 canonical manifest signature and rejected tampered manifest'
+  );
+
+  // Honest SystemUpdateModal state transitions (never fake completed version)
+  const reconciled = reconcileUpdateComponentsFromServer([], [
+    {
+      id: 'cst-host-agent',
+      name: 'Windows Host Agent',
+      category: 'core_system',
+      currentVersion: 'v0.120.0',
+      latestVersion: 'v0.130.0',
+      status: 'available',
+      agentReachable: true,
+    },
+  ]);
+  const afterApply = applyUpdateExecutionOutcome(reconciled, 'cst-host-agent', {
+    ok: true,
+    updateStatus: 'applying',
+  });
+  const afterFail = applyUpdateExecutionOutcome(reconciled, 'cst-host-agent', {
+    ok: false,
+    updateStatus: 'error',
+    error: 'Host offline',
+  });
+  assert(
+    afterApply[0].status === 'applying' &&
+      afterApply[0].currentVersion === 'v0.120.0' &&
+      afterFail[0].status === 'error' &&
+      afterFail[0].currentVersion === 'v0.120.0',
+    'Honest Update State Machine',
+    'Never mutates currentVersion to latestVersion or fakes completed on applying/error outcomes'
   );
 }
 

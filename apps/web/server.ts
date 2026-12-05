@@ -9,9 +9,11 @@ import os from 'os';
 import crypto from 'crypto';
 import net from 'net';
 import dns from 'dns/promises';
-import { runEncryptedAgentRpc } from './agentRpc.ts';
+import { readLocalTlsCertFingerprint, runEncryptedAgentRpc } from './agentRpc.ts';
 import { validateLanAgentHost } from './src/utils/networkGuard.ts';
 import { AiCompanionService, AiProviderKind, isPrivateLanOrLoopbackUrl } from './aiCompanionService.ts';
+import { compareSemver } from './src/utils/semver.ts';
+import { ReleaseManager, buildReleaseMirrors, readVersionMetadata } from './releaseUpdater.ts';
 
 dotenv.config();
 
@@ -19,11 +21,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../..');
 const RELEASES_PUBLIC_DIR = path.resolve(ROOT_DIR, 'public/releases');
-const APP_VERSION = '0.120.0';
-const APP_VERSION_LABEL = '0.120.00-beta';
+const VERSION_META = readVersionMetadata(ROOT_DIR);
+const APP_VERSION = VERSION_META.semver;
+const APP_VERSION_LABEL = VERSION_META.label;
 const PROTOCOL_VERSION = 'AI-NET/3.0-SECURE';
+const releaseManager = new ReleaseManager(ROOT_DIR, RELEASES_PUBLIC_DIR);
 
-const app = express();
+export const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const ALLOW_LAN_WEB = process.env.ALLOW_LAN_WEB === 'true';
 const BIND_HOST = process.env.HOST || (ALLOW_LAN_WEB ? '0.0.0.0' : '127.0.0.1');
@@ -213,6 +217,85 @@ function getAllowedOrigins(): Set<string> {
   return allowed;
 }
 
+/**
+ * Strictly validates the HTTP `Host` header against loopback addresses or explicitly
+ * configured LAN IPs/hosts to block DNS rebinding attacks against localhost APIs.
+ */
+export function isTrustedControlHostHeader(
+  hostHeader: unknown,
+  opts?: { allowLanWeb?: boolean; bindHost?: string; extraAllowed?: string[] }
+): boolean {
+  if (typeof hostHeader !== 'string') return false;
+  const raw = hostHeader.trim();
+  if (!raw || /[\s@/\\?#\u0000-\u001f]/.test(raw)) return false;
+
+  let hostname = '';
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    if (closeIdx <= 1) return false;
+    hostname = raw.slice(0, closeIdx + 1).toLowerCase();
+    const rest = raw.slice(closeIdx + 1);
+    if (rest) {
+      if (!/^:\d{1,5}$/.test(rest)) return false;
+      const p = Number(rest.slice(1));
+      if (p < 1 || p > 65535) return false;
+    }
+  } else {
+    const colonIdx = raw.indexOf(':');
+    if (colonIdx >= 0) {
+      // Multiple colons without brackets is invalid host:port
+      if (raw.indexOf(':', colonIdx + 1) >= 0) return false;
+      const portStr = raw.slice(colonIdx + 1);
+      if (!/^\d{1,5}$/.test(portStr)) return false;
+      const p = Number(portStr);
+      if (p < 1 || p > 65535) return false;
+      hostname = raw.slice(0, colonIdx).toLowerCase();
+    } else {
+      hostname = raw.toLowerCase();
+    }
+  }
+
+  if (!hostname) return false;
+
+  const trusted = new Set<string>(['localhost', '127.0.0.1', '[::1]', '::1']);
+  const allowLan = opts?.allowLanWeb ?? ALLOW_LAN_WEB;
+  const bindHost = (opts?.bindHost ?? BIND_HOST).trim().toLowerCase();
+
+  if (bindHost && bindHost !== '0.0.0.0' && bindHost !== '::' && bindHost !== '[::]') {
+    trusted.add(bindHost);
+    if (bindHost.includes(':') && !bindHost.startsWith('[')) {
+      trusted.add(`[${bindHost}]`);
+    }
+  }
+
+  if (allowLan) {
+    for (const allowedHost of getAllowedOrigins()) {
+      trusted.add(allowedHost);
+    }
+  }
+
+  const configuredHosts = `${process.env.ALLOWED_HOSTS || ''},${process.env.ALLOWED_ORIGINS || ''}`;
+  for (const entry of configuredHosts.split(',')) {
+    const clean = entry.trim().toLowerCase();
+    if (!clean) continue;
+    try {
+      const parsed = new URL(clean);
+      trusted.add(parsed.hostname.toLowerCase());
+    } catch {
+      trusted.add(clean.replace(/:\d+$/, ''));
+    }
+  }
+
+  if (Array.isArray(opts?.extraAllowed)) {
+    for (const item of opts.extraAllowed) {
+      const clean = String(item || '').trim().toLowerCase();
+      if (clean) trusted.add(clean);
+    }
+  }
+
+  return trusted.has(hostname) || trusted.has(hostname.replace(/^\[|\]$/g, ''));
+}
+
 // Hardened HTTP Security Headers & Strict Same-Origin CORS Policy
 app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -225,6 +308,11 @@ app.use((req: Request, res: Response, next: NextFunction) => {
       ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; worker-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
       : "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss: http://localhost:* http://127.0.0.1:*; worker-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
   );
+
+  // DNS rebinding shield: reject API requests carrying an untrusted Host header
+  if (req.path.startsWith('/api/') && !isTrustedControlHostHeader(req.headers.host)) {
+    return res.status(403).json({ error: 'Untrusted Host header rejected (DNS rebinding protection)' });
+  }
 
   const origin = req.headers.origin;
   if (origin) {
@@ -281,7 +369,7 @@ app.get('/releases/:version/:filename', (req: Request, res: Response) => {
   const filename = String(req.params.filename || '');
   if (
     /^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?$/.test(version) &&
-    /^[a-zA-Z0-9._-]+\.(?:exe|apk|zip|txt|json)$/i.test(filename) &&
+    /^[a-zA-Z0-9._-]+\.(?:exe|apk|zip|txt|json|sig|md|msix)$/i.test(filename) &&
     !filename.includes('..')
   ) {
     const requestedMirror = String(
@@ -398,6 +486,37 @@ function readPlaintextConfigSync(): DaemonConfigData | null {
     // Ignore parse/access errors
   }
   return null;
+}
+
+const SCRUBBED_CHILD_ENV_KEYS = new Set([
+  'GEMINI_API_KEY',
+  'API_KEY',
+  'CST_AGENT_SECRET',
+  'AI_AGENT_SECRET',
+  'WEB_CONTROL_SECRET',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+  'GROQ_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'HF_TOKEN',
+  'HUGGINGFACE_API_KEY',
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+  'GITLAB_TOKEN',
+  'GL_TOKEN',
+  'AWS_SECRET_ACCESS_KEY',
+  'NPM_TOKEN',
+]);
+
+function createSafeChildEnv(): NodeJS.ProcessEnv {
+  const safeEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!SCRUBBED_CHILD_ENV_KEYS.has(k.toUpperCase())) {
+      safeEnv[k] = v;
+    }
+  }
+  return safeEnv;
 }
 
 function getPythonBin(): string {
@@ -630,7 +749,12 @@ function issueSessionCookie(req: Request, res: Response, clientIp: string): stri
 
 function isDirectLoopbackRequest(req: Request): boolean {
   const remoteIp = req.socket.remoteAddress;
-  return isLoopbackIp(remoteIp) && !req.headers['x-forwarded-for'] && !req.headers['forwarded'];
+  return (
+    isLoopbackIp(remoteIp) &&
+    !req.headers['x-forwarded-for'] &&
+    !req.headers['forwarded'] &&
+    isTrustedControlHostHeader(req.headers.host)
+  );
 }
 
 async function isRequestAuthenticated(req: Request): Promise<boolean> {
@@ -1046,6 +1170,7 @@ async function dispatchLiveAgentCommand(
   const isLocalTarget =
     targetHost === '127.0.0.1' || targetHost === 'localhost' || targetHost === '::1';
   const useTls = isLocalTarget ? Boolean(cfg.require_tls) : undefined;
+  const tlsFingerprint = isLocalTarget ? readLocalTlsCertFingerprint(getAppDataDir()) : undefined;
   let dispatchTimer: ReturnType<typeof setTimeout> | null = null;
 
   const clearDispatchTimer = () => {
@@ -1061,6 +1186,7 @@ async function dispatchLiveAgentCommand(
       port,
       secret,
       useTls,
+      tlsFingerprint,
       timeoutMs,
       probeTimeoutMs: 500,
       closeReason: 'Control request complete',
@@ -1168,11 +1294,191 @@ function hasAsInvokerManifestCached(): boolean {
   return hasAsInvoker;
 }
 
+interface LiveAgentTelemetrySnapshot {
+  reachable: boolean;
+  version: string | null;
+  protocolVersion: string | number | null;
+  minProtocolVersion?: string | number | null;
+  capabilities: string[];
+  captureFps: number;
+  connectedClientsCount: number;
+  uptimeSec: number | null;
+  updateState?: Record<string, any> | null;
+  error?: string;
+}
+
+async function queryLiveAgentTelemetry(
+  targetHost = '127.0.0.1',
+  port?: number,
+  timeoutMs = 2400
+): Promise<LiveAgentTelemetrySnapshot> {
+  const cfg = await loadDaemonConfig();
+  const effectivePort = Number(port || cfg.port || process.env.CST_AGENT_PORT || 8765);
+  const probe = await probeTcpPortWithRtt(targetHost, effectivePort, 300);
+  if (!probe.open) {
+    return {
+      reachable: false,
+      version: null,
+      protocolVersion: null,
+      capabilities: [],
+      captureFps: 0,
+      connectedClientsCount: 0,
+      uptimeSec: null,
+      error: 'Host Agent offline',
+    };
+  }
+
+  const secret = await getControlSecret();
+  const isLocalTarget =
+    targetHost === '127.0.0.1' || targetHost === 'localhost' || targetHost === '::1';
+  const useTls = isLocalTarget ? Boolean(cfg.require_tls) : undefined;
+  const tlsFingerprint = isLocalTarget ? readLocalTlsCertFingerprint(getAppDataDir()) : undefined;
+
+  let waitTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearWaitTimer = () => {
+    if (waitTimer !== null) {
+      clearTimeout(waitTimer);
+      waitTimer = null;
+    }
+  };
+
+  const snap: LiveAgentTelemetrySnapshot = {
+    reachable: true,
+    version: null,
+    protocolVersion: null,
+    capabilities: [],
+    captureFps: 0,
+    connectedClientsCount: 0,
+    uptimeSec: null,
+    updateState: null,
+  };
+
+  try {
+    return await runEncryptedAgentRpc<LiveAgentTelemetrySnapshot>({
+      targetHost,
+      port: effectivePort,
+      secret,
+      useTls,
+      tlsFingerprint,
+      timeoutMs,
+      probeTimeoutMs: 350,
+      closeReason: 'Telemetry query complete',
+      probeTcpPort: probeTcpPortWithRtt,
+      onInvalidHost: (error) => ({ ...snap, reachable: false, error }),
+      onOffline: () => ({ ...snap, reachable: false, error: 'Host Agent offline' }),
+      onError: (error) => ({ ...snap, error }),
+      onTimeout: () => snap,
+      onCloseBeforeFinish: () => snap,
+      onVaultReady: (sendEncrypted, finish) => {
+        const reqId = `upd-stat-${Date.now()}`;
+        sendEncrypted(
+          0x10,
+          Buffer.from(
+            JSON.stringify({
+              app_version: APP_VERSION,
+              protocol_version: VERSION_META.protocolVersion,
+              capabilities: ['op_hello', 'op_update_trigger', 'x25519_aead'],
+            }),
+            'utf-8'
+          )
+        );
+        sendEncrypted(0x11, Buffer.from(JSON.stringify({ action: 'status', req_id: reqId }), 'utf-8'));
+        sendEncrypted(
+          0x0f,
+          Buffer.from(JSON.stringify({ action: 'health_snapshot', include_update_status: true }), 'utf-8')
+        );
+        waitTimer = setTimeout(() => {
+          clearWaitTimer();
+          finish(snap);
+        }, Math.max(400, timeoutMs - 250));
+      },
+      onDecryptedFrame: (opcode, payload, finish) => {
+        try {
+          const text = Buffer.from(payload).toString('utf-8');
+          if (!text.startsWith('{')) return;
+          const parsed = JSON.parse(text) as Record<string, any>;
+          if (opcode === 0x10) {
+            // OP_HELLO (0x10) immediate post-auth version negotiation
+            const helloVer = parsed.app_version || parsed.version;
+            if (helloVer) snap.version = String(helloVer);
+            if (parsed.protocol_version !== undefined) snap.protocolVersion = parsed.protocol_version;
+            if (parsed.min_protocol_version !== undefined) snap.minProtocolVersion = parsed.min_protocol_version;
+            if (Array.isArray(parsed.capabilities)) {
+              snap.capabilities = parsed.capabilities.map((c: unknown) => String(c));
+            }
+            if (snap.version && snap.updateState) {
+              clearWaitTimer();
+              finish(snap);
+            }
+          } else if (opcode === 0x11) {
+            // OP_UPDATE_TRIGGER (0x11) UPDATE_STATUS
+            if (parsed.app_version || parsed.current_version) {
+              snap.version = String(parsed.app_version || parsed.current_version);
+            }
+            if (parsed.protocol_version !== undefined) snap.protocolVersion = parsed.protocol_version;
+            snap.updateState = {
+              state: parsed.state,
+              currentVersion: parsed.current_version,
+              pendingVersion: parsed.pending_version,
+              previousVersion: parsed.previous_version,
+              bootAttempts: parsed.boot_attempts,
+            };
+            if (snap.version) {
+              clearWaitTimer();
+              finish(snap);
+            }
+          } else if (opcode === 0x02) {
+            snap.version = parsed.version ? String(parsed.version) : parsed.app_version ? String(parsed.app_version) : snap.version;
+            snap.protocolVersion = parsed.protocol_version ?? parsed.protocol ?? snap.protocolVersion;
+            snap.minProtocolVersion = parsed.min_protocol_version ?? snap.minProtocolVersion;
+            if (Array.isArray(parsed.capabilities)) {
+              snap.capabilities = parsed.capabilities.map((c: unknown) => String(c));
+            }
+            if (typeof parsed.capture_fps === 'number') snap.captureFps = parsed.capture_fps;
+            if (typeof parsed.connected_clients_count === 'number') {
+              snap.connectedClientsCount = parsed.connected_clients_count;
+            }
+            if (typeof parsed.uptime_sec === 'number') snap.uptimeSec = parsed.uptime_sec;
+            if (parsed.update_state && typeof parsed.update_state === 'object') {
+              snap.updateState = parsed.update_state;
+            }
+            if (snap.version) {
+              clearWaitTimer();
+              finish(snap);
+            }
+          } else if (opcode === 0x0f) {
+            const health = (parsed.health && typeof parsed.health === 'object' ? parsed.health : parsed) as Record<string, any>;
+            const foundVer = health.version || health.app_version || parsed.version || parsed.app_version;
+            if (foundVer) snap.version = String(foundVer);
+            if (health.protocol_version ?? parsed.protocol_version) {
+              snap.protocolVersion = health.protocol_version ?? parsed.protocol_version;
+            }
+            if (health.update_state || parsed.update_state) {
+              snap.updateState = (health.update_state || parsed.update_state) as Record<string, any>;
+            }
+            if (typeof health.capture_fps === 'number') snap.captureFps = health.capture_fps;
+            if (typeof health.uptime_sec === 'number') snap.uptimeSec = health.uptime_sec;
+            if (snap.version) {
+              clearWaitTimer();
+              finish(snap);
+            }
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      },
+    });
+  } finally {
+    clearWaitTimer();
+  }
+}
+
 async function getRealDaemonSnapshot() {
   const cfg = await loadDaemonConfig();
   const port = Number(cfg.port || process.env.CST_AGENT_PORT || 8765);
   const localIp = detectPrimaryLanIp();
   const probe = await probeTcpPortWithRtt('127.0.0.1', port, 300);
+  const liveTelemetry = probe.open ? await queryLiveAgentTelemetry('127.0.0.1', port, 2300) : null;
 
   const totalMemBytes = os.totalmem();
   const freeMemBytes = os.freemem();
@@ -1182,7 +1488,8 @@ async function getRealDaemonSnapshot() {
   const ramPercent = Number(((usedMemBytes / Math.max(1, totalMemBytes)) * 100).toFixed(1));
   const cpus = os.cpus();
 
-  const elapsedSec = Math.max(0, Math.floor((Date.now() - daemonBootTime) / 1000));
+  const serverElapsedSec = Math.max(0, Math.floor((Date.now() - daemonBootTime) / 1000));
+  const elapsedSec = liveTelemetry?.uptimeSec ?? serverElapsedSec;
   const hrs = String(Math.floor(elapsedSec / 3600)).padStart(2, '0');
   const mins = String(Math.floor((elapsedSec % 3600) / 60)).padStart(2, '0');
   const secs = String(elapsedSec % 60).padStart(2, '0');
@@ -1190,14 +1497,20 @@ async function getRealDaemonSnapshot() {
   const hasManifest = hasAsInvokerManifestCached();
 
   const blacklistedDevices = Array.isArray(cfg.blacklisted_devices) ? cfg.blacklisted_devices : [];
+  const realAgentVersion = liveTelemetry?.version || null;
 
   return {
-    version: APP_VERSION,
-    protocol: PROTOCOL_VERSION,
+    version: realAgentVersion || (probe.open ? 'connected (unreported)' : 'offline'),
+    agentVersion: realAgentVersion,
+    controlServerVersion: APP_VERSION,
+    protocol: liveTelemetry?.protocolVersion ? String(liveTelemetry.protocolVersion) : PROTOCOL_VERSION,
+    minProtocolVersion: liveTelemetry?.minProtocolVersion ?? null,
+    capabilities: liveTelemetry?.capabilities ?? [],
     hostname: os.hostname() || 'LOCALHOST',
     osName: `${os.type()} ${os.release()} (${os.arch()})`,
     localIp,
     port,
+    allowLanWeb: ALLOW_LAN_WEB,
     isRunning: probe.open,
     isPaused: Boolean(cfg.paused) || !probe.open,
     agentReachable: probe.open,
@@ -1221,15 +1534,19 @@ async function getRealDaemonSnapshot() {
     pairingPin: cfg.pairing_pin && /^\d{6}$/.test(String(cfg.pairing_pin).trim()) ? String(cfg.pairing_pin).trim() : '',
     hasPairingToken: Boolean(cfg.pairing_token && String(cfg.pairing_token).trim().length >= 16),
     requireTls: Boolean(cfg.require_tls),
+    tlsFingerprint: readLocalTlsCertFingerprint(getAppDataDir()) || null,
     wsUri: `${cfg.require_tls ? 'wss' : 'ws'}://${localIp}:${port}`,
     uptime: `${hrs}:${mins}:${secs}`,
+    agentUptimeSec: liveTelemetry?.uptimeSec ?? null,
+    updateState: liveTelemetry?.updateState ?? null,
     cpuPercent: sampleRealCpuPercent(),
     cpuCores: cpus ? cpus.length : 1,
     ramPercent,
     ramUsedGb,
     ramTotalGb,
     diskPercent: sampleRealDiskPercent(),
-    captureFps: 0,
+    captureFps: liveTelemetry?.captureFps ?? 0,
+    connectedClientsCount: liveTelemetry?.connectedClientsCount ?? 0,
     connectedClients: Array.isArray(cfg.paired_clients) ? cfg.paired_clients : [],
     blacklistedDevices,
     activeAdapters: sampleActiveAdapters(),
@@ -1280,45 +1597,8 @@ app.get('/api/health', async (_req: Request, res: Response) => {
 let cachedReleasesPayload: { data: any; timestamp: number } | null = null;
 const RELEASES_CACHE_TTL_MS = 30_000;
 
-function compareSemver(aRaw: string, bRaw: string): number {
-  const clean = (s: string) =>
-    s
-      .replace(/^v/i, '')
-      .split('-')[0]
-      .split('.')
-      .map((n) => parseInt(n, 10) || 0);
-  const a = clean(aRaw);
-  const b = clean(bRaw);
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const av = a[i] || 0;
-    const bv = b[i] || 0;
-    if (av !== bv) return av > bv ? 1 : -1;
-  }
-  return 0;
-}
-
-function getSortedReleaseDirs(): string[] {
-  if (!fs.existsSync(RELEASES_PUBLIC_DIR)) return [];
-  return fs
-    .readdirSync(RELEASES_PUBLIC_DIR, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && /^v\d+/.test(d.name))
-    .map((d) => d.name)
-    .sort((a, b) => compareSemver(b, a));
-}
-
 function readFirstAvailableManifest(): any {
-  const candidates = Array.from(new Set([...getSortedReleaseDirs(), `v${APP_VERSION}`]));
-  for (const ver of candidates) {
-    const p = path.join(RELEASES_PUBLIC_DIR, ver, 'RELEASE_MANIFEST.json');
-    if (fs.existsSync(p)) {
-      try {
-        return JSON.parse(fs.readFileSync(p, 'utf-8'));
-      } catch {
-        // Continue
-      }
-    }
-  }
-  return null;
+  return releaseManager.readLatestLocalRelease().manifest;
 }
 
 app.get('/api/releases', (_req: Request, res: Response) => {
@@ -1327,21 +1607,34 @@ app.get('/api/releases', (_req: Request, res: Response) => {
     if (cachedReleasesPayload && now - cachedReleasesPayload.timestamp < RELEASES_CACHE_TTL_MS) {
       return res.json(cachedReleasesPayload.data);
     }
-    const manifest = readFirstAvailableManifest();
+    const local = releaseManager.readLatestLocalRelease();
     const patchNotesPath = path.join(ROOT_DIR, 'PATCH_NOTES.md');
     const patchNotes = fs.existsSync(patchNotesPath) ? fs.readFileSync(patchNotesPath, 'utf-8') : '';
-    const dirs = getSortedReleaseDirs();
 
     const payload = {
       success: true,
-      manifest,
-      availableVersions: dirs.length > 0 ? dirs : [`v${APP_VERSION}`],
+      manifest: local.manifest,
+      verification: local.verification,
+      availableVersions: local.availableVersions,
       patchNotes,
     };
     cachedReleasesPayload = { data: payload, timestamp: now };
     return res.json(payload);
   } catch (err: unknown) {
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to read release manifest' });
+  }
+});
+
+app.get('/api/releases/latest', async (req: Request, res: Response) => {
+  try {
+    const forceRefresh = req.query.refresh === '1' || req.query.force === 'true';
+    const merged = await releaseManager.getMergedLatestRelease(forceRefresh);
+    return res.json(merged);
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'Failed to resolve latest release manifest',
+    });
   }
 });
 
@@ -2050,8 +2343,8 @@ app.post('/api/daemon/action', requireControlAuth, async (req: Request, res: Res
             require_hitl_approval: true,
             clipboard_sync_allowed: true,
             auto_ban_intrusion: true,
-            require_hmac_auth: false,
-            require_aead: false,
+            require_hmac_auth: true,
+            require_aead: true,
           });
         }
         addServerLog('SECURITY', `Applied security profile: ${String(profile || 'balanced').toUpperCase()}.`);
@@ -2109,7 +2402,13 @@ app.get('/api/setup/info', requireControlAuth, async (_req: Request, res: Respon
       ipv4: snap.localIp,
       mac: '',
     };
-    const webOrigin = `http://${snap.localIp}:${PORT}`;
+    const lanWebReachable =
+      ALLOW_LAN_WEB ||
+      BIND_HOST === '0.0.0.0' ||
+      BIND_HOST === '::' ||
+      BIND_HOST === '[::]' ||
+      BIND_HOST === snap.localIp;
+    const webOrigin = lanWebReachable ? `http://${snap.localIp}:${PORT}` : `http://127.0.0.1:${PORT}`;
     const pairParams = new URLSearchParams({
       pair_ip: snap.localIp,
       pair_port: String(snap.port),
@@ -2120,6 +2419,15 @@ app.get('/api/setup/info', requireControlAuth, async (_req: Request, res: Respon
     });
     const proto = snap.requireTls ? 'wss' : 'ws';
     const ainetPairUri = `ainet://pair?proto=${proto}&host=${snap.localIp}&port=${snap.port}${snap.pairingPin ? `&pin=${snap.pairingPin}` : ''}`;
+    const webPairUrl = lanWebReachable ? `${webOrigin}/#${pairParams.toString()}` : null;
+    const latestLocal = releaseManager.readLatestLocalRelease();
+    const manifestTag = latestLocal.manifest?.tag || `v${APP_VERSION}`;
+    const findArtifactUrl = (kind: string, fallbackName: string, abi?: string) => {
+      const match = latestLocal.manifest?.artifacts?.find(
+        (a) => a.kind === kind && (!abi || a.abi === abi || a.filename.includes(abi))
+      );
+      return match?.downloadUrl || `/releases/${manifestTag}/${fallbackName}`;
+    };
 
     return res.json({
       success: true,
@@ -2130,17 +2438,21 @@ app.get('/api/setup/info', requireControlAuth, async (_req: Request, res: Respon
         daemonPort: snap.port,
         webPort: PORT,
         allowLanWeb: ALLOW_LAN_WEB,
+        lanWebReachable,
         mac: primaryAdapter.mac,
         adapterName: primaryAdapter.name,
         wsUri: snap.wsUri,
         pairingPin: snap.pairingPin,
         daemonOnline: snap.isRunning,
+        agentVersion: snap.agentVersion,
+        controlServerVersion: snap.controlServerVersion,
         webOrigin,
-        mobilePairUrl: `${webOrigin}/#${pairParams.toString()}`,
+        webPairUrl,
+        mobilePairUrl: webPairUrl || ainetPairUri,
         ainetPairUri,
-        exeDownloadUrl: `/releases/v${APP_VERSION}/AI_NetController_HostAgent_v${APP_VERSION}_win64.exe`,
-        apkDownloadUrl: `/releases/v${APP_VERSION}/AI_NetController_v${APP_VERSION}_arm64-v8a.apk`,
-        portableZipUrl: `/releases/v${APP_VERSION}/AI_NetController_HostAgent_v${APP_VERSION}_win64_portable.zip`,
+        exeDownloadUrl: findArtifactUrl('exe', `AI_NetController_HostAgent_${manifestTag}_win64.exe`),
+        apkDownloadUrl: findArtifactUrl('apk', `AI_NetController_${manifestTag}_arm64-v8a.apk`, 'arm64-v8a'),
+        portableZipUrl: findArtifactUrl('zip', `AI_NetController_HostAgent_${manifestTag}_win64_portable.zip`),
         launcherDownloadUrl: '/api/setup/windows-launcher',
       },
     });
@@ -2193,7 +2505,6 @@ app.get('/api/setup/windows-launcher', requireControlAuth, async (_req: Request,
 // REAL UPDATE STATUS / CHECK / EXECUTION PIPELINE
 // =====================================================================
 let cachedPythonVersion: string | null = null;
-let cachedLatestGitHubRelease: { tag: string; htmlUrl: string; body: string; fetchedAt: number } | null = null;
 
 function getValidatedOllamaBase(): string | null {
   const configured =
@@ -2216,76 +2527,6 @@ async function queryOllamaInstalledModels(): Promise<Array<{ name: string; size?
   }
 }
 
-async function queryLatestGitLabRelease(now: number) {
-  try {
-    const resp = await fetch(
-      'https://gitlab.com/api/v4/projects/ryu-group7483245%2Fai-netcontroller/releases?per_page=5',
-      {
-        headers: { Accept: 'application/json', 'User-Agent': `AI-NetController/${APP_VERSION}` },
-        signal: AbortSignal.timeout(4500),
-      }
-    );
-    if (!resp.ok) {
-      return { release: null, error: `GitLab API returned HTTP ${resp.status}` };
-    }
-    const data: any = await resp.json();
-    const first = Array.isArray(data) ? data[0] : data;
-    if (first?.tag_name) {
-      const tag = String(first.tag_name);
-      cachedLatestGitHubRelease = {
-        tag,
-        htmlUrl: String(
-          first._links?.self ||
-            `https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/${encodeURIComponent(tag)}`
-        ),
-        body: String(first.description || '').slice(0, 600),
-        fetchedAt: now,
-      };
-      return { release: cachedLatestGitHubRelease, error: null };
-    }
-    return { release: null, error: 'No tag_name found in GitLab response' };
-  } catch (err: unknown) {
-    return { release: null, error: err instanceof Error ? err.message : 'GitLab unreachable' };
-  }
-}
-
-async function queryLatestGitHubRelease(force = false) {
-  const now = Date.now();
-  if (!force && cachedLatestGitHubRelease && now - cachedLatestGitHubRelease.fetchedAt < 300_000) {
-    return { release: cachedLatestGitHubRelease, error: null as string | null };
-  }
-  let ghError = 'No tag_name found in GitHub response';
-  try {
-    const resp = await fetch('https://api.github.com/repos/SemO2077/AI-NetController/releases?per_page=5', {
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': `AI-NetController/${APP_VERSION}` },
-      signal: AbortSignal.timeout(4500),
-    });
-    if (!resp.ok) {
-      ghError = `GitHub API returned HTTP ${resp.status}`;
-    } else {
-      const data: any = await resp.json();
-      const first = Array.isArray(data) ? data[0] : data;
-      if (first?.tag_name) {
-        cachedLatestGitHubRelease = {
-          tag: String(first.tag_name),
-          htmlUrl: String(first.html_url || 'https://github.com/SemO2077/AI-NetController/releases'),
-          body: String(first.body || '').slice(0, 600),
-          fetchedAt: now,
-        };
-        return { release: cachedLatestGitHubRelease, error: null };
-      }
-    }
-  } catch (err: unknown) {
-    ghError = err instanceof Error ? err.message : 'GitHub unreachable';
-  }
-
-  const glRes = await queryLatestGitLabRelease(now);
-  if (glRes.release) {
-    return glRes;
-  }
-  return { release: null, error: `${ghError}; ${glRes.error}` };
-}
-
 async function buildRealUpdateInventory(checkRemote = false) {
   if (!cachedPythonVersion) {
     cachedPythonVersion = await new Promise<string>((resolve) => {
@@ -2300,37 +2541,73 @@ async function buildRealUpdateInventory(checkRemote = false) {
     });
   }
 
-  const [ollamaModels, ghCheck] = await Promise.all([
+  const cfg = await loadDaemonConfig();
+  const daemonPort = Number(cfg.port || process.env.CST_AGENT_PORT || 8765);
+
+  const [ollamaModels, mergedRelease, agentTelemetry] = await Promise.all([
     queryOllamaInstalledModels(),
-    checkRemote ? queryLatestGitHubRelease(true) : Promise.resolve({ release: cachedLatestGitHubRelease, error: null }),
+    releaseManager.getMergedLatestRelease(checkRemote),
+    queryLiveAgentTelemetry('127.0.0.1', daemonPort, 2200),
   ]);
 
-  const latestTag = ghCheck.release?.tag || `v${APP_VERSION}`;
-  const isNewerRemote = compareSemver(latestTag, APP_VERSION) > 0;
+  const latestTag = mergedRelease.latestTag || `v${APP_VERSION}`;
+  const latestManifest = mergedRelease.manifest;
+  const verification = mergedRelease.verification;
+  const mirrors = mergedRelease.mirrors || buildReleaseMirrors(latestTag);
 
-  const components = [
+  const connectedAgentVer = agentTelemetry.version ? (agentTelemetry.version.startsWith('v') ? agentTelemetry.version : `v${agentTelemetry.version}`) : null;
+  const agentUpdateAvailable = Boolean(connectedAgentVer && compareSemver(latestTag, connectedAgentVer) > 0);
+  const serverUpdateAvailable = compareSemver(latestTag, APP_VERSION) > 0;
+
+  const winExeArtifact = latestManifest?.artifacts?.find((a) => a.kind === 'exe');
+  const winZipArtifact = latestManifest?.artifacts?.find((a) => a.kind === 'zip');
+  const apkArtifact = latestManifest?.artifacts?.find((a) => a.kind === 'apk');
+
+  const components: Array<Record<string, any>> = [
     {
       id: 'cst-host-agent',
-      name: 'AI NetController Control & Host Suite',
-      category: 'agent' as const,
-      currentVersion: `v${APP_VERSION}`,
+      name: 'Windows Host Agent (Live Connected Daemon)',
+      category: 'core_system' as const,
+      engineType: 'host_daemon' as const,
+      currentVersion: connectedAgentVer || (agentTelemetry.reachable ? 'connected (unreported)' : 'offline'),
       latestVersion: latestTag,
-      status: isNewerRemote ? ('available' as const) : ('up_to_date' as const),
-      size: 'Release Bundle',
-      lastChecked: checkRemote ? 'Just now' : cachedLatestGitHubRelease ? 'Cached' : 'Local check',
-      changelog: ghCheck.release?.body || `Installed Beta ${APP_VERSION_LABEL}`,
-      downloadUrl: ghCheck.release?.htmlUrl,
+      agentReachable: agentTelemetry.reachable,
+      protocolVersion: agentTelemetry.protocolVersion,
+      minCompatibleAgent: latestManifest?.minCompatibleAgent || mergedRelease.versionMeta.minCompatibleAgent,
+      status: !agentTelemetry.reachable
+        ? ('offline' as const)
+        : !connectedAgentVer
+        ? ('unknown' as const)
+        : agentUpdateAvailable
+        ? ('available' as const)
+        : ('up_to_date' as const),
+      size: winExeArtifact?.sizeFormatted || winZipArtifact?.sizeFormatted || 'Release Bundle',
+      sha256: winExeArtifact?.sha256 || winZipArtifact?.sha256 || null,
+      ed25519Status: verification.ed25519Status,
+      ed25519Reason: verification.ed25519Reason,
+      mirrors,
+      artifacts: latestManifest?.artifacts || [],
+      updateState: agentTelemetry.updateState || null,
+      lastChecked: checkRemote ? 'Just now' : mergedRelease.fromCache ? 'Cached (ETag)' : 'Local manifest',
+      changelog: mergedRelease.releaseNotes || `Latest release ${latestTag}`,
+      downloadUrl: winExeArtifact?.mirrors?.github || mirrors.github,
     },
     {
-      id: 'ast-security-rules',
-      name: 'Command AST Firewall Policy Engine',
-      category: 'security' as const,
-      currentVersion: `v${APP_VERSION}-strict`,
-      latestVersion: `v${APP_VERSION}-strict`,
-      status: 'up_to_date' as const,
-      size: 'Built-in Module',
-      lastChecked: 'Just now',
-      changelog: 'NFKC normalization, LOLBin denylist, DPAPI vault, & biometric-bound execution.',
+      id: 'control-server',
+      name: 'Control Server & Web Console',
+      category: 'core_system' as const,
+      engineType: 'host_daemon' as const,
+      currentVersion: `v${APP_VERSION}`,
+      latestVersion: latestTag,
+      status: serverUpdateAvailable ? ('available' as const) : ('up_to_date' as const),
+      size: 'Node + Vite SPA',
+      sha256: apkArtifact?.sha256 || winZipArtifact?.sha256 || null,
+      ed25519Status: verification.ed25519Status,
+      ed25519Reason: verification.ed25519Reason,
+      mirrors,
+      lastChecked: checkRemote ? 'Just now' : mergedRelease.fromCache ? 'Cached (ETag)' : 'Local manifest',
+      changelog: mergedRelease.releaseNotes || `Running Control Server v${APP_VERSION} (${APP_VERSION_LABEL})`,
+      downloadUrl: mirrors.github,
     },
   ];
 
@@ -2339,7 +2616,8 @@ async function buildRealUpdateInventory(checkRemote = false) {
     components.push({
       id: m.name,
       name: `Ollama Local Model: ${m.name}`,
-      category: 'agent' as const,
+      category: 'ai_model' as const,
+      engineType: 'ai_engine' as const,
       currentVersion: 'installed',
       latestVersion: 'installed',
       status: 'up_to_date' as const,
@@ -2353,7 +2631,17 @@ async function buildRealUpdateInventory(checkRemote = false) {
   return {
     components,
     ollamaCount: ollamaModels.length,
-    remoteCheckError: ghCheck.error,
+    remoteCheckError: mergedRelease.remoteCheckError,
+    agentTelemetry,
+    latestRelease: {
+      tag: latestTag,
+      source: mergedRelease.source,
+      channel: mergedRelease.versionMeta.channel,
+      verification,
+      mirrors,
+      manifest: latestManifest,
+      releaseNotes: mergedRelease.releaseNotes,
+    },
   };
 }
 
@@ -2365,8 +2653,12 @@ app.get('/api/update/status', requireControlAuth, async (_req: Request, res: Res
       timestamp: new Date().toISOString(),
       nodeVersion: process.version,
       pythonVersion: cachedPythonVersion,
+      controlServerVersion: `v${APP_VERSION}`,
       aiModels: aiCompanion.getAllModels().map((m) => m.id),
-      agentVersion: `v${APP_VERSION}`,
+      agentVersion: inv.agentTelemetry.version ? (inv.agentTelemetry.version.startsWith('v') ? inv.agentTelemetry.version : `v${inv.agentTelemetry.version}`) : null,
+      agentReachable: inv.agentTelemetry.reachable,
+      agentUpdateState: inv.agentTelemetry.updateState || null,
+      latestRelease: inv.latestRelease,
       components: inv.components,
       updatesAvailableCount: inv.components.filter((c) => c.status === 'available').length,
       ollamaConnected: inv.ollamaCount > 0,
@@ -2385,6 +2677,9 @@ app.post('/api/update/check', requireControlAuth, async (_req: Request, res: Res
       success: true,
       timestamp: new Date().toISOString(),
       checkedComponents: inv.components,
+      latestRelease: inv.latestRelease,
+      agentReachable: inv.agentTelemetry.reachable,
+      agentVersion: inv.agentTelemetry.version,
       remoteCheckError: inv.remoteCheckError,
       systemInfo: {
         nodeVersion: process.version,
@@ -2399,14 +2694,118 @@ app.post('/api/update/check', requireControlAuth, async (_req: Request, res: Res
   }
 });
 
+async function dispatchHostAgentSelfUpdate(
+  targetHost: string,
+  port: number,
+  payload: Record<string, unknown>,
+  timeoutMs = 20_000
+): Promise<{ ok: boolean; status?: string; message?: string; updateState?: Record<string, any>; error?: string; unsupported?: boolean }> {
+  const cfg = await loadDaemonConfig();
+  const secret = await getControlSecret();
+  const isLocalTarget = targetHost === '127.0.0.1' || targetHost === 'localhost' || targetHost === '::1';
+  const useTls = isLocalTarget ? Boolean(cfg.require_tls) : undefined;
+  const tlsFingerprint = isLocalTarget ? readLocalTlsCertFingerprint(getAppDataDir()) : undefined;
+  const reqId = `upd-apply-${Date.now()}`;
+
+  return runEncryptedAgentRpc<{
+    ok: boolean;
+    status?: string;
+    message?: string;
+    updateState?: Record<string, any>;
+    error?: string;
+    unsupported?: boolean;
+  }>({
+    targetHost,
+    port,
+    secret,
+    useTls,
+    tlsFingerprint,
+    timeoutMs,
+    probeTimeoutMs: 500,
+    closeReason: 'Agent update dispatch complete',
+    probeTcpPort: probeTcpPortWithRtt,
+    onInvalidHost: (error) => ({ ok: false, error }),
+    onOffline: (wsHost, safePort) => ({
+      ok: false,
+      error: `Host Agent is offline at ${wsHost}:${safePort}. Start AI_NetController_HostAgent first.`,
+    }),
+    onError: (error) => ({ ok: false, error }),
+    onTimeout: () => ({ ok: false, error: 'Timed out waiting for Host Agent update acknowledgment.' }),
+    onCloseBeforeFinish: (code, reason) => ({
+      ok: false,
+      error: reason || `Host Agent closed connection during update handshake (code ${code})`,
+    }),
+    onVaultReady: (sendEncrypted) => {
+      // OP_UPDATE_TRIGGER (0x11): canonical { action: "apply", manifest_url, sig_url, manifest, signature_b64, req_id }
+      sendEncrypted(0x11, Buffer.from(JSON.stringify({ ...payload, action: 'apply', req_id: reqId }), 'utf-8'));
+    },
+    onDecryptedFrame: (opcode, framePayload, finish) => {
+      try {
+        const text = Buffer.from(framePayload).toString('utf-8');
+        if (opcode === 0xee) {
+          const errMsg = text || 'Host Agent rejected update command';
+          if (/unknown opcode/i.test(errMsg)) {
+            finish({ ok: false, unsupported: true, error: errMsg });
+          } else {
+            finish({ ok: false, error: errMsg });
+          }
+          return;
+        }
+        if (opcode === 0x11 || opcode === 0x0f) {
+          const parsed = JSON.parse(text) as Record<string, any>;
+          if (parsed.req_id && parsed.req_id !== reqId) return;
+          const ev = String(parsed.event || '').toUpperCase();
+          if (ev === 'UPDATE_ERROR' || (!parsed.ok && parsed.error)) {
+            finish({
+              ok: false,
+              error: String(parsed.error || 'Host Agent rejected update'),
+              updateState: parsed.update_state || parsed.updateState,
+            });
+            return;
+          }
+          if (ev === 'UPDATE_APPLYING') {
+            finish({
+              ok: true,
+              status: 'applying',
+              message: `Host Agent applying ${parsed.version || ''} (relaunch exit code ${parsed.exit_code ?? 42})`,
+              updateState: {
+                state: 'PENDING_VERIFY',
+                pendingVersion: parsed.version,
+              },
+            });
+            return;
+          }
+          if (ev === 'UPDATE_UP_TO_DATE') {
+            finish({
+              ok: true,
+              status: 'up_to_date',
+              message: `Host Agent is already up to date (${parsed.current_version || ''})`,
+            });
+            return;
+          }
+          finish({
+            ok: Boolean(parsed.ok),
+            status: parsed.status ? String(parsed.status) : 'applying',
+            message: parsed.message ? String(parsed.message) : undefined,
+            updateState: parsed.update_state || parsed.updateState,
+            error: parsed.error ? String(parsed.error) : undefined,
+          });
+        }
+      } catch {
+        finish({ ok: false, error: 'Malformed update response from Host Agent' });
+      }
+    },
+  });
+}
+
 app.post('/api/update/execute', requireControlAuth, async (req: Request, res: Response) => {
   const start = Date.now();
-  const { componentId } = req.body || {};
+  const { componentId, targetIp: rawTargetIp, hostPort, force } = req.body || {};
   const target = String(componentId || 'ALL').trim();
   const logs: string[] = [];
 
   try {
-    if (target !== 'ALL' && target !== 'cst-host-agent' && target !== 'ast-security-rules') {
+    if (target !== 'ALL' && target !== 'cst-host-agent' && target !== 'control-server') {
       if (!/^[a-zA-Z0-9._:/-]{1,128}$/.test(target) || target.includes('..')) {
         return res.status(400).json({ success: false, error: 'Invalid model/component identifier', logs });
       }
@@ -2443,24 +2842,163 @@ app.post('/api/update/execute', requireControlAuth, async (req: Request, res: Re
       }
       const pullJson: any = await resp.json();
       logs.push(`[OLLAMA] Status: ${pullJson?.status || 'success'}`);
-    } else {
-      const ghCheck = await queryLatestGitHubRelease(true);
-      const latestTag = ghCheck.release?.tag || `v${APP_VERSION}`;
-      if (compareSemver(latestTag, APP_VERSION) > 0 && ghCheck.release) {
-        logs.push(`[RELEASE] Newer version ${latestTag} available at: ${ghCheck.release.htmlUrl}`);
-        logs.push('[INFO] Download and run the signed installer or pull git main to upgrade binary builds.');
-      } else if (ghCheck.error) {
-        logs.push(`[WARN] Could not contact GitHub/GitLab Releases (${ghCheck.error}); local packages verified unchanged.`);
-      } else {
-        logs.push(`[VERIFIED] Installed suite v${APP_VERSION} matches latest GitHub/GitLab release (${latestTag}).`);
-      }
+      const inv = await buildRealUpdateInventory(false);
+      return res.json({
+        success: true,
+        componentId: target,
+        updateStatus: 'completed',
+        logs,
+        components: inv.components,
+        durationMs: Date.now() - start,
+        timestamp: new Date().toISOString(),
+      });
     }
 
+    const merged = await releaseManager.getMergedLatestRelease(true);
+    const latestTag = merged.latestTag || `v${APP_VERSION}`;
+    const verification = merged.verification;
+
+    if (verification.ed25519Status === 'invalid') {
+      logs.push(`[SECURITY] Ed25519 manifest signature INVALID for ${latestTag}: ${verification.ed25519Reason || 'verification failed'}`);
+      return res.status(502).json({
+        success: false,
+        componentId: target,
+        updateStatus: 'error',
+        error: `Aborted update: Ed25519 manifest signature verification failed for ${latestTag}.`,
+        verification,
+        logs,
+      });
+    }
+
+    if (target === 'control-server') {
+      const serverBehind = compareSemver(latestTag, APP_VERSION) > 0;
+      logs.push(
+        serverBehind
+          ? `[CONTROL SERVER] Control Server v${APP_VERSION} is behind ${latestTag}. Update via git pull / release archive (manual restart required).`
+          : `[CONTROL SERVER] Running Control Server v${APP_VERSION} matches ${latestTag}.`
+      );
+      const inv = await buildRealUpdateInventory(false);
+      return res.status(serverBehind ? 409 : 200).json({
+        success: !serverBehind,
+        componentId: target,
+        updateStatus: serverBehind ? 'manual_required' : 'up_to_date',
+        requiresManualUpdate: serverBehind,
+        mirrors: merged.mirrors,
+        verification,
+        error: serverBehind
+          ? `Control Server self-update requires pulling ${latestTag} and restarting Node.`
+          : undefined,
+        logs,
+        components: inv.components,
+        durationMs: Date.now() - start,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    // Real Host Agent update dispatch
+    const cfg = await loadDaemonConfig();
+    const targetHost = String(rawTargetIp || '127.0.0.1').trim();
+    if (!isAllowedAgentTargetIp(targetHost)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Disallowed target Host Agent IP (RFC1918 LAN / loopback only)',
+        logs,
+      });
+    }
+    const parsedPort = Number(hostPort);
+    const targetPort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+      ? parsedPort
+      : Number(cfg.port || 8765);
+
+    const telemetry = await queryLiveAgentTelemetry(targetHost, targetPort, 2200);
+    if (!telemetry.reachable) {
+      logs.push(`[HOST AGENT] Offline at ${targetHost}:${targetPort} — cannot trigger remote self-update.`);
+      const inv = await buildRealUpdateInventory(false);
+      return res.status(503).json({
+        success: false,
+        componentId: target,
+        updateStatus: 'offline',
+        requiresManualUpdate: true,
+        mirrors: merged.mirrors,
+        verification,
+        error: `Host Agent is offline at ${targetHost}:${targetPort}. Launch it or download ${latestTag} manually.`,
+        logs,
+        components: inv.components,
+        durationMs: Date.now() - start,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    const currentAgentVer = telemetry.version ? (telemetry.version.startsWith('v') ? telemetry.version : `v${telemetry.version}`) : null;
+    if (!force && currentAgentVer && compareSemver(latestTag, currentAgentVer) <= 0) {
+      logs.push(`[VERIFIED] Connected Host Agent (${currentAgentVer}) is already up to date with ${latestTag}.`);
+      const inv = await buildRealUpdateInventory(false);
+      return res.json({
+        success: true,
+        componentId: target,
+        updateStatus: 'up_to_date',
+        agentVersion: currentAgentVer,
+        latestTag,
+        verification,
+        mirrors: merged.mirrors,
+        logs,
+        components: inv.components,
+        durationMs: Date.now() - start,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    logs.push(
+      `[HOST AGENT] Triggering verified update ${currentAgentVer || 'unknown'} -> ${latestTag} on ${targetHost}:${targetPort} (Ed25519: ${verification.ed25519Status})...`
+    );
+
+    const manifestUrl =
+      merged.manifest?.mirrors?.github
+        ? `${merged.manifest.mirrors.github.replace('/releases/tag/', '/releases/download/')}/RELEASE_MANIFEST.json`
+        : undefined;
+    const sigUrl = manifestUrl ? `${manifestUrl}.sig` : undefined;
+
+    const rpcRes = await dispatchHostAgentSelfUpdate(targetHost, targetPort, {
+      action: 'apply',
+      manifest_url: manifestUrl,
+      sig_url: sigUrl,
+      manifest: merged.manifest,
+      signature_b64: merged.signatureRawText ? merged.signatureRawText.trim() : undefined,
+    });
+
+    if (!rpcRes.ok) {
+      const reason = rpcRes.unsupported
+        ? `Connected Host Agent (${currentAgentVer || 'legacy'}) does not support remote self-update RPC; install ${latestTag} manually.`
+        : rpcRes.error || 'Host Agent update dispatch failed.';
+      logs.push(`[HOST AGENT ERROR] ${reason}`);
+      const inv = await buildRealUpdateInventory(false);
+      return res.status(rpcRes.unsupported ? 501 : 502).json({
+        success: false,
+        componentId: target,
+        updateStatus: 'error',
+        requiresManualUpdate: Boolean(rpcRes.unsupported),
+        mirrors: merged.mirrors,
+        verification,
+        error: reason,
+        logs,
+        components: inv.components,
+        durationMs: Date.now() - start,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    logs.push(`[HOST AGENT] ${rpcRes.message || `Update command accepted (status=${rpcRes.status || 'applying'})`}`);
     const inv = await buildRealUpdateInventory(false);
     return res.json({
       success: true,
       componentId: target,
       updateAll: target === 'ALL',
+      updateStatus: rpcRes.status || 'applying',
+      agentVersion: currentAgentVer,
+      latestTag,
+      updateState: rpcRes.updateState || null,
+      verification,
+      mirrors: merged.mirrors,
       logs,
       components: inv.components,
       durationMs: Date.now() - start,
@@ -2469,6 +3007,7 @@ app.post('/api/update/execute', requireControlAuth, async (req: Request, res: Re
   } catch (err: unknown) {
     return res.status(500).json({
       success: false,
+      updateStatus: 'error',
       error: err instanceof Error ? err.message : 'Update execution failed',
       logs,
     });
@@ -3109,40 +3648,9 @@ function consumeConfirmationToken(confirmationId: unknown, command: string, targ
   return true;
 }
 
-const SCRUBBED_CHILD_ENV_KEYS = new Set([
-  'GEMINI_API_KEY',
-  'API_KEY',
-  'CST_AGENT_SECRET',
-  'AI_AGENT_SECRET',
-  'WEB_CONTROL_SECRET',
-  'OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
-  'OPENROUTER_API_KEY',
-  'GROQ_API_KEY',
-  'DEEPSEEK_API_KEY',
-  'HF_TOKEN',
-  'HUGGINGFACE_API_KEY',
-  'GITHUB_TOKEN',
-  'GH_TOKEN',
-  'GITLAB_TOKEN',
-  'GL_TOKEN',
-  'AWS_SECRET_ACCESS_KEY',
-  'NPM_TOKEN',
-]);
-
-function createSafeChildEnv(): NodeJS.ProcessEnv {
-  const safeEnv: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (!SCRUBBED_CHILD_ENV_KEYS.has(k.toUpperCase())) {
-      safeEnv[k] = v;
-    }
-  }
-  return safeEnv;
-}
-
 app.post('/api/command/execute', requireControlAuth, async (req: Request, res: Response) => {
   try {
-    const { command, hostId, hostIp, confirmationId } = req.body || {};
+    const { command, hostId, hostIp, hostPort, confirmationId } = req.body || {};
     const inspection = inspectCommandSecurity(command);
 
     if (inspection.blocked) {
@@ -3170,8 +3678,10 @@ app.post('/api/command/execute', requireControlAuth, async (req: Request, res: R
       }
     }
 
+    const parsedPort = Number(hostPort);
+    const hasExplicitPort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535;
     const cfg = await loadDaemonConfig();
-    const daemonPort = Number(cfg.port || 8765);
+    const daemonPort = hasExplicitPort ? parsedPort : Number(cfg.port || 8765);
 
     // Route execution strictly through the live sandboxed Python Host Agent (never local Node exec)
     const agentExec = await dispatchLiveAgentCommand(
@@ -3392,11 +3902,22 @@ function parseActionDirectives(text: string): ParsedAiAction[] {
 }
 
 async function executePcControlAction(
-  action: Partial<ParsedAiAction> & { type: string; mac?: string; hostIp?: string; confirmationId?: string }
+  action: Partial<ParsedAiAction> & {
+    type: string;
+    mac?: string;
+    hostIp?: string;
+    hostPort?: number;
+    port?: number;
+    confirmationId?: string;
+  }
 ) {
   const startTime = Date.now();
   const cfg = await loadDaemonConfig();
-  const daemonPort = Number(cfg.port || 8765);
+  const rawActionPort = Number(action.hostPort ?? action.port);
+  const daemonPort =
+    Number.isInteger(rawActionPort) && rawActionPort >= 1 && rawActionPort <= 65535
+      ? rawActionPort
+      : Number(cfg.port || 8765);
   const target = action.target || os.hostname() || 'LOCALHOST';
   const targetIp = String(action.hostIp || '127.0.0.1').trim();
   if (!isAllowedAgentTargetIp(targetIp)) {
@@ -3458,7 +3979,7 @@ async function executePcControlAction(
           ? { security_profile: 'zero_trust', require_hitl_approval: true, auto_ban_intrusion: true, subnet_geofence_only: true, clipboard_sync_allowed: false, view_only_mode: false, require_hmac_auth: true, require_aead: true }
           : cmd === 'view_only'
           ? { security_profile: 'view_only', view_only_mode: true, require_hitl_approval: true, clipboard_sync_allowed: false }
-          : { security_profile: 'balanced', view_only_mode: false, require_hitl_approval: true, clipboard_sync_allowed: true, require_hmac_auth: false, require_aead: false }
+          : { security_profile: 'balanced', view_only_mode: false, require_hitl_approval: true, clipboard_sync_allowed: true, require_hmac_auth: true, require_aead: true }
       );
       return {
         success: true,
@@ -4218,7 +4739,18 @@ async function startServer() {
   process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-startServer().catch((err) => {
-  console.error('[Server Start Failure]:', err);
-  process.exit(1);
-});
+const isMainModule = (() => {
+  try {
+    if (!process.argv[1]) return false;
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  } catch {
+    return false;
+  }
+})();
+
+if (isMainModule) {
+  startServer().catch((err) => {
+    console.error('[Server Start Failure]:', err);
+    process.exit(1);
+  });
+}

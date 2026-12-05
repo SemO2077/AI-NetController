@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
+import { spawnSync } from 'node:child_process';
 import {
   AiCompanionService,
   FleetHostRef,
@@ -59,10 +61,19 @@ async function runTests() {
         sanitizedCmd: String(cmd ?? ''),
       }),
       sendRealWolPacket: async () => {},
-      validateExternalHttpUrl: async (rawUrl: string) => ({
-        valid: /^https?:\/\//i.test(rawUrl),
-        normalized: rawUrl,
-      }),
+      validateExternalHttpUrl: async (rawUrl: string, opts?: { requireHttps?: boolean; allowLoopback?: boolean }) => {
+        if (opts?.requireHttps) {
+          return {
+            valid: /^https:\/\//i.test(rawUrl),
+            normalized: rawUrl,
+            error: /^https:\/\//i.test(rawUrl) ? undefined : 'HTTPS required for cloud API keys',
+          };
+        }
+        return {
+          valid: /^https?:\/\//i.test(rawUrl),
+          normalized: rawUrl,
+        };
+      },
       isAllowedAgentTargetIp: () => true,
       probeTcpPortWithRtt: async () => ({ open: false, rttMs: 0 }),
       dispatchLiveAgentCommand: async () => ({ ok: true, response: {} }),
@@ -360,6 +371,132 @@ async function runTests() {
       assert.match(rpcRes.error || '', /plaintext JSON/i, 'Rejection must explain plaintext JSON refusal');
     } finally {
       await new Promise<void>((resolve) => mitmServer.close(() => resolve()));
+    }
+
+    // 9. Regression tests: host_memory.json async mutex, [tool: case-insensitive, unknown model, HTTPS cloud keys, TLS pin fail-closed
+    const fanoutHosts = ['fan-1', 'fan-2', 'fan-3', 'fan-4', 'fan-5', 'fan-6'];
+    await Promise.all(
+      fanoutHosts.map((hid, idx) =>
+        service.updateHostMemoryHybrid(hid, {
+          op: 'add_fact',
+          fact: `Concurrent fact #${idx + 1} for ${hid}`,
+        })
+      )
+    );
+    const allAfterFanout = service.readAllMemory();
+    for (const hid of fanoutHosts) {
+      assert.ok(
+        allAfterFanout[hid]?.persistent?.some((f) => f.includes(hid)),
+        `Concurrent host_memory.json write lost update for ${hid}`
+      );
+    }
+
+    const lowerToolText = 'Checking [tool:{"tool":"discover_apps","args":{"category":"browser"}}] and [Tool:{"tool":"wol_wake","args":{}}] done.';
+    const lowerCalls = service.parseToolCalls(lowerToolText);
+    assert.equal(lowerCalls.length, 2, 'parseToolCalls must match [tool: / [Tool: case-insensitively');
+    assert.equal(lowerCalls[0].tool, 'discover_apps');
+    assert.equal(lowerCalls[1].tool, 'wol_wake');
+    const strippedLower = service.stripToolTags(lowerToolText);
+    assert.ok(!strippedLower.includes('discover_apps') && !strippedLower.includes('wol_wake'));
+
+    let unknownModelRejected = false;
+    try {
+      await service.callLlm({
+        modelId: 'nonexistent-bogus-model-xyz',
+        systemInstruction: 'test',
+        messages: [{ role: 'user', content: 'hi' }],
+      });
+    } catch (err: unknown) {
+      unknownModelRejected = /unknown or unsupported ai model/i.test(err instanceof Error ? err.message : '');
+    }
+    assert.equal(unknownModelRejected, true, 'Unknown model ID must throw instead of silently routing to gemini-2.5-flash');
+
+    const insecureCustom = await service.addOrUpdateCustomModel({
+      id: 'insecure-http-custom',
+      name: 'Insecure Custom',
+      provider: 'custom',
+      endpointUrl: 'http://cloud.example.com/v1/chat/completions',
+      apiKey: 'sk-secret-key',
+    });
+    assert.equal(insecureCustom.ok, false, 'Custom cloud model with http:// endpoint must be rejected (requireHttps: true)');
+
+    // TLS pinning verification against a real self-signed TLS server
+    const pyVenv = path.join(process.cwd(), '.venv', 'Scripts', 'python.exe');
+    const pyBin = fs.existsSync(pyVenv) ? pyVenv : (process.platform === 'win32' ? 'python' : 'python3');
+    const certGen = spawnSync(
+      pyBin,
+      [
+        '-c',
+        `import sys; sys.path.insert(0, "agent"); from tls_manager import ensure_tls_certificate; import json; c,k,fp = ensure_tls_certificate(cert_dir=sys.argv[1]); print(json.dumps({"cert":c,"key":k,"fp":fp}))`,
+        tmpDir,
+      ],
+      { encoding: 'utf-8' }
+    );
+    if (certGen.status === 0 && certGen.stdout.trim()) {
+      const tlsInfo = JSON.parse(certGen.stdout.trim()) as { cert: string; key: string; fp: string };
+      const tlsServer = tls.createServer(
+        {
+          cert: fs.readFileSync(tlsInfo.cert),
+          key: fs.readFileSync(tlsInfo.key),
+        },
+        (socket) => {
+          let buf = '';
+          socket.on('data', (chunk) => {
+            buf += chunk.toString('latin1');
+            if (!buf.includes('\r\n\r\n')) return;
+            const match = buf.match(/Sec-WebSocket-Key:\s*([^\r\n]+)/i);
+            if (!match) return;
+            const accept = crypto
+              .createHash('sha1')
+              .update(`${match[1].trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+              .digest('base64');
+            socket.write(
+              `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+            );
+            const spoof = Buffer.from('{"event":"ERROR","error":"tls_pin_verified"}', 'utf-8');
+            socket.write(Buffer.concat([Buffer.from([0x81, spoof.length]), spoof]));
+          });
+        }
+      );
+      await new Promise<void>((resolve) => tlsServer.listen(0, '127.0.0.1', () => resolve()));
+      const tlsPort = (tlsServer.address() as net.AddressInfo).port;
+      try {
+        const pinnedRes = await runEncryptedAgentRpc<{ ok: boolean; error?: string }>({
+          targetHost: '127.0.0.1',
+          port: tlsPort,
+          secret: 'test-psk-secret-0123456789',
+          useTls: true,
+          tlsFingerprint: tlsInfo.fp,
+          timeoutMs: 3000,
+          probeTcpPort: async () => ({ open: true, rttMs: 1 }),
+          onInvalidHost: (error) => ({ ok: false, error }),
+          onOffline: () => ({ ok: false, error: 'offline' }),
+          onError: (error) => ({ ok: false, error }),
+          onTimeout: () => ({ ok: false, error: 'timeout' }),
+          onVaultReady: () => {},
+          onDecryptedFrame: () => {},
+        });
+        assert.equal(pinnedRes.error, 'tls_pin_verified', 'Matching SHA-256 TLS pin must allow self-signed wss:// handshake');
+
+        const badPinRes = await runEncryptedAgentRpc<{ ok: boolean; error?: string }>({
+          targetHost: '127.0.0.1',
+          port: tlsPort,
+          secret: 'test-psk-secret-0123456789',
+          useTls: true,
+          tlsFingerprint: '0'.repeat(64),
+          timeoutMs: 3000,
+          probeTcpPort: async () => ({ open: true, rttMs: 1 }),
+          onInvalidHost: (error) => ({ ok: false, error }),
+          onOffline: () => ({ ok: false, error: 'offline' }),
+          onError: (error) => ({ ok: false, error }),
+          onTimeout: () => ({ ok: false, error: 'timeout' }),
+          onVaultReady: () => {},
+          onDecryptedFrame: () => {},
+        });
+        assert.match(badPinRes.error || '', /fingerprint mismatch/i, 'Wrong TLS pin must fail closed');
+      } finally {
+        await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
+      }
     }
 
     console.log('ALL AiCompanionService verification assertions passed!');

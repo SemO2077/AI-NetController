@@ -68,7 +68,7 @@ function downloadFile(filename: string, content: string, mime: string) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({

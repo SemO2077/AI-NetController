@@ -59,6 +59,8 @@ export enum Opcode {
   OP_DISPLAY_ENUM = 0x0D,
   OP_FRAME_ACK = 0x0E,
   OP_AI_CONTROL = 0x0F,
+  OP_HELLO = 0x10,
+  OP_UPDATE_TRIGGER = 0x11,
   OP_FRAME_SYNC = 0xED,
   OP_ERR = 0xEE,
   OP_ERROR = 0xEE,

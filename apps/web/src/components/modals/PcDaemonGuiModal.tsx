@@ -79,6 +79,7 @@ interface DaemonStateSnapshot {
   osName: string;
   localIp: string;
   port: number;
+  allowLanWeb?: boolean;
   wsUri: string;
   uptime: string;
   isRunning: boolean;
@@ -291,19 +292,35 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
   // Crisp high-contrast QR on pure white card for Daylight & Dark scanning
   useEffect(() => {
     if (!isOpen) return;
-    const baseOrigin =
-      window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
-        ? `http://${daemon.localIp}:${window.location.port || 3000}`
-        : window.location.origin;
-    const params = new URLSearchParams({
-      pair_ip: daemon.localIp,
-      pair_port: String(daemon.port),
-      pair_name: daemon.hostname,
-      pair_mac: primaryAdapterMac,
-      pair_os: daemon.osName?.toLowerCase().includes('linux') ? 'linux' : 'windows',
-      ...(daemon.pairingPin ? { pair_pin: daemon.pairingPin } : {}),
-    });
-    const pairUrl = `${baseOrigin}/#${params.toString()}`;
+    const isLocalhostUi =
+      window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    const useLanWebOrigin = Boolean(daemon.allowLanWeb) || !isLocalhostUi;
+    const proto = daemon.wsUri?.startsWith('wss://') ? 'wss' : 'ws';
+    const pairUrl = useLanWebOrigin
+      ? (() => {
+          const baseOrigin = isLocalhostUi
+            ? `http://${daemon.localIp}:${window.location.port || 3000}`
+            : window.location.origin;
+          const params = new URLSearchParams({
+            pair_ip: daemon.localIp,
+            pair_port: String(daemon.port),
+            pair_name: daemon.hostname,
+            pair_mac: primaryAdapterMac,
+            pair_os: daemon.osName?.toLowerCase().includes('linux') ? 'linux' : 'windows',
+            ...(daemon.pairingPin ? { pair_pin: daemon.pairingPin } : {}),
+          });
+          return `${baseOrigin}/#${params.toString()}`;
+        })()
+      : (() => {
+          const params = new URLSearchParams({
+            proto,
+            host: daemon.localIp,
+            port: String(daemon.port),
+            name: daemon.hostname,
+            ...(daemon.pairingPin ? { pin: daemon.pairingPin } : {}),
+          });
+          return `ainet://pair?${params.toString()}`;
+        })();
     let cancelled = false;
     QRCode.toDataURL(pairUrl, {
       width: 200,
@@ -321,6 +338,8 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
     isOpen,
     daemon.localIp,
     daemon.port,
+    daemon.allowLanWeb,
+    daemon.wsUri,
     daemon.hostname,
     daemon.osName,
     daemon.pairingPin,

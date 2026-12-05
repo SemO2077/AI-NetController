@@ -1,4 +1,4 @@
-import React, { Suspense, useEffect, useState } from 'react';
+import React, { Suspense } from 'react';
 import { useUIStore } from '../../store/uiStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { buildHostWsUri, pairHostWithPin, saveAuthToken } from '../../services/securityService';
@@ -103,13 +103,8 @@ export const ModalManager: React.FC<ModalManagerProps> = (props) => {
   const closeModal = useUIStore((s) => s.closeModal);
   const setActiveTab = useUIStore((s) => s.setActiveTab);
 
-  // Track opened modals so lazy chunks are only loaded on demand while keeping AnimatePresence exit animations smooth
-  const [mountedModals, setMountedModals] = useState<Record<string, boolean>>({});
-  useEffect(() => {
-    if (activeModal !== 'none') {
-      setMountedModals((prev) => (prev[activeModal] ? prev : { ...prev, [activeModal]: true }));
-    }
-  }, [activeModal]);
+  // Unmount closed modals immediately so heavy lazy trees do not leak memory or re-render in background
+  const isMounted = (key: string) => activeModal === key;
 
   const rawWolDevice =
     payload?.device || (payload && typeof payload === 'object' && 'id' in payload ? payload : null);
@@ -123,8 +118,6 @@ export const ModalManager: React.FC<ModalManagerProps> = (props) => {
       ? props.hosts.find((h) => h.id === payload.id) || payload
       : null;
   const liveScreenDevice = activeModal === 'screen' ? hostForDetails : null;
-
-  const isMounted = (key: string) => activeModal === key || Boolean(mountedModals[key]);
 
   return (
     <Suspense fallback={null}>
@@ -309,7 +302,6 @@ export const ModalManager: React.FC<ModalManagerProps> = (props) => {
             }
             if (hostData.pairingToken) {
               saveAuthToken(hostData.pairingToken, hostData.wsUri);
-              saveAuthToken(hostData.pairingToken);
               if (props.onConnectWs) {
                 props.onConnectWs(hostData.wsUri);
               }
@@ -355,7 +347,7 @@ export const ModalManager: React.FC<ModalManagerProps> = (props) => {
           onOpenAiTab={() => useUIStore.getState().setActiveTab('chat')}
           onAutoPairHost={async ({ ip, port, pin, hostname }) => {
             const name = hostname?.trim() || `PC-${ip}`;
-            const wsUri = `ws://${ip}:${port || 8765}`;
+            const wsUri = buildHostWsUri(ip, port || 8765);
             const hostId = `host-${ip.replace(/[^a-zA-Z0-9]/g, '-')}`;
             props.onAddHost?.({
               id: hostId,
