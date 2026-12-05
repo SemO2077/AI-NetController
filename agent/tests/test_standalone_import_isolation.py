@@ -54,8 +54,11 @@ class TestStandaloneImportIsolation(unittest.TestCase):
         """Skip un-mocked OS shortcut creation unless AI_ALLOW_HOST_MUTATION_TESTS=1."""
         if os.environ.get("AI_ALLOW_HOST_MUTATION_TESTS") != "1":
             self.skipTest("Skipping host-mutating --create-shortcut EXE test unless AI_ALLOW_HOST_MUTATION_TESTS=1")
+        sys.path.insert(0, os.path.join(REPO_ROOT, "agent"))
+        from daemon_config import get_app_version
+        ver = get_app_version()
         exe_path = os.path.join(
-            REPO_ROOT, "public", "releases", "v0.120.0", "AI_NetController_HostAgent_v0.120.0_win64.exe"
+            REPO_ROOT, "public", "releases", f"v{ver}", f"AI_NetController_HostAgent_v{ver}_win64.exe"
         )
         if os.path.exists(exe_path):
             with tempfile.TemporaryDirectory() as td:

@@ -37,6 +37,7 @@ import zlib
 import base64
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 import ipaddress
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Set, Tuple, Any
@@ -393,6 +394,7 @@ except ImportError:
 
 try:
     from daemon_config import (
+        get_app_version,
         get_config_path,
         get_config_revision,
         load_config,
@@ -401,6 +403,7 @@ try:
 except ImportError:
     try:
         from agent.daemon_config import (
+            get_app_version,
             get_config_path,
             get_config_revision,
             load_config,
@@ -417,6 +420,19 @@ except ImportError:
         save_config = lambda cfg: False
         get_config_path = lambda: ""
         get_config_revision = lambda: 0
+        get_app_version = lambda: "0.130.0"
+
+try:
+    import _version as _ver_mod  # type: ignore
+except ImportError:
+    try:
+        from agent import _version as _ver_mod  # type: ignore
+    except ImportError:
+        _ver_mod = None
+
+APP_PROTOCOL_VERSION = int(getattr(_ver_mod, "PROTOCOL_VERSION", 3) or 3)
+MIN_COMPATIBLE_PROTOCOL_VERSION = 2
+MIN_COMPATIBLE_CLIENT_VERSION = str(getattr(_ver_mod, "MIN_COMPATIBLE_CLIENT", "0.120.0") or "0.120.0")
 
 try:
     from tls_manager import build_server_ssl_context, compute_cert_fingerprint
@@ -470,6 +486,8 @@ OP_FILE_TRANSFER = 0x0C   # 12: Chunked Zero-Trust File Transfer
 OP_DISPLAY_ENUM = 0x0D    # 13: Multi-Monitor Display Enumeration & Switching
 OP_FRAME_ACK = 0x0E       # 14: Client Frame Decode ACK (Backpressure Credit)
 OP_AI_CONTROL = 0x0F      # 15: Structured AI Companion Control, App Discovery & Per-PC Memory Sync
+OP_HELLO = 0x10           # 16: Version & Capability Negotiation Handshake
+OP_UPDATE_TRIGGER = 0x11  # 17: Signed Self-Update Check, Manifest Relay & Apply Trigger
 OP_FRAME_SYNC = 0xED      # 237: Keyframe / Stream Resynchronization Request
 OP_ERR = 0xEE             # 238: Structured Error Packet
 
@@ -477,7 +495,7 @@ OP_ERR = 0xEE             # 238: Structured Error Packet
 DEFAULT_DISCOVERY_UDP_PORT = 8766
 DISCOVERY_PROTOCOL_TOKEN = "CST_DISCOVER_V1"
 DISCOVERY_PROBE_BYTES = b"CST_DISCOVER_V1"
-AGENT_DISCOVERY_VERSION = "0.120.0"
+AGENT_DISCOVERY_VERSION = get_app_version()
 
 # Explicit environment secret override (optional, never hardcoded)
 _env_secret_raw = os.environ.get("AI_AGENT_SECRET") or os.environ.get("CST_AGENT_SECRET") or ""
@@ -1095,6 +1113,7 @@ class CursorOverlayCompositor:
     _MAX_SPRITE_CACHE = 32
 
     def __init__(self) -> None:
+        self._cache_lock = threading.RLock()
         self._sprite_cache: "OrderedDict[int, Tuple[Any, Any, int, int]]" = OrderedDict()
         self._scaled_np_cache: "OrderedDict[Tuple[int, int, int], Tuple[Any, Any, int, int]]" = OrderedDict()
         self._fallback_np: Optional[Tuple[Any, Any, int, int]] = None
@@ -1103,10 +1122,11 @@ class CursorOverlayCompositor:
         self._scaled_pil_cache: "OrderedDict[Tuple[int, int, int], Tuple[Any, Any, int, int]]" = OrderedDict()
 
     def clear_caches(self) -> None:
-        self._sprite_cache.clear()
-        self._scaled_np_cache.clear()
-        self._pil_cache.clear()
-        self._scaled_pil_cache.clear()
+        with self._cache_lock:
+            self._sprite_cache.clear()
+            self._scaled_np_cache.clear()
+            self._pil_cache.clear()
+            self._scaled_pil_cache.clear()
 
     @staticmethod
     def _ensure_win32_bindings() -> Tuple[Any, Any]:
@@ -1207,37 +1227,39 @@ class CursorOverlayCompositor:
     def _get_fallback_arrow_np(self) -> Optional[Tuple[Any, Any, int, int]]:
         if np is None:
             return None
-        if self._fallback_np is not None:
+        with self._cache_lock:
+            if self._fallback_np is not None:
+                return self._fallback_np
+            h = len(self._FALLBACK_ARROW_TEMPLATE)
+            w = len(self._FALLBACK_ARROW_TEMPLATE[0])
+            rgba = np.zeros((h, w, 4), dtype=np.uint8)
+            for y, row in enumerate(self._FALLBACK_ARROW_TEMPLATE):
+                for x, ch in enumerate(row):
+                    if ch == "B":
+                        rgba[y, x] = (12, 12, 16, 255)
+                    elif ch == "W":
+                        rgba[y, x] = (255, 255, 255, 255)
+            self._fallback_np = (rgba, None, 0, 0)
             return self._fallback_np
-        h = len(self._FALLBACK_ARROW_TEMPLATE)
-        w = len(self._FALLBACK_ARROW_TEMPLATE[0])
-        rgba = np.zeros((h, w, 4), dtype=np.uint8)
-        for y, row in enumerate(self._FALLBACK_ARROW_TEMPLATE):
-            for x, ch in enumerate(row):
-                if ch == "B":
-                    rgba[y, x] = (12, 12, 16, 255)
-                elif ch == "W":
-                    rgba[y, x] = (255, 255, 255, 255)
-        self._fallback_np = (rgba, None, 0, 0)
-        return self._fallback_np
 
     def _get_fallback_arrow_pil(self) -> Optional[Tuple[Any, int, int]]:
         if Image is None:
             return None
-        if self._fallback_pil is not None:
+        with self._cache_lock:
+            if self._fallback_pil is not None:
+                return self._fallback_pil
+            h = len(self._FALLBACK_ARROW_TEMPLATE)
+            w = len(self._FALLBACK_ARROW_TEMPLATE[0])
+            im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            px = im.load()
+            for y, row in enumerate(self._FALLBACK_ARROW_TEMPLATE):
+                for x, ch in enumerate(row):
+                    if ch == "B":
+                        px[x, y] = (12, 12, 16, 255)
+                    elif ch == "W":
+                        px[x, y] = (255, 255, 255, 255)
+            self._fallback_pil = (im, 0, 0)
             return self._fallback_pil
-        h = len(self._FALLBACK_ARROW_TEMPLATE)
-        w = len(self._FALLBACK_ARROW_TEMPLATE[0])
-        im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        px = im.load()
-        for y, row in enumerate(self._FALLBACK_ARROW_TEMPLATE):
-            for x, ch in enumerate(row):
-                if ch == "B":
-                    px[x, y] = (12, 12, 16, 255)
-                elif ch == "W":
-                    px[x, y] = (255, 255, 255, 255)
-        self._fallback_pil = (im, 0, 0)
-        return self._fallback_pil
 
     def _capture_win32_cursor_np(self, hcursor: int) -> Optional[Tuple[Any, Any, int, int]]:
         """Captures an HCURSOR into a trimmed (RGBA, xor_mask, hx, hy) sprite via DrawIconEx."""
@@ -1248,9 +1270,10 @@ class CursorOverlayCompositor:
             or np is None
         ):
             return None
-        if hcursor in self._sprite_cache:
-            self._sprite_cache.move_to_end(hcursor)
-            return self._sprite_cache[hcursor]
+        with self._cache_lock:
+            if hcursor in self._sprite_cache:
+                self._sprite_cache.move_to_end(hcursor)
+                return self._sprite_cache[hcursor]
 
         hdc = None
         hbmp = None
@@ -1338,9 +1361,10 @@ class CursorOverlayCompositor:
             xor_crop = xor_mask[y0:y1, x0:x1].copy() if bool(np.any(xor_mask)) else None
 
             sprite = (rgba, xor_crop, hx - x0, hy - y0)
-            if len(self._sprite_cache) >= self._MAX_SPRITE_CACHE:
-                self._sprite_cache.popitem(last=False)
-            self._sprite_cache[hcursor] = sprite
+            with self._cache_lock:
+                if len(self._sprite_cache) >= self._MAX_SPRITE_CACHE:
+                    self._sprite_cache.popitem(last=False)
+                self._sprite_cache[hcursor] = sprite
             return sprite
         except Exception:
             return None
@@ -1378,10 +1402,11 @@ class CursorOverlayCompositor:
         if new_sw >= sw and new_sh >= sh:
             return sprite
         cache_key = (int(hcursor or 0), new_sw, new_sh)
-        cached = self._scaled_np_cache.get(cache_key)
-        if cached is not None:
-            self._scaled_np_cache.move_to_end(cache_key)
-            return cached
+        with self._cache_lock:
+            cached = self._scaled_np_cache.get(cache_key)
+            if cached is not None:
+                self._scaled_np_cache.move_to_end(cache_key)
+                return cached
         pil_sp = Image.fromarray(rgba, mode="RGBA").resize((new_sw, new_sh), Image.Resampling.BILINEAR)
         scaled_rgba = np.ascontiguousarray(np.asarray(pil_sp, dtype=np.uint8))
         scaled_xor = None
@@ -1392,9 +1417,10 @@ class CursorOverlayCompositor:
         nhx = max(0, min(new_sw - 1, int(round(hx * new_sw / max(1, sw)))))
         nhy = max(0, min(new_sh - 1, int(round(hy * new_sh / max(1, sh)))))
         out = (scaled_rgba, scaled_xor, nhx, nhy)
-        if len(self._scaled_np_cache) >= self._MAX_SPRITE_CACHE * 2:
-            self._scaled_np_cache.popitem(last=False)
-        self._scaled_np_cache[cache_key] = out
+        with self._cache_lock:
+            if len(self._scaled_np_cache) >= self._MAX_SPRITE_CACHE * 2:
+                self._scaled_np_cache.popitem(last=False)
+            self._scaled_np_cache[cache_key] = out
         return out
 
     def composite_on_numpy(
@@ -1478,18 +1504,21 @@ class CursorOverlayCompositor:
             xor_mask = None
             hx, hy = 0, 0
             if hcursor and np is not None:
-                cached = self._pil_cache.get(hcursor)
+                with self._cache_lock:
+                    cached = self._pil_cache.get(hcursor)
+                    if cached is not None:
+                        self._pil_cache.move_to_end(hcursor)
                 if cached is not None:
-                    self._pil_cache.move_to_end(hcursor)
                     pil_im, xor_mask, hx, hy = cached
                 else:
                     native = self._capture_win32_cursor_np(hcursor)
                     if native is not None:
                         rgba, xor_mask, hx, hy = native
                         pil_im = Image.fromarray(rgba, mode="RGBA")
-                        if len(self._pil_cache) >= self._MAX_SPRITE_CACHE:
-                            self._pil_cache.popitem(last=False)
-                        self._pil_cache[hcursor] = (pil_im, xor_mask, hx, hy)
+                        with self._cache_lock:
+                            if len(self._pil_cache) >= self._MAX_SPRITE_CACHE:
+                                self._pil_cache.popitem(last=False)
+                            self._pil_cache[hcursor] = (pil_im, xor_mask, hx, hy)
 
             if pil_im is None:
                 fb = self._get_fallback_arrow_pil()
@@ -1503,9 +1532,11 @@ class CursorOverlayCompositor:
                 new_sh = max(6, int(round(sh * scale)))
                 if new_sw < sw or new_sh < sh:
                     ckey = (int(hcursor or 0), new_sw, new_sh)
-                    scached = self._scaled_pil_cache.get(ckey)
+                    with self._cache_lock:
+                        scached = self._scaled_pil_cache.get(ckey)
+                        if scached is not None:
+                            self._scaled_pil_cache.move_to_end(ckey)
                     if scached is not None:
-                        self._scaled_pil_cache.move_to_end(ckey)
                         pil_im, xor_mask, hx, hy = scached
                     else:
                         pil_im = pil_im.resize((new_sw, new_sh), Image.Resampling.BILINEAR)
@@ -1515,9 +1546,10 @@ class CursorOverlayCompositor:
                             xor_mask = np.asarray(xor_im, dtype=np.uint8) > 127
                         hx = max(0, min(new_sw - 1, int(round(hx * new_sw / max(1, sw)))))
                         hy = max(0, min(new_sh - 1, int(round(hy * new_sh / max(1, sh)))))
-                        if len(self._scaled_pil_cache) >= self._MAX_SPRITE_CACHE * 2:
-                            self._scaled_pil_cache.popitem(last=False)
-                        self._scaled_pil_cache[ckey] = (pil_im, xor_mask, hx, hy)
+                        with self._cache_lock:
+                            if len(self._scaled_pil_cache) >= self._MAX_SPRITE_CACHE * 2:
+                                self._scaled_pil_cache.popitem(last=False)
+                            self._scaled_pil_cache[ckey] = (pil_im, xor_mask, hx, hy)
 
             dx0 = int(cursor_x) - int(hx)
             dy0 = int(cursor_y) - int(hy)
@@ -2657,7 +2689,7 @@ class AdaptiveScreenPipeline:
         chroma_444: bool,
         codec_id: int,
         is_settling: bool,
-    ) -> Optional[bytes]:
+    ) -> Optional[Tuple[bytes, int]]:
         if DirtyRectTile is None or pack_dirty_rect_tiles is None or not dirty_rects:
             return None
         fw, fh = img.size
@@ -2675,7 +2707,7 @@ class AdaptiveScreenPipeline:
                 tiles.append(DirtyRectTile(x=x0, y=y0, width=x1 - x0, height=y1 - y0, data=tbytes))
         if not tiles:
             return None
-        return pack_dirty_rect_tiles(tiles, fw, fh)
+        return pack_dirty_rect_tiles(tiles, fw, fh), len(tiles)
 
     def _grab_and_encode_bundle_sync(
         self,
@@ -2857,8 +2889,12 @@ class AdaptiveScreenPipeline:
                 )
                 composited_bgra = self._work_bgra
 
-            # A. H.264 stream encoding (keep H.264 clients on H.264 across settling to avoid codec thrashing)
-            if h264_target is not None and pack_frame_envelope is not None:
+            # A. H.264 stream encoding (respect codec_id negotiation; never force sharp/444 onto H.264)
+            if (
+                h264_target is not None
+                and getattr(h264_target, "codec_id", CODEC_H264_ANNEXB) == CODEC_H264_ANNEXB
+                and pack_frame_envelope is not None
+            ):
                 h_w, h_h = self._compute_scaled_dims(
                     w_shot, h_shot, h264_target.width, h264_target.height,
                     align_16=(w_shot > h264_target.width or h_shot > h264_target.height),
@@ -2954,10 +2990,11 @@ class AdaptiveScreenPipeline:
                             mapped, out_w, out_h, align=16, pad=0, max_tiles=32, max_area_ratio=0.55
                         )
                     if scaled_rects:
-                        packed_tiles = self._encode_dirty_rect_tiles_from_pil(
+                        packed_res = self._encode_dirty_rect_tiles_from_pil(
                             _get_target_pil(), scaled_rects, eff_q, use_444, CODEC_JPEG, False
                         )
-                        if packed_tiles:
+                        if packed_res:
+                            packed_tiles, tile_count = packed_res
                             dflags = FRAME_FLAG_DIRTY_RECTS | (FRAME_FLAG_CHROMA_444 if use_444 else 0)
                             bundle["v2_dirty_payload"] = pack_frame_envelope(
                                 CODEC_JPEG,
@@ -2966,7 +3003,7 @@ class AdaptiveScreenPipeline:
                                 out_h,
                                 ts_us,
                                 packed_tiles,
-                                rect_count=min(len(scaled_rects), MAX_DIRTY_RECT_TILES),
+                                rect_count=tile_count,
                                 quality=eff_q,
                             )
                             bundle["has_update"] = True
@@ -3113,29 +3150,30 @@ class AdaptiveScreenPipeline:
 
     def release_idle_buffers(self) -> None:
         """Releases large reusable frame arrays, DXGI duplication session, and H.264 encoder when idle."""
-        self.pause_capture_thread()
-        self._release_dxgi_cam()
-        if self._dxgi_duplicator is not None:
-            try:
-                self._dxgi_duplicator.close()
-            except Exception:
-                pass
-        self._release_h264_encoder()
-        self._work_bgra = None
-        self._scaled_bgrx = None
-        self._snapshot_bgrx = None
-        self._prev_capture_bgra = None
-        self._last_dxgi_full_bgra = None
-        self._cap_slots = [None, None, None]
-        self._cap_ready_idx = -1
-        self._cap_read_idx = -1
-        self._cap_latest_meta = None
-        self._v2_last_frame_dims = None
-        self._last_encoded_frame = None
-        self._last_diff_sample = None
-        self._last_cursor_state = None
-        self._last_cursor_box = None
-        self.force_keyframe = True
+        self.stop_capture_thread()
+        with self._cap_lock:
+            self._release_dxgi_cam()
+            if self._dxgi_duplicator is not None:
+                try:
+                    self._dxgi_duplicator.close()
+                except Exception:
+                    pass
+            self._release_h264_encoder()
+            self._work_bgra = None
+            self._scaled_bgrx = None
+            self._snapshot_bgrx = None
+            self._prev_capture_bgra = None
+            self._last_dxgi_full_bgra = None
+            self._cap_slots = [None, None, None]
+            self._cap_ready_idx = -1
+            self._cap_read_idx = -1
+            self._cap_latest_meta = None
+            self._v2_last_frame_dims = None
+            self._last_encoded_frame = None
+            self._last_diff_sample = None
+            self._last_cursor_state = None
+            self._last_cursor_box = None
+            self.force_keyframe = True
 
     def close(self):
         """Shuts down capture thread, executors, H.264/DXGI, and thread-local resources cleanly."""
@@ -3207,17 +3245,18 @@ class AstCommandInspector:
 
         if CommandASTFirewall is not None:
             is_allowed, risk, _, reason = CommandASTFirewall.inspect_and_sanitize(normalized)
-            if not is_allowed or risk in ("BLOCKED", "REQUIRES_BIOMETRIC"):
-                return True, reason
+            return (not is_allowed or risk in ("BLOCKED", "REQUIRES_BIOMETRIC")), reason
 
         lower_cmd = normalized.lower()
         for pattern in CRITICAL_COMMAND_PATTERNS:
-            if pattern in lower_cmd:
+            if " " in pattern or "=" in pattern:
+                if re.search(rf"(?:^|[\s;|&]){re.escape(pattern)}(?:$|[\s;|&])", lower_cmd):
+                    return True, f"Command contains restricted administrative token: '{pattern}'"
+            elif re.search(rf"(?<![a-z0-9_-]){re.escape(pattern)}(?![a-z0-9_-])", lower_cmd):
                 return True, f"Command contains restricted administrative token: '{pattern}'"
 
-        # Normalize quoting/escaping variants that often bypass simple substring checks.
         collapsed = lower_cmd.replace("^", "").replace("'", "").replace('"', "")
-        if any(hazard in collapsed for hazard in [";", "&&", "||", "| rm", "> /dev", "taskkill", "shutdown", "format", "remove-item", "stop-process", "cmd /c", "powershell -command", "rm -rf"]):
+        if any(hazard in collapsed for hazard in (";", "&&", "||", "| rm", "> /dev", "cmd /c", "powershell -command", "rm -rf")):
             return True, "Command contains restricted chaining or pipeline tokens"
 
         exact_hazards = {"taskkill", "shutdown", "format", "rm", "del", "rmdir", "remove-item", "stop-process", "reboot", "poweroff", "mkfs", "diskpart"}
@@ -3303,11 +3342,19 @@ class HostAgentDaemon:
         enable_mdns: Optional[bool] = None,
         enable_udp_discovery: Optional[bool] = None,
         discovery_port: Optional[int] = None,
+        health_file: Optional[str] = None,
     ):
         self.config = load_config() if load_config else {}
         self.host = host or self.config.get("bind_host", "0.0.0.0")
         self.port = port or int(self.config.get("port", 8765))
         self.gui_state = gui_state
+        self.health_file: Optional[str] = (
+            str(health_file).strip()
+            if health_file
+            else (os.environ.get("AI_HEALTH_FILE") or "").strip() or None
+        )
+        self._exit_code: int = 0
+        self._client_caps: Dict[WebSocketServerProtocol, Dict[str, Any]] = {}
         self._hostname = socket.gethostname()
         self._os_name = platform.system()
         self.clients: Set[WebSocketServerProtocol] = set()
@@ -3404,6 +3451,12 @@ class HostAgentDaemon:
         # Persistent credentials & policies (CSPRNG only, never hardcoded fallbacks)
         self.pairing_pin: str = str(self.config.get("pairing_pin") or f"{secrets.randbelow(900000) + 100000}")
         self.pairing_token: str = str(self.config.get("pairing_token") or f"ainet_{secrets.token_hex(24)}")
+        raw_hitl_sec = (os.environ.get("AI_HITL_SECRET") or str(self.config.get("hitl_secret") or "")).strip()
+        if raw_hitl_sec and not hmac.compare_digest(raw_hitl_sec, self.pairing_token):
+            self.hitl_secret: bytes = raw_hitl_sec.encode("utf-8")
+        else:
+            # Distinct host-only HITL secret so a remote client holding pairing_token cannot self-approve HITL
+            self.hitl_secret = secrets.token_bytes(32)
         self.pin_issued_at: float = float(self.config.get("pin_issued_at") or time.time())
         self.pin_ttl_seconds: float = float(self.config.get("pin_ttl_seconds") or PIN_TTL_SECONDS)
         self._last_gui_bl_sig: Optional[Tuple[int, str]] = None
@@ -3416,8 +3469,8 @@ class HostAgentDaemon:
         self.auto_lock_on_disconnect: bool = bool(self.config.get("auto_lock_on_disconnect", False))
         self.auto_ban_intrusion: bool = bool(self.config.get("auto_ban_intrusion", True))
         self.subnet_geofence_only: bool = bool(self.config.get("subnet_geofence_only", True))
-        self.require_hmac_auth: bool = bool(self.config.get("require_hmac_auth", False))
-        self.require_aead: bool = bool(self.config.get("require_aead", False))
+        self.require_hmac_auth: bool = bool(self.config.get("require_hmac_auth", True))
+        self.require_aead: bool = bool(self.config.get("require_aead", True))
         self.require_tls: bool = bool(self.config.get("require_tls", False))
         self.allowed_origins: Set[str] = {
             str(o).strip().lower() for o in (self.config.get("allowed_origins") or []) if str(o).strip()
@@ -4052,7 +4105,7 @@ class HostAgentDaemon:
         self.loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
         self._stream_wake_event = asyncio.Event()
-        logger.info("Initializing AI NetController Host Agent & OS Bridge (v0.120.0)...")
+        logger.info("Initializing AI NetController Host Agent & OS Bridge (v%s)...", AGENT_DISCOVERY_VERSION)
 
         # Initialize TLS BEFORE mDNS so TXT records accurately advertise tls=1 and full SHA-256 fp
         ssl_ctx = None
@@ -4118,6 +4171,15 @@ class HostAgentDaemon:
         await self._start_udp_discovery()
         await self._start_mdns()
         self._start_system_tray()
+        if self.health_file:
+            try:
+                try:
+                    from self_updater import write_health_file
+                except ImportError:
+                    from agent.self_updater import write_health_file
+                write_health_file(self.health_file, AGENT_DISCOVERY_VERSION, port=self._get_effective_ws_port())
+            except Exception as hf_exc:
+                logger.warning("Failed to write health file %s: %s", self.health_file, hf_exc)
         if hasattr(self.screen_pipeline, "start_h264_probe_async"):
             self.screen_pipeline.start_h264_probe_async()
 
@@ -4133,7 +4195,7 @@ class HostAgentDaemon:
             from urllib.parse import urlparse
             parsed = urlparse(origin_header)
             scheme = (parsed.scheme or "").lower()
-            if scheme in ("capacitor", "app", "file", "ionic", "tauri"):
+            if scheme in ("capacitor", "app", "ionic", "tauri"):
                 return True
             if scheme not in ("http", "https"):
                 return False
@@ -4141,7 +4203,7 @@ class HostAgentDaemon:
             env_allow = {x.strip().lower() for x in os.environ.get("AI_ALLOWED_ORIGINS", "").split(",") if x.strip()}
             if env_allow and (origin_header.strip().lower() in env_allow or hn in env_allow):
                 return True
-            if hn in ("localhost", "127.0.0.1", "::1") or hn.endswith(".local"):
+            if hn in ("localhost", "127.0.0.1", "::1"):
                 return True
             if is_local_or_private_ip(hn):
                 port = parsed.port or (443 if scheme == "https" else 80)
@@ -4347,7 +4409,7 @@ class HostAgentDaemon:
 
             desc = {
                 'os': platform.system(),
-                'version': '0.120.0',
+                'version': AGENT_DISCOVERY_VERSION,
                 'ai': 'ollama-bridge',
                 'hostname': hostname,
                 'tls': '1' if self.tls_fingerprint else '0',
@@ -4564,7 +4626,7 @@ class HostAgentDaemon:
                 pystray.MenuItem("Open Control Center", _show_gui, default=True),
                 pystray.MenuItem("Install / Customize PC Features...", _install),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem("AI NetController Beta 0.120.00", lambda: None, enabled=False),
+                pystray.MenuItem(f"AI NetController v{AGENT_DISCOVERY_VERSION}", lambda: None, enabled=False),
                 pystray.MenuItem(lambda text: f"Active Clients: {len(self.authenticated_clients)}", lambda: None, enabled=False),
                 pystray.MenuItem(lambda text: f"Endpoint: {self._get_local_ip()}:{self._get_effective_ws_port()}", lambda: None, enabled=False),
                 pystray.MenuItem("Copy LAN Endpoint", _copy_endpoint_tray),
@@ -4799,6 +4861,7 @@ class HostAgentDaemon:
         self._client_last_frame_sent_ts.pop(ws, None)
         self._client_credit_waiting.discard(ws)
         self._stream_paused_clients.discard(ws)
+        self._client_caps.pop(ws, None)
         if self.abr_manager is not None:
             self.abr_manager.remove_client(ws)
 
@@ -5091,6 +5154,11 @@ class HostAgentDaemon:
                                         "event": "AUTHENTICATED",
                                         "status": "OK",
                                         "protocol": "AI-NET/3.0-SECURE",
+                                        "app_version": AGENT_DISCOVERY_VERSION,
+                                        "protocol_version": APP_PROTOCOL_VERSION,
+                                        "min_protocol_version": MIN_COMPATIBLE_PROTOCOL_VERSION,
+                                        "min_compatible_client": MIN_COMPATIBLE_CLIENT_VERSION,
+                                        "capabilities": self._get_advertised_capabilities(),
                                         "pairingToken": self.pairing_token,
                                         "hostname": self._hostname,
                                         "os": platform.system(),
@@ -5201,6 +5269,11 @@ class HostAgentDaemon:
                                     "event": "AUTHENTICATED",
                                     "status": "OK",
                                     "protocol": "AI-NET/3.0-SECURE",
+                                    "app_version": AGENT_DISCOVERY_VERSION,
+                                    "protocol_version": APP_PROTOCOL_VERSION,
+                                    "min_protocol_version": MIN_COMPATIBLE_PROTOCOL_VERSION,
+                                    "min_compatible_client": MIN_COMPATIBLE_CLIENT_VERSION,
+                                    "capabilities": self._get_advertised_capabilities(),
                                     "timestamp": time.time(),
                                 }
                                 # Provision long-lived pairingToken only during explicit initial PAIR exchange
@@ -5449,6 +5522,12 @@ class HostAgentDaemon:
                 elif opcode == OP_AI_CONTROL:
                     self._track_task(self._process_ai_control(ws, payload, seq))
 
+                elif opcode == OP_HELLO:
+                    await self._process_hello(ws, payload, seq)
+
+                elif opcode == OP_UPDATE_TRIGGER:
+                    self._track_task(self._process_update_trigger(ws, payload, seq))
+
                 elif opcode == OP_FRAME_SYNC:
                     self._trigger_keyframe_resync(ws)
 
@@ -5625,9 +5704,9 @@ class HostAgentDaemon:
         wire_extra = int(extra_flags) & 0xFF
         vault = self._client_vaults.get(ws)
         if vault is not None and vault.is_established:
-            # Serialize seq allocation + ChaCha20 nonce sequencing under _ws_crypto_locks
-            # WITHOUT holding _ws_write_locks across _crypto_executor awaits, so control
-            # packets (OP_PING/OP_INPUT/OP_TELEMETRY) never stall on queued frame writes.
+            # Serialize seq allocation, AEAD encryption, and wire transmission per socket so
+            # tx_seq = N+1 can NEVER overtake tx_seq = N on the wire, while keeping _ws_write_locks
+            # unlocked while off-loop ChaCha20 runs on _crypto_executor.
             async with self._get_ws_crypto_lock(ws):
                 if seq <= 0 and opcode not in (OP_AUTH, OP_PING):
                     seq = self._next_outbound_seq(ws)
@@ -5652,13 +5731,15 @@ class HostAgentDaemon:
                         enc_payload, _ = vault.encrypt_frame(payload, aad=aad)
                 else:
                     enc_payload, _ = vault.encrypt_frame(payload, aad=aad)
-            packet = pack_packet(opcode, enc_payload, seq=seq, flags=enc_flags)
-        else:
+                packet = pack_packet(opcode, enc_payload, seq=seq, flags=enc_flags)
+                async with self._get_ws_write_lock(ws):
+                    await ws.send(packet)
+            return seq
+
+        async with self._get_ws_write_lock(ws):
             if seq <= 0 and opcode not in (OP_AUTH, OP_PING):
                 seq = self._next_outbound_seq(ws)
             packet = pack_packet(opcode, payload, seq=seq, flags=wire_extra)
-
-        async with self._get_ws_write_lock(ws):
             await ws.send(packet)
         return seq
 
@@ -5706,7 +5787,7 @@ class HostAgentDaemon:
             "reason": reason,
             "explanation": reason,
             "risk_level": "HIGH",
-            "requires_signature": self.security_profile in ("strict", "zero_trust"),
+            "requires_signature": True,
             "target_id": self._hostname,
             "timestamp": time.time(),
         }
@@ -5765,13 +5846,13 @@ class HostAgentDaemon:
                 return
         else:
             normalized_cmd = cmd_str
-            risk = "SAFE"
-            fw_reason = ""
+            is_dangerous, ast_reason = AstCommandInspector.inspect(normalized_cmd)
+            risk = "REQUIRES_BIOMETRIC" if is_dangerous else "SAFE"
+            fw_reason = ast_reason
 
-        is_dangerous, ast_reason = AstCommandInspector.inspect(normalized_cmd)
-        reason = fw_reason if risk == "REQUIRES_BIOMETRIC" and fw_reason else ast_reason
+        reason = fw_reason
         biometric_approved = False
-        if is_dangerous or risk == "REQUIRES_BIOMETRIC":
+        if risk == "REQUIRES_BIOMETRIC":
             approved, _ = await self._request_hitl_approval(ws, normalized_cmd, reason, is_binary=False, client_cmd_id=command_id)
             if not approved:
                 await self._ws_send(ws, json.dumps({
@@ -5870,13 +5951,13 @@ class HostAgentDaemon:
                 return
         else:
             normalized_cmd = cmd_str
-            risk = "SAFE"
-            fw_reason = ""
+            is_dangerous, ast_reason = AstCommandInspector.inspect(normalized_cmd)
+            risk = "REQUIRES_BIOMETRIC" if is_dangerous else "SAFE"
+            fw_reason = ast_reason
 
-        is_dangerous, ast_reason = AstCommandInspector.inspect(normalized_cmd)
-        reason = fw_reason if risk == "REQUIRES_BIOMETRIC" and fw_reason else ast_reason
+        reason = fw_reason
         biometric_approved = False
-        if is_dangerous or risk == "REQUIRES_BIOMETRIC":
+        if risk == "REQUIRES_BIOMETRIC":
             approved, approval_id = await self._request_hitl_approval(ws, normalized_cmd, reason, seq=seq, is_binary=True)
             if not approved:
                 resp = json.dumps({
@@ -5995,22 +6076,29 @@ class HostAgentDaemon:
                     )
                 return
 
-            # Require HMAC-SHA256 signature over approval_id:nonce:command using pairing secret
+            # Privilege separation: verify HMAC-SHA256 against the host-only HITL secret,
+            # NEVER against the client-held pairing_token (prevents remote self-approval).
             nonce = str(entry.get("nonce") or "")
             cmd = str(entry.get("command") or "")
             proof_msg = f"{approval_id}:{nonce}:{cmd}".encode("utf-8")
-            sig_ok = bool(provided_sig) and any(
-                hmac.compare_digest(
+            hitl_key = getattr(self, "hitl_secret", b"")
+            sig_ok = (
+                bool(provided_sig)
+                and bool(hitl_key)
+                and hmac.compare_digest(
                     provided_sig,
-                    hmac.new(sec, proof_msg, hashlib.sha256).hexdigest().lower(),
+                    hmac.new(hitl_key, proof_msg, hashlib.sha256).hexdigest().lower(),
                 )
-                for sec in self._get_valid_secrets()
             )
             if not sig_ok:
-                logger.warning("Rejected unsigned/forged remote HITL approval for %s", approval_id)
+                logger.warning("Rejected unverified/pairing-token remote HITL approval for %s", approval_id)
                 if self.gui_state is not None:
                     self.gui_state.add_log("ALERT", f"Blocked unverified remote HITL self-approval for '{cmd[:40]}'")
-                fut.set_result(False)
+                if ws is not None:
+                    await self._send_error(
+                        ws,
+                        "HITL requires local host operator approval or a valid distinct HITL authority signature.",
+                    )
                 return
 
             fut.set_result(True)
@@ -6910,7 +6998,11 @@ class HostAgentDaemon:
                                 live_clients.append(ws)
                             eff = self.abr_manager.compute_effective_target(
                                 live_clients,
-                                h264_available=self.screen_pipeline.is_h264_available(),
+                                h264_available=(
+                                    self.screen_pipeline.is_h264_available_nonblocking()
+                                    if hasattr(self.screen_pipeline, "is_h264_available_nonblocking")
+                                    else self.screen_pipeline.is_h264_available()
+                                ),
                                 webp_available=self.screen_pipeline.is_webp_supported(),
                             )
                             if eff.active_client_count > 0:
@@ -7266,9 +7358,48 @@ class HostAgentDaemon:
                 action = str(req_data.get("action") or "generate").strip().lower()
                 backend = str(req_data.get("backend") or "ollama").strip().lower()
 
+                def _allowed_llm_ports() -> Set[int]:
+                    ports: Set[int] = {11434, 1234, 8080}
+                    cfg_port = self.config.get("ollama_port")
+                    if isinstance(cfg_port, int) and not isinstance(cfg_port, bool) and 1024 <= cfg_port <= 65535:
+                        ports.add(cfg_port)
+                    env_host = (os.environ.get("OLLAMA_HOST") or "").strip()
+                    if env_host:
+                        try:
+                            p_env = urlparse(env_host if "://" in env_host else f"http://{env_host}")
+                            if (p_env.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and p_env.port:
+                                ports.add(int(p_env.port))
+                        except Exception:
+                            pass
+                    for raw_p_str in os.environ.get("AI_LLM_ALLOWED_PORTS", "").split(","):
+                        raw_p_str = raw_p_str.strip()
+                        if raw_p_str.isdigit():
+                            p_val = int(raw_p_str)
+                            if 1024 <= p_val <= 65535:
+                                ports.add(p_val)
+                    return ports
+
+                allowed_llm_ports = _allowed_llm_ports()
+                raw_req_port = req_data.get("port")
+                if raw_req_port is not None:
+                    if (
+                        not isinstance(raw_req_port, int)
+                        or isinstance(raw_req_port, bool)
+                        or raw_req_port not in allowed_llm_ports
+                    ):
+                        await self._send_encrypted_or_plain(
+                            ws,
+                            OP_LLM_STREAM,
+                            json.dumps({
+                                "req_id": req_id,
+                                "error": f"LLM bridge port {raw_req_port!r} is not in host allowlist {sorted(allowed_llm_ports)}",
+                            }).encode("utf-8"),
+                        )
+                        return
+
                 def _resolve_loopback_base(default_port: int) -> str:
                     raw_port = req_data.get("port")
-                    if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1024 <= raw_port <= 65535:
+                    if isinstance(raw_port, int) and not isinstance(raw_port, bool) and raw_port in allowed_llm_ports:
                         return f"http://127.0.0.1:{raw_port}"
                     if backend == "ollama":
                         env_base = (os.environ.get("OLLAMA_HOST") or f"http://127.0.0.1:{default_port}").rstrip("/")
@@ -7300,10 +7431,10 @@ class HostAgentDaemon:
                                         })
                         except Exception:
                             pass
-                        # 2. Probe LM Studio / OpenAI-compatible local servers on 1234 (or custom port)
-                        probe_ports = [1234]
+                        # 2. Probe LM Studio / OpenAI-compatible local servers on allowlisted ports
+                        probe_ports = [p for p in (1234, 8080) if p in allowed_llm_ports]
                         raw_p = req_data.get("port")
-                        if isinstance(raw_p, int) and not isinstance(raw_p, bool) and 1024 <= raw_p <= 65535 and raw_p not in probe_ports:
+                        if isinstance(raw_p, int) and not isinstance(raw_p, bool) and raw_p in allowed_llm_ports and raw_p != 11434 and raw_p not in probe_ports:
                             probe_ports.insert(0, raw_p)
                         for p in probe_ports:
                             try:
@@ -7558,9 +7689,8 @@ class HostAgentDaemon:
             return False
 
     def _get_capture_backend_label(self) -> str:
-        dxgi_dup = getattr(self.screen_pipeline, "_dxgi_dup", None)
-        dxgi_retry = float(getattr(self.screen_pipeline, "_dxgi_retry_after", 0.0) or 0.0)
-        if dxgi_dup is not None and time.monotonic() >= dxgi_retry:
+        dxgi_dup = getattr(self.screen_pipeline, "_dxgi_duplicator", None)
+        if dxgi_dup is not None and getattr(dxgi_dup, "is_available", False):
             return "dxgi"
         dxgi_cam = getattr(self.screen_pipeline, "_dxgi_cam", None)
         if dxgi_cam is not None and not getattr(self.screen_pipeline, "_dxgi_disabled", False):
@@ -7611,8 +7741,10 @@ class HostAgentDaemon:
         prev = self._client_mailboxes.get(ws)
         new_item = (payload, int(extra_flags) & 0xFF, bool(is_keyframe), bool(is_settling), bool(is_dirty))
 
+        flag_meta = FLAG_FRAME_META if FLAG_FRAME_META is not None else 0x10
+        h264_codec_id = CODEC_H264_ANNEXB if CODEC_H264_ANNEXB is not None else 2
         if prev is not None:
-            prev_payload, prev_flags, prev_kf, prev_settling, _prev_dirty = prev
+            prev_payload, prev_flags, prev_kf, prev_settling, prev_dirty = prev
             if is_dirty and (prev_kf or prev_settling):
                 if full_fallback_payload:
                     new_item = (
@@ -7625,9 +7757,21 @@ class HostAgentDaemon:
                 else:
                     # Preserve queued keyframe/settling frame rather than downgrading it to a delta.
                     return False
-            elif (extra_flags & (FLAG_FRAME_META if FLAG_FRAME_META is not None else 0x10)) and prev_kf and not is_keyframe:
+            elif (extra_flags & flag_meta) and prev_kf and not is_keyframe:
                 # Preserve queued H.264 IDR keyframe if a P-frame arrives before IDR is sent.
                 return False
+            elif (
+                (prev_flags & flag_meta)
+                and not prev_kf
+                and not prev_dirty
+                and not is_keyframe
+                and len(prev_payload) >= 1
+                and (prev_payload[0] & 0x0F) == h264_codec_id
+            ):
+                # Dropping an unsent H.264 P-frame breaks the decoder's DPB reference chain;
+                # request an immediate IDR so the client recovers cleanly without frame artifacts.
+                self.screen_pipeline._h264_needs_idr = True
+                self._clients_need_keyframe.add(ws)
 
         self._client_mailboxes[ws] = new_item
         ev = self._client_mailbox_events.get(ws)
@@ -7999,7 +8143,8 @@ class HostAgentDaemon:
                         for cws in ready_clients:
                             prof = self.abr_manager.get_profile(cws)
                             if prof.frame_envelope:
-                                if h264_avail and "h264" in prof.codecs:
+                                wants_sharp_444 = (prof.quality_mode == "sharp" or prof.chroma == "444")
+                                if h264_avail and "h264" in prof.codecs and not wants_sharp_444:
                                     h264_clients.append(cws)
                                 else:
                                     v2_img_clients.append(cws)
@@ -8225,18 +8370,222 @@ class HostAgentDaemon:
         self._cached_mac_entry = (now_mono, local_ip, mac_val)
         return mac_val
 
+    def _get_advertised_capabilities(self, codecs: Optional[List[str]] = None) -> List[str]:
+        if codecs is None:
+            _, _, codecs = self._get_encoder_telemetry_fields(nonblocking=True)
+        return [
+            "frame_ack",
+            "frame_ack_v2",
+            "frame_envelope",
+            "dirty_rects",
+            "snapshot",
+            "cursor_overlay",
+            "udp_discovery",
+            "x25519_aead",
+            "op_hello",
+            "op_update_trigger",
+            "manifest_relay",
+            "self_update_ab",
+            *(["h264"] if "h264" in codecs else []),
+            *(["webp"] if "webp" in codecs else []),
+        ]
+
+    async def _process_hello(self, ws: WebSocketServerProtocol, payload: bytes, seq: int) -> None:
+        """OP_HELLO (0x10): Bidirectional app/protocol version & capability negotiation."""
+        client_info: Dict[str, Any] = {}
+        if payload:
+            try:
+                parsed = json.loads(payload.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    client_info = parsed
+                    self._client_caps[ws] = client_info
+            except Exception:
+                pass
+        client_pv = client_info.get("protocol_version")
+        compatible = True
+        upgrade_required = False
+        if isinstance(client_pv, int) and not isinstance(client_pv, bool):
+            if client_pv < MIN_COMPATIBLE_PROTOCOL_VERSION:
+                compatible = False
+                upgrade_required = True
+        resp = {
+            "event": "HELLO",
+            "app_version": AGENT_DISCOVERY_VERSION,
+            "version": AGENT_DISCOVERY_VERSION,
+            "protocol_version": APP_PROTOCOL_VERSION,
+            "min_protocol_version": MIN_COMPATIBLE_PROTOCOL_VERSION,
+            "min_compatible_client": MIN_COMPATIBLE_CLIENT_VERSION,
+            "capabilities": self._get_advertised_capabilities(),
+            "compatible": compatible,
+            "upgrade_required": upgrade_required,
+            "hostname": self._hostname,
+            "os": self._os_name,
+        }
+        await self._send_encrypted_or_plain(ws, OP_HELLO, json.dumps(resp).encode("utf-8"), seq=seq)
+
+    async def _process_update_trigger(self, ws: WebSocketServerProtocol, payload: bytes, seq: int) -> None:
+        """OP_UPDATE_TRIGGER (0x11): Handles update status, manifest check/relay, and verified A/B self-update."""
+        req_id = ""
+        try:
+            try:
+                import self_updater as su_mod
+            except ImportError:
+                from agent import self_updater as su_mod  # type: ignore
+
+            data = json.loads(payload.decode("utf-8", errors="replace")) if payload else {}
+            if not isinstance(data, dict):
+                data = {}
+            req_id = str(data.get("req_id") or "")[:64]
+            action = str(data.get("action") or "status").strip().lower()
+
+            if action == "status":
+                st = su_mod.get_update_status()
+                resp = {
+                    "event": "UPDATE_STATUS",
+                    "req_id": req_id,
+                    "app_version": AGENT_DISCOVERY_VERSION,
+                    "protocol_version": APP_PROTOCOL_VERSION,
+                    **st,
+                }
+                await self._send_encrypted_or_plain(ws, OP_UPDATE_TRIGGER, json.dumps(resp).encode("utf-8"), seq=seq)
+                return
+
+            if action == "relay_manifest":
+                found = su_mod.find_local_release_manifest()
+                if found is None:
+                    resp = {
+                        "event": "UPDATE_ERROR",
+                        "req_id": req_id,
+                        "error": "No signed local release manifest available to relay",
+                    }
+                else:
+                    manifest_obj, sig_b64 = found
+                    resp = {
+                        "event": "MANIFEST_RELAY",
+                        "req_id": req_id,
+                        "manifest": manifest_obj,
+                        "signature_b64": sig_b64,
+                        "app_version": AGENT_DISCOVERY_VERSION,
+                    }
+                await self._send_encrypted_or_plain(ws, OP_UPDATE_TRIGGER, json.dumps(resp).encode("utf-8"), seq=seq)
+                return
+
+            if action in ("check", "apply"):
+                manifest_obj = data.get("manifest") if isinstance(data.get("manifest"), dict) else None
+                sig_b64 = str(data.get("signature_b64") or data.get("signature") or "").strip()
+                manifest_url = str(data.get("manifest_url") or "").strip()
+                sig_url = str(data.get("sig_url") or "").strip() or None
+
+                if manifest_obj is None and manifest_url:
+                    manifest_obj, sig_b64 = await asyncio.to_thread(
+                        su_mod.fetch_and_verify_manifest,
+                        manifest_url,
+                        sig_url,
+                    )
+                elif manifest_obj is None:
+                    found = su_mod.find_local_release_manifest()
+                    if found is None:
+                        raise ValueError("Missing manifest_url or signed manifest payload")
+                    manifest_obj, sig_b64 = found
+                else:
+                    if not su_mod.verify_manifest_signature(manifest_obj, sig_b64):
+                        raise ValueError("Ed25519 manifest signature verification failed")
+
+                latest_ver = str(manifest_obj.get("version") or manifest_obj.get("tag") or "").lstrip("v")
+                is_newer = su_mod.compare_semver(latest_ver, AGENT_DISCOVERY_VERSION) > 0
+
+                if action == "check":
+                    resp = {
+                        "event": "UPDATE_AVAILABLE" if is_newer else "UPDATE_UP_TO_DATE",
+                        "req_id": req_id,
+                        "current_version": AGENT_DISCOVERY_VERSION,
+                        "latest_version": latest_ver,
+                        "update_available": is_newer,
+                        "manifest": manifest_obj,
+                        "signature_b64": sig_b64,
+                    }
+                    await self._send_encrypted_or_plain(ws, OP_UPDATE_TRIGGER, json.dumps(resp).encode("utf-8"), seq=seq)
+                    return
+
+                if not self._is_client_input_allowed(ws):
+                    await self._send_encrypted_or_plain(
+                        ws,
+                        OP_UPDATE_TRIGGER,
+                        json.dumps({"event": "UPDATE_ERROR", "req_id": req_id, "error": "Update apply blocked in View-Only Mode"}).encode("utf-8"),
+                        seq=seq,
+                    )
+                    return
+
+                if self.security_profile in ("strict", "zero_trust") and self.require_hitl_approval:
+                    approved, _ = await self._request_hitl_approval(
+                        ws,
+                        f"apply-update {latest_ver}",
+                        f"Host self-update to v{latest_ver} requested remotely",
+                        seq=seq,
+                        is_binary=True,
+                    )
+                    if not approved:
+                        await self._send_encrypted_or_plain(
+                            ws,
+                            OP_UPDATE_TRIGGER,
+                            json.dumps({"event": "UPDATE_ERROR", "req_id": req_id, "error": "Update rejected by HITL gate"}).encode("utf-8"),
+                            seq=seq,
+                        )
+                        return
+
+                local_art = data.get("local_artifact_path")
+                stage_res = await asyncio.to_thread(
+                    su_mod.stage_and_promote_update,
+                    manifest_obj,
+                    sig_b64,
+                    local_artifact_path=Path(local_art) if local_art else None,
+                )
+                self._exit_code = int(stage_res.get("exit_code", su_mod.EXIT_CODE_APPLY_UPDATE))
+                resp = {
+                    "event": "UPDATE_APPLYING",
+                    "req_id": req_id,
+                    "version": stage_res["version"],
+                    "exit_code": self._exit_code,
+                }
+                await self._send_encrypted_or_plain(ws, OP_UPDATE_TRIGGER, json.dumps(resp).encode("utf-8"), seq=seq)
+                if not data.get("dry_run_no_exit"):
+                    async def _delayed_stop() -> None:
+                        await asyncio.sleep(0.15)
+                        self.stop()
+                    self._track_task(_delayed_stop())
+                return
+
+            await self._send_encrypted_or_plain(
+                ws,
+                OP_UPDATE_TRIGGER,
+                json.dumps({"event": "UPDATE_ERROR", "req_id": req_id, "error": f"Unknown update action: {action}"}).encode("utf-8"),
+                seq=seq,
+            )
+        except Exception as exc:
+            await self._send_encrypted_or_plain(
+                ws,
+                OP_UPDATE_TRIGGER,
+                json.dumps({"event": "UPDATE_ERROR", "req_id": req_id, "error": str(exc)}).encode("utf-8"),
+                seq=seq,
+            )
+
     def get_status_summary(self) -> Dict[str, Any]:
         """Returns a zero-secret runtime diagnostic snapshot (never includes PINs, tokens, or keys)."""
         eff_port = self._get_effective_ws_port()
         local_ip = self._get_local_ip()
         scheme = "wss" if self._tls_active else "ws"
         cap_backend = self._get_capture_backend_label()
-        hw_enc_name, active_codec, codecs = self._get_encoder_telemetry_fields()
+        hw_enc_name, active_codec, codecs = self._get_encoder_telemetry_fields(nonblocking=True)
         jpeg_enc = "turbojpeg" if self.screen_pipeline.turbo is not None else "pillow"
         return {
             "hostname": self._hostname,
             "os": self._os_name,
-            "version": "0.120.0",
+            "version": AGENT_DISCOVERY_VERSION,
+            "app_version": AGENT_DISCOVERY_VERSION,
+            "protocol_version": APP_PROTOCOL_VERSION,
+            "min_protocol_version": MIN_COMPATIBLE_PROTOCOL_VERSION,
+            "min_compatible_client": MIN_COMPATIBLE_CLIENT_VERSION,
+            "capabilities": self._get_advertised_capabilities(codecs),
             "is_running": self.is_running,
             "is_paused": self.is_paused,
             "is_locked": bool(self._lock_check_cache[1]),
@@ -8330,8 +8679,12 @@ class HostAgentDaemon:
                     "capture_backend": cap_backend,
                     "jpeg_encoder": jpeg_enc,
                     "os": self._os_name,
-                    "version": "0.120.0",
+                    "version": AGENT_DISCOVERY_VERSION,
+                    "app_version": AGENT_DISCOVERY_VERSION,
                     "protocol": "CST/3.0",
+                    "protocol_version": APP_PROTOCOL_VERSION,
+                    "min_protocol_version": MIN_COMPATIBLE_PROTOCOL_VERSION,
+                    "min_compatible_client": MIN_COMPATIBLE_CLIENT_VERSION,
                     "local_ip": self._get_local_ip(),
                     "mac": self._get_primary_mac(),
                     "port": self._get_effective_ws_port(),
@@ -8347,18 +8700,7 @@ class HostAgentDaemon:
                     "workstation_locked": workstation_locked,
                     "is_paused": self.is_paused,
                     "connected_clients_count": len(self.authenticated_clients),
-                    "capabilities": [
-                        "frame_ack",
-                        "frame_ack_v2",
-                        "frame_envelope",
-                        "dirty_rects",
-                        "snapshot",
-                        "cursor_overlay",
-                        "udp_discovery",
-                        "x25519_aead",
-                        *(["h264"] if "h264" in codecs else []),
-                        *(["webp"] if "webp" in codecs else []),
-                    ],
+                    "capabilities": self._get_advertised_capabilities(codecs),
                     "stream_caps": {
                         "cap_v": PROTOCOL_V2_VERSION,
                         "codecs": codecs,
@@ -8679,6 +9021,7 @@ def main():
 
     cli_host: Optional[str] = None
     cli_port: Optional[int] = None
+    cli_health_file: Optional[str] = None
     argv = sys.argv[1:]
     for idx, arg in enumerate(argv):
         if arg == "--host" and idx + 1 < len(argv):
@@ -8690,6 +9033,10 @@ def main():
                     cli_port = p
             except ValueError:
                 pass
+        elif arg == "--health-file" and idx + 1 < len(argv):
+            cli_health_file = str(argv[idx + 1]).strip() or None
+        elif arg.startswith("--health-file="):
+            cli_health_file = arg.split("=", 1)[1].strip() or None
 
     guard = None
     if SingleInstanceGuard:
@@ -8698,7 +9045,7 @@ def main():
             logger.warning("Another instance of AI NetController Host Agent is already running. Existing window activated.")
             sys.exit(0)
 
-    daemon = HostAgentDaemon(host=cli_host, port=cli_port)
+    daemon = HostAgentDaemon(host=cli_host, port=cli_port, health_file=cli_health_file)
 
     if check_port_available:
         is_avail, port_msg = check_port_available(daemon.port, daemon.host)
@@ -8752,6 +9099,8 @@ def main():
     finally:
         if guard:
             guard.release()
+    if getattr(daemon, "_exit_code", 0):
+        sys.exit(int(daemon._exit_code))
 
 if __name__ == "__main__":
     main()

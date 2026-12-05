@@ -42,6 +42,9 @@ OP_LLM_STREAM = 0x0B
 OP_FILE_TRANSFER = 0x0C
 OP_DISPLAY_ENUM = 0x0D
 OP_FRAME_ACK = 0x0E
+OP_AI_CONTROL = 0x0F
+OP_HELLO = 0x10
+OP_UPDATE_TRIGGER = 0x11
 OP_FRAME_SYNC = 0xED  # Keyframe resynchronization signal
 OP_ERR = 0xEE
 
@@ -66,7 +69,7 @@ class ChaosProfile:
 
     def __init__(
         self,
-        enabled: bool = True,
+        enabled: bool = False,
         min_loss_pct: float = 5.0,
         max_loss_pct: float = 15.0,
         max_jitter_ms: float = 300.0,
@@ -159,7 +162,13 @@ class NetworkFuzzerShield:
 
     def transition_state(self, client_id: str, next_state: ConnectionState) -> bool:
         """Validates and applies strict state transitions."""
-        current = self.client_states.get(client_id, ConnectionState.LISTENING)
+        current = self.client_states.get(client_id)
+        if current is None:
+            if next_state == ConnectionState.TERMINATED:
+                self.client_states[client_id] = ConnectionState.TERMINATED
+                return True
+            logger.error("Illegal state transition for unregistered client %s -> %s", client_id, next_state.name)
+            return False
         valid = False
 
         if current == ConnectionState.CONNECTED and next_state in (ConnectionState.ECDH_EXCHANGED, ConnectionState.AUTH_PENDING):
@@ -297,10 +306,12 @@ class NetworkFuzzerShield:
         if magic != MAGIC or length > MAX_PAYLOAD_SIZE or len(raw_packet) != HEADER_SIZE + length:
             return None
 
-        # Strictly enforce state machine before processing or passing packets through
+        # Strictly enforce state machine before processing or passing packets through (fail-closed)
         state = self.client_states.get(client_id)
-        if state == ConnectionState.TERMINATED:
+        if state is None or state == ConnectionState.TERMINATED:
             self.stats["packets_rejected_state"] += 1
+            if state is None:
+                logger.warning("Rejected packet from unregistered client %s (fail-closed)", client_id)
             return None
         if state in (ConnectionState.CONNECTED, ConnectionState.ECDH_EXCHANGED, ConnectionState.AUTH_PENDING):
             if opcode not in _PRE_AUTH_ALLOWED_OPCODES:

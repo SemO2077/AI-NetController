@@ -547,6 +547,7 @@ class TestFastCaptureAndBackoff(unittest.IsolatedAsyncioTestCase):
                     enable_udp_discovery=False,
                 )
                 try:
+                    daemon.require_aead = False
                     daemon.loop = asyncio.get_running_loop()
                     daemon._loop_thread_id = threading.get_ident()
                     daemon._stream_wake_event = asyncio.Event()

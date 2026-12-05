@@ -21,13 +21,42 @@ import json
 import logging
 import os
 import platform
+import re
 import secrets
+import shutil
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote as _url_quote
 
 logger = logging.getLogger("AI-NetController-Config")
+
+CONFIG_SCHEMA_VERSION = 2
+_FALLBACK_APP_VERSION = "0.130.0"
+
+
+def get_app_version() -> str:
+    """Reads canonical app version from generated agent/_version.py or VERSION.json with safe fallback."""
+    for mod_name in ("_version", "agent._version"):
+        try:
+            mod = __import__(mod_name, fromlist=["APP_VERSION", "VERSION", "__version__"])
+            ver = getattr(mod, "APP_VERSION", None) or getattr(mod, "VERSION", None) or getattr(mod, "__version__", None)
+            if isinstance(ver, str) and ver.strip():
+                return ver.strip()
+        except ImportError:
+            pass
+    try:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        vjson = os.path.join(repo_root, "VERSION.json")
+        if os.path.isfile(vjson):
+            with open(vjson, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            semver = str(data.get("semver") or "").strip()
+            if semver:
+                return semver
+    except Exception:
+        pass
+    return _FALLBACK_APP_VERSION
 
 DEFAULT_PORT = 8765
 DEFAULT_HOST = "0.0.0.0"
@@ -247,7 +276,8 @@ def _generate_default_config() -> Dict[str, Any]:
     pairing_pin = _generate_strong_pin()
 
     return {
-        "version": "0.120.0",
+        "config_schema_version": CONFIG_SCHEMA_VERSION,
+        "version": get_app_version(),
         "protocol": "AI-NET/3.0-SECURE",
         "bind_host": DEFAULT_HOST,
         "port": DEFAULT_PORT,
@@ -262,8 +292,8 @@ def _generate_default_config() -> Dict[str, Any]:
         "auto_lock_on_disconnect": False,
         "auto_ban_intrusion": True,
         "subnet_geofence_only": True,
-        "require_hmac_auth": False,
-        "require_aead": False,
+        "require_hmac_auth": True,
+        "require_aead": True,
         "require_tls": False,
         "local_hitl_prompt": True,
         "pin_ttl_seconds": DEFAULT_PIN_TTL_SECONDS,
@@ -284,6 +314,7 @@ def _generate_default_config() -> Dict[str, Any]:
         "ollama_bridge_enabled": True,
         "ui_theme_mode": "light",
         "ui_accent": "violet",
+        "_extra": {},
     }
 
 
@@ -445,7 +476,20 @@ def _validate_and_sanitize_config(
     if unprot_pin and len(unprot_pin.strip()) == 6 and unprot_pin.strip().isdigit():
         merged["pairing_pin"] = unprot_pin.strip()
 
-    merged["version"] = "0.120.0"
+    merged["config_schema_version"] = CONFIG_SCHEMA_VERSION
+    merged["version"] = get_app_version()
+
+    # Preserve unknown/future keys across upgrades & rollbacks in _extra
+    known_keys = set(defaults.keys()) | {"_extra"}
+    preserved_extra: Dict[str, Any] = {}
+    if isinstance(raw.get("_extra"), dict):
+        for ek, ev in raw["_extra"].items():
+            if isinstance(ek, str):
+                preserved_extra[ek] = ev
+    for rk, rv in raw.items():
+        if isinstance(rk, str) and rk not in known_keys:
+            preserved_extra[rk] = rv
+    merged["_extra"] = preserved_extra
     return merged
 
 
@@ -463,13 +507,28 @@ def load_config() -> Dict[str, Any]:
                 with open(cfg_path, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
+                    prev_ver = str(loaded.get("version") or "").strip()
+                    prev_schema = loaded.get("config_schema_version")
+                    cur_ver = get_app_version()
+                    is_migration = (prev_schema != CONFIG_SCHEMA_VERSION) or (bool(prev_ver) and prev_ver != cur_ver)
+                    if is_migration:
+                        safe_prev = re.sub(r"[^A-Za-z0-9._-]+", "_", prev_ver or "v1").strip("._-") or "v1"
+                        bak_path = f"{cfg_path}.pre-{safe_prev}.bak"
+                        if not os.path.exists(bak_path):
+                            try:
+                                shutil.copy2(cfg_path, bak_path)
+                                _restrict_file_permissions(bak_path, is_dir=False)
+                            except Exception as bak_exc:
+                                logger.warning("Could not create pre-migration config backup %s: %s", bak_path, bak_exc)
+
                     sanitized = _validate_and_sanitize_config(loaded, defaults)
                     # Migrate legacy plaintext secrets (token and/or PIN) on Windows to DPAPI storage
+                    # or persist upgraded schema version.
                     raw_tok = loaded.get("pairing_token")
                     raw_pin = loaded.get("pairing_pin")
                     tok_plain = isinstance(raw_tok, str) and bool(raw_tok) and not raw_tok.startswith(_DPAPI_PREFIX)
                     pin_plain = isinstance(raw_pin, str) and bool(raw_pin) and not raw_pin.startswith(_DPAPI_PREFIX)
-                    if _IS_WINDOWS and (tok_plain or pin_plain):
+                    if (_IS_WINDOWS and (tok_plain or pin_plain)) or prev_schema != CONFIG_SCHEMA_VERSION:
                         save_config(sanitized)
                     return sanitized
             except Exception as e:

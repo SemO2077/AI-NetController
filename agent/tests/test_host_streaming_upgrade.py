@@ -425,6 +425,7 @@ class TestHostStreamingUpgrade(unittest.IsolatedAsyncioTestCase):
     async def test_09_win_timer_period_guard_lifecycle_in_stream_loop(self):
         fake_guard = MagicMock()
         ws = _FakeWs()
+        self.daemon.require_aead = False
         self.daemon.is_running = True
         self.daemon.authenticated_clients.add(ws)
         self.daemon.screen_pipeline._grab_and_compress = lambda: (b"\xff\xd8OK\xff\xd9", False)

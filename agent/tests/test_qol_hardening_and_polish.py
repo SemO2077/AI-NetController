@@ -8,6 +8,7 @@ diagnostics/telemetry, and desktop GUI ergonomics/cleanup across `agent/`.
 
 import asyncio
 import concurrent.futures
+import gc
 import hashlib
 import hmac
 import importlib
@@ -300,6 +301,8 @@ class TestAgentCoreQOLHardening(unittest.IsolatedAsyncioTestCase):
 
     async def test_stuck_mouse_button_released_on_client_disconnect(self):
         daemon = self._make_daemon()
+        daemon.require_hmac_auth = False
+        daemon.require_aead = False
         daemon.view_only_mode = False
         fake_gui = mock.MagicMock()
 
@@ -566,6 +569,8 @@ class TestDesktopGuiAndThemeQOL(unittest.TestCase):
                     self.assertIsNone(gui._scroll_sync_after_id)
                     self.assertIsNone(gui._refresh_after_id)
                     self.assertEqual(gui._btn_flash_after_ids, {})
+                    gui = None
+                    gc.collect()
 
 
 if __name__ == "__main__":

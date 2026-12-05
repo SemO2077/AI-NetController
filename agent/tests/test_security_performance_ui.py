@@ -6,6 +6,7 @@ Antivirus / Smart App Control Hygiene, and Cyber Glassmorphic Desktop UI Parity.
 
 import ast
 import asyncio
+import gc
 import hashlib
 import hmac
 import importlib
@@ -420,6 +421,8 @@ class TestCyberGlassUIAndWindowsAVHygiene(unittest.TestCase):
                         gui.root.destroy()
                     except Exception:
                         pass
+                    gui = None
+                    gc.collect()
 
     def test_responsive_scaling_across_all_aspect_ratios_and_resolutions(self):
         """
@@ -487,6 +490,8 @@ class TestCyberGlassUIAndWindowsAVHygiene(unittest.TestCase):
                         gui.root.destroy()
                     except Exception:
                         pass
+                    gui = None
+                    gc.collect()
 
     def test_liquid_glass_dual_polarity_palette_and_live_theme_swap(self):
         # Verify default Bright Daylight + Iridescent Violet palette & Vibrant Dark palette
@@ -573,6 +578,8 @@ class TestCyberGlassUIAndWindowsAVHygiene(unittest.TestCase):
                         gui.root.destroy()
                     except Exception:
                         pass
+                    gui = None
+                    gc.collect()
 
     def test_audit_regressions_cybercolors_filewriter_tls_shield_and_ws_cleanup(self):
         # 1. Verify windows_integration only references existing CyberColors attributes
