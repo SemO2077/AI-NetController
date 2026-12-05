@@ -121,13 +121,16 @@ def build_windows_exe(
     packaging_script = agent_dir / "packaging.py"
     strict_codesign = (
         bool(os.environ.get("AI_CODESIGN_THUMBPRINT", "").strip())
+        or bool(os.environ.get("AI_CODESIGN_PFX", "").strip())
         or os.environ.get("AI_STRICT_CODESIGN", "").strip() == "1"
     )
     if platform.system() == "Windows" and packaging_script.is_file():
         print("[INFO] Applying Authenticode code-signing across PE binaries via agent/packaging.py...")
         sign_extra = []
         if not strict_codesign:
-            sign_extra.extend(["--allow-self-signed", "--skip-timestamp"])
+            sign_extra.append("--allow-self-signed")
+        if os.environ.get("AI_SKIP_TIMESTAMP", "").strip() == "1":
+            sign_extra.append("--skip-timestamp")
         if skip_defender:
             sign_extra.append("--skip-defender")
         targets = [onedir_folder] if onedir_only else [onedir_folder, standalone_exe]
@@ -205,8 +208,13 @@ def build_android_apk(
     ]
 
     latest_source_mtime = _latest_source_mtime(
-        [mobile_dir / "lib", mobile_dir / "android", mobile_dir / "pubspec.yaml"],
-        (".dart", ".yaml", ".kt", ".java", ".gradle", ".xml"),
+        [
+            mobile_dir / "lib",
+            mobile_dir / "android",
+            mobile_dir / "pubspec.yaml",
+            mobile_dir / "assets",
+        ],
+        (".dart", ".yaml", ".kt", ".java", ".gradle", ".xml", ".pro"),
     )
     found_apk = next(
         (cand for cand in prebuilt_candidates if cand.is_file() and cand.stat().st_size > 500_000),
@@ -256,6 +264,7 @@ def build_android_apk(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="AI NetController — Standalone Binary & Release Builder")
+    parser.add_argument("--tag", default=None, help="Target release tag (defaults to VERSION.json)")
     parser.add_argument("--exe-only", action="store_true", help="Build and package only Windows Host Agent .EXE & .ZIP")
     parser.add_argument("--apk-only", action="store_true", help="Build and package only Android Companion .APK")
     parser.add_argument("--fast", action="store_true", help="Fast incremental build (skips redundant Defender scan; arm64-only for APK)")
@@ -265,12 +274,14 @@ def main() -> None:
     parser.add_argument("--no-pause", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    RELEASE_DIR.mkdir(parents=True, exist_ok=True)
+    rel_tag = args.tag or RELEASE_VERSION
+    rel_dir = resolve_release_dir(rel_tag)
+    rel_dir.mkdir(parents=True, exist_ok=True)
 
-    exe_path = RELEASE_DIR / f"AI_NetController_HostAgent_{RELEASE_VERSION}_win64.exe"
-    apk_arm64_path = RELEASE_DIR / f"AI_NetController_{RELEASE_VERSION}_arm64-v8a.apk"
-    apk_univ_path = RELEASE_DIR / f"AI_NetController_{RELEASE_VERSION}.apk"
-    zip_path = RELEASE_DIR / f"AI_NetController_HostAgent_{RELEASE_VERSION}_win64_portable.zip"
+    exe_path = rel_dir / f"AI_NetController_HostAgent_{rel_tag}_win64.exe"
+    apk_arm64_path = rel_dir / f"AI_NetController_{rel_tag}_arm64-v8a.apk"
+    apk_univ_path = rel_dir / f"AI_NetController_{rel_tag}.apk"
+    zip_path = rel_dir / f"AI_NetController_HostAgent_{rel_tag}_win64_portable.zip"
 
     if not args.apk_only:
         build_windows_exe(
@@ -290,8 +301,8 @@ def main() -> None:
             clean=args.clean,
         )
 
-    manifest_data = update_manifest(RELEASE_VERSION)
-    print(f"\n[SUCCESS] Release artifacts ready in {RELEASE_DIR}:")
+    manifest_data = update_manifest(rel_tag)
+    print(f"\n[SUCCESS] Release artifacts ready in {rel_dir}:")
     for art in manifest_data.get("artifacts", []):
         print(f"  - {art['filename']} ({art['sizeFormatted']}) SHA256={art['sha256'][:16]}...")
 

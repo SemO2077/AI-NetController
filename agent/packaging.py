@@ -33,12 +33,70 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple, Union
 
 AGENT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = AGENT_DIR.parent
 DEFAULT_DIST_DIR = AGENT_DIR / "dist" / "AI_NetController_HostAgent"
 DEFAULT_STANDALONE_EXE = AGENT_DIR / "dist" / "AI_NetController_HostAgent_standalone.exe"
-DEFAULT_MSIX_OUT = AGENT_DIR / "dist" / "AI_NetController_HostAgent_0.100.0_x64.msix"
-DEFAULT_TIMESTAMP_URL = "http://timestamp.digicert.com"
+
+
+def _resolve_app_version() -> str:
+    try:
+        from _version import APP_VERSION  # type: ignore
+        if APP_VERSION:
+            return str(APP_VERSION)
+    except ImportError:
+        pass
+    try:
+        from agent._version import APP_VERSION  # type: ignore
+        if APP_VERSION:
+            return str(APP_VERSION)
+    except ImportError:
+        pass
+    import json
+    vfile = ROOT_DIR / "VERSION.json"
+    if vfile.is_file():
+        try:
+            ver = str(json.loads(vfile.read_text(encoding="utf-8")).get("semver", "")).strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    return "0.130.0"
+
+
+DEFAULT_MSIX_OUT = AGENT_DIR / "dist" / f"AI_NetController_HostAgent_{_resolve_app_version()}_x64.msix"
+DEFAULT_TIMESTAMP_URL = os.environ.get("AI_CODESIGN_TIMESTAMP_URL", "http://timestamp.digicert.com")
 SIGNABLE_EXTENSIONS = frozenset({".exe", ".dll", ".pyd", ".msix"})
 _APPX_NS = "http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+
+
+def _default_persistent_keys_dir() -> Path:
+    override = os.environ.get("AI_KEYS_DIR", "").strip()
+    if override:
+        return Path(override)
+    if platform.system() == "Windows":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+        return base / "AI NetController" / "keys"
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
+    return base / "AI NetController" / "keys"
+
+
+def _read_keys_env_value(keys_dir: Path, key_name: str) -> str:
+    env_file = keys_dir / "keys.env"
+    if not env_file.is_file():
+        return ""
+    try:
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            if k.strip() == key_name:
+                return v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
 
 
 def find_windows_sdk_tool(tool_name: str) -> Optional[str]:
@@ -78,8 +136,9 @@ def _collect_signable_files(target_path: Path) -> List[Path]:
 
 def _ensure_dev_self_signed_pfx(pfx_dir: Path) -> Tuple[Path, str]:
     """
-    Generates a local RSA-2048 SHA-256 Code Signing PKCS#12 (.pfx) certificate in pure Python
-    using `cryptography` for `-AllowSelfSigned` developer verification only.
+    Reuses or generates a persistent RSA-3072 SHA-256 Code Signing PKCS#12 (.pfx)
+    certificate (Subject CN=AI NetController, aligned with AppxManifest.xml)
+    for `--allow-self-signed` developer verification.
     """
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -88,13 +147,35 @@ def _ensure_dev_self_signed_pfx(pfx_dir: Path) -> Tuple[Path, str]:
     from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
     pfx_dir.mkdir(parents=True, exist_ok=True)
-    pfx_path = pfx_dir / "ainet_dev_codesign.pfx"
+    pfx_path = pfx_dir / "windows_dev_codesign.pfx"
+    pass_file = pfx_dir / ".windows_dev_codesign.pass"
+
+    existing_password = (
+        os.environ.get("AI_CODESIGN_PFX_PASSWORD", "").strip()
+        or _read_keys_env_value(pfx_dir, "AI_CODESIGN_PFX_PASSWORD")
+    )
+    if not existing_password and pass_file.is_file():
+        try:
+            existing_password = pass_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            existing_password = ""
+
+    if pfx_path.is_file() and existing_password:
+        try:
+            key, cert, _cas = pkcs12.load_key_and_certificates(
+                pfx_path.read_bytes(), existing_password.encode("utf-8")
+            )
+            if key is not None and cert is not None:
+                return pfx_path, existing_password
+        except Exception:
+            pass
+
     password = secrets.token_urlsafe(24)
 
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     subject = issuer = x509.Name(
         [
-            x509.NameAttribute(NameOID.COMMON_NAME, "AI NetController Dev"),
+            x509.NameAttribute(NameOID.COMMON_NAME, "AI NetController"),
             x509.NameAttribute(NameOID.ORGANIZATION_NAME, "AI_NetController"),
             x509.NameAttribute(NameOID.COUNTRY_NAME, "BG"),
         ]
@@ -107,7 +188,7 @@ def _ensure_dev_self_signed_pfx(pfx_dir: Path) -> Tuple[Path, str]:
         .public_key(private_key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(minutes=5))
-        .not_valid_after(now + datetime.timedelta(days=365 * 3))
+        .not_valid_after(now + datetime.timedelta(days=365 * 10))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
             x509.KeyUsage(
@@ -131,7 +212,7 @@ def _ensure_dev_self_signed_pfx(pfx_dir: Path) -> Tuple[Path, str]:
     )
 
     pfx_bytes = pkcs12.serialize_key_and_certificates(
-        name=b"AI NetController Dev",
+        name=b"AI NetController",
         key=private_key,
         cert=cert,
         cas=None,
@@ -141,6 +222,9 @@ def _ensure_dev_self_signed_pfx(pfx_dir: Path) -> Tuple[Path, str]:
         fd = os.open(str(pfx_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fh.write(pfx_bytes)
+        fd_p = os.open(str(pass_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd_p, "w", encoding="utf-8") as fh:
+            fh.write(password + "\n")
     else:
         try:
             try:
@@ -149,10 +233,14 @@ def _ensure_dev_self_signed_pfx(pfx_dir: Path) -> Tuple[Path, str]:
                 from agent.windows_integration import harden_windows_acl
             harden_windows_acl(str(pfx_dir), is_dir=True)
             pfx_path.write_bytes(pfx_bytes)
+            pass_file.write_text(password + "\n", encoding="utf-8")
             harden_windows_acl(str(pfx_path), is_dir=False)
+            harden_windows_acl(str(pass_file), is_dir=False)
         except Exception:
             if not pfx_path.exists():
                 pfx_path.write_bytes(pfx_bytes)
+            if not pass_file.exists():
+                pass_file.write_text(password + "\n", encoding="utf-8")
     return pfx_path, password
 
 
@@ -237,74 +325,79 @@ def sign_binaries(
     if timestamp_url and not timestamp_url.startswith(("http://", "https://")):
         print(f"[ERROR] Invalid --timestamp-url (must start with http:// or https://): {timestamp_url}", file=sys.stderr)
         return 1
-    temp_pfx_dir: Optional[tempfile.TemporaryDirectory] = None
-    active_pfx = pfx_path
-    active_pfx_pwd = pfx_password or os.environ.get("AI_CODESIGN_PFX_PASSWORD", "")
 
-    try:
-        if not resolved_thumb and active_pfx is None:
-            if not allow_self_signed:
-                print(
-                    "[ERROR] No Authenticode certificate configured. Set AI_CODESIGN_THUMBPRINT / "
-                    "--thumbprint / --pfx for production signing, or pass --allow-self-signed for local dev.",
-                    file=sys.stderr,
-                )
-                return 1
+    env_pfx = os.environ.get("AI_CODESIGN_PFX", "").strip()
+    active_pfx = pfx_path or (Path(env_pfx) if env_pfx else None)
+    if active_pfx is not None and not active_pfx.is_file():
+        print(f"[ERROR] Configured PFX certificate file not found: {active_pfx}", file=sys.stderr)
+        return 1
+
+    keys_dir = _default_persistent_keys_dir()
+    active_pfx_pwd = (
+        pfx_password
+        or os.environ.get("AI_CODESIGN_PFX_PASSWORD", "").strip()
+        or _read_keys_env_value(keys_dir, "AI_CODESIGN_PFX_PASSWORD")
+    )
+
+    if not resolved_thumb and active_pfx is None:
+        if not allow_self_signed:
             print(
-                "[WARN] --allow-self-signed active: Windows Smart App Control requires a publicly trusted CA "
-                "or Azure Trusted Signing certificate for end-user distribution."
+                "[ERROR] No Authenticode certificate configured. Set AI_CODESIGN_THUMBPRINT / "
+                "--thumbprint / --pfx for production signing, or pass --allow-self-signed for local dev.",
+                file=sys.stderr,
             )
-            temp_pfx_dir = tempfile.TemporaryDirectory(prefix="ainet_dev_sign_")
-            active_pfx, active_pfx_pwd = _ensure_dev_self_signed_pfx(Path(temp_pfx_dir.name))
-
-        use_timestamp = (not skip_timestamp) and bool(timestamp_url) and not (allow_self_signed and not resolved_thumb and pfx_path is None)
-        print(f"[1/3] Signing {len(files_to_sign)} binary artifact(s) with SHA-256 Authenticode...")
-
-        signed_count = 0
-        cached_count = 0
-        for bin_file in files_to_sign:
-            if not force and _has_valid_trusted_signature(signtool, bin_file):
-                signed_count += 1
-                cached_count += 1
-                continue
-
-            base_cmd: List[str] = [signtool, "sign", "/fd", "SHA256"]
-            if resolved_thumb:
-                base_cmd.extend(["/sha1", resolved_thumb])
-            elif active_pfx is not None:
-                base_cmd.extend(["/f", str(active_pfx)])
-                if active_pfx_pwd:
-                    base_cmd.extend(["/p", active_pfx_pwd])
-
-            signed_ok = False
-            if use_timestamp:
-                ts_cmd = [*base_cmd, "/tr", timestamp_url, "/td", "SHA256", str(bin_file)]
-                res = subprocess.run(ts_cmd, capture_output=True, text=True, check=False)
-                if res.returncode == 0:
-                    signed_ok = True
-                else:
-                    print(f"[WARN] RFC 3161 timestamping failed for {bin_file.name}; retrying without timestamp.")
-
-            if not signed_ok:
-                res = subprocess.run([*base_cmd, str(bin_file)], capture_output=True, text=True, check=False)
-                if res.returncode != 0:
-                    detail = (res.stderr or res.stdout or "").strip()
-                    print(f"[ERROR] signtool failed for {bin_file.name}: {detail}", file=sys.stderr)
-                    return 1
-
-            # Verify embedded signature structure (and chain trust when not self-signed)
-            if not allow_self_signed and not _has_valid_trusted_signature(signtool, bin_file):
-                print(f"[ERROR] Authenticode trust verification failed for {bin_file.name}", file=sys.stderr)
-                return 1
-            signed_count += 1
-
+            return 1
         print(
-            f"[2/3] Signed & verified {signed_count}/{len(files_to_sign)} binary file(s) cleanly "
-            f"({cached_count} preserved CA-trusted, {signed_count - cached_count} newly signed)."
+            "[WARN] --allow-self-signed active: reusing persistent local dev cert in "
+            f"{keys_dir}. Public CA or Azure Trusted Signing is required for Smart App Control."
         )
-    finally:
-        if temp_pfx_dir is not None:
-            temp_pfx_dir.cleanup()
+        active_pfx, active_pfx_pwd = _ensure_dev_self_signed_pfx(keys_dir)
+
+    use_timestamp = (not skip_timestamp) and bool(timestamp_url)
+    print(f"[1/3] Signing {len(files_to_sign)} binary artifact(s) with SHA-256 Authenticode...")
+
+    signed_count = 0
+    cached_count = 0
+    for bin_file in files_to_sign:
+        if not force and _has_valid_trusted_signature(signtool, bin_file):
+            signed_count += 1
+            cached_count += 1
+            continue
+
+        base_cmd: List[str] = [signtool, "sign", "/fd", "SHA256"]
+        if resolved_thumb:
+            base_cmd.extend(["/sha1", resolved_thumb])
+        elif active_pfx is not None:
+            base_cmd.extend(["/f", str(active_pfx)])
+            if active_pfx_pwd:
+                base_cmd.extend(["/p", active_pfx_pwd])
+
+        signed_ok = False
+        if use_timestamp:
+            ts_cmd = [*base_cmd, "/tr", timestamp_url, "/td", "SHA256", str(bin_file)]
+            res = subprocess.run(ts_cmd, capture_output=True, text=True, check=False)
+            if res.returncode == 0:
+                signed_ok = True
+            else:
+                print(f"[WARN] RFC 3161 timestamping failed for {bin_file.name}; retrying without timestamp.")
+
+        if not signed_ok:
+            res = subprocess.run([*base_cmd, str(bin_file)], capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()
+                print(f"[ERROR] signtool failed for {bin_file.name}: {detail}", file=sys.stderr)
+                return 1
+
+        # Verify embedded signature structure (and chain trust when not self-signed)
+        if not allow_self_signed and not _has_valid_trusted_signature(signtool, bin_file):
+            print(f"[ERROR] Authenticode trust verification failed for {bin_file.name}", file=sys.stderr)
+            return 1
+        signed_count += 1
+
+    print(
+        f"[2/3] Signed & verified {signed_count}/{len(files_to_sign)} binary file(s) cleanly "
+        f"({cached_count} preserved CA-trusted, {signed_count - cached_count} newly signed)."
+    )
 
     if skip_defender:
         print("[3/3] Windows Defender scan skipped (--skip-defender).")
@@ -422,8 +515,11 @@ def build_agent_exe(
         return 0
 
     resolved_thumb = (thumbprint or os.environ.get("AI_CODESIGN_THUMBPRINT") or "").strip()
-    effective_self_signed = allow_self_signed or (not resolved_thumb and os.environ.get("AI_STRICT_CODESIGN", "").strip() != "1")
-    effective_skip_ts = skip_timestamp or effective_self_signed
+    env_pfx = os.environ.get("AI_CODESIGN_PFX", "").strip()
+    effective_self_signed = allow_self_signed or (
+        not resolved_thumb and not env_pfx and os.environ.get("AI_STRICT_CODESIGN", "").strip() != "1"
+    )
+    effective_skip_ts = skip_timestamp
 
     targets = [DEFAULT_DIST_DIR]
     if not onedir_only and DEFAULT_STANDALONE_EXE.is_file():

@@ -8,8 +8,8 @@ Usage:
     python scripts/ainet.py test    [--full-tests] [--with-mobile-tests] [--use-exe]
     python scripts/ainet.py verify  [--full-tests]
     python scripts/ainet.py build   [--exe | --apk | --all] [--fast] [--clean] [--onedir-only] [--debug] [--install]
-    python scripts/ainet.py publish [--platform github|gitlab|all] [--tag v0.100.0] [--dry-run]
-    python scripts/ainet.py manifest [--tag v0.100.0]
+    python scripts/ainet.py publish [--platform github|gitlab|all] [--tag v0.130.0] [--dry-run]
+    python scripts/ainet.py manifest [--tag v0.130.0]
     python scripts/ainet.py benchmark
 """
 

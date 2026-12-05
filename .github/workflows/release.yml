@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to build and publish (defaults to package.json version, e.g. v0.120.0)"
+        description: "Release tag to build and publish (defaults to VERSION.json version, e.g. v0.130.0)"
         required: false
         default: ""
 
@@ -39,14 +39,30 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r agent/requirements.txt
 
+      - name: Verify single-source version synchronization
+        run: python scripts/sync_version.py --check
+
       - name: Run agent unit and security tests
         run: python -m unittest discover -s agent/tests -v
 
-      - name: Build Windows Host Agent bundle
+      - name: Build and test Windows A/B launcher shim
+        shell: pwsh
+        run: |
+          cmake -S native/win/launcher_shim -B native/win/launcher_shim/build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build native/win/launcher_shim/build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir native/win/launcher_shim/build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows Host Agent bundle (aligned portable ZIP + standalone EXE)
         shell: pwsh
         env:
           RELEASE_TAG_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           AI_CODESIGN_THUMBPRINT: ${{ secrets.AI_CODESIGN_THUMBPRINT }}
+          AI_CODESIGN_PFX_B64: ${{ secrets.AI_CODESIGN_PFX_B64 }}
+          AI_CODESIGN_PFX_PASSWORD: ${{ secrets.AI_CODESIGN_PFX_PASSWORD }}
+          AI_CODESIGN_TIMESTAMP_URL: ${{ vars.AI_CODESIGN_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
         run: |
           $tag = $env:RELEASE_TAG_INPUT
           if (-not $tag -or $tag -eq "main") {
@@ -56,29 +72,22 @@ jobs:
             Write-Error "Invalid release tag format: $tag"
             exit 1
           }
-          $env:PYTHONSAFEPATH = "1"
-          python -m PyInstaller --noconfirm --distpath agent/dist --workpath agent/build agent/build_agent.spec
+          if ($env:AI_CODESIGN_PFX_B64) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:AI_CODESIGN_PFX_B64))
+            $env:AI_CODESIGN_PFX = $pfxPath
+            $env:AI_STRICT_CODESIGN = "1"
+          } elseif ($env:AI_CODESIGN_THUMBPRINT) {
+            $env:AI_STRICT_CODESIGN = "1"
+          } else {
+            Write-Output "::warning::Neither AI_CODESIGN_THUMBPRINT nor AI_CODESIGN_PFX_B64 configured; signing with persistent self-signed dev cert."
+          }
+          python scripts/build_release_binaries.py --exe-only --tag "$tag" --fast
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not $env:AI_CODESIGN_THUMBPRINT) {
-            Write-Output "::warning::AI_CODESIGN_THUMBPRINT not configured; signing Windows artifacts with local self-signed dev certificate."
-          }
-          if (Test-Path "agent/dist/AI_NetController_HostAgent") {
-            if ($env:AI_CODESIGN_THUMBPRINT) {
-              python agent/packaging.py sign "agent/dist/AI_NetController_HostAgent"
-            } else {
-              python agent/packaging.py sign "agent/dist/AI_NetController_HostAgent" --allow-self-signed --skip-timestamp
-            }
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Compress-Archive -Path "agent/dist/AI_NetController_HostAgent" -DestinationPath "AI_NetController_HostAgent_${tag}_win64_portable.zip" -Force
-          }
-          if (Test-Path "agent/dist/AI_NetController_HostAgent_standalone.exe") {
-            if ($env:AI_CODESIGN_THUMBPRINT) {
-              python agent/packaging.py sign "agent/dist/AI_NetController_HostAgent_standalone.exe"
-            } else {
-              python agent/packaging.py sign "agent/dist/AI_NetController_HostAgent_standalone.exe" --allow-self-signed --skip-timestamp
-            }
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Copy-Item "agent/dist/AI_NetController_HostAgent_standalone.exe" "AI_NetController_HostAgent_${tag}_win64.exe" -Force
+          $relDir = "public/releases/$tag"
+          Copy-Item "$relDir/AI_NetController_HostAgent_${tag}_win64_portable.zip" "." -Force
+          if (Test-Path "$relDir/AI_NetController_HostAgent_${tag}_win64.exe") {
+            Copy-Item "$relDir/AI_NetController_HostAgent_${tag}_win64.exe" "." -Force
           }
 
       - name: Upload Windows Agent artifacts
@@ -112,6 +121,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r agent/requirements.txt
 
+      - name: Verify single-source version synchronization
+        run: python scripts/sync_version.py --check
+
       - name: Setup Java 17 (LTS for Android Gradle Plugin 9.3.1 & Gradle 9.5.0)
         uses: actions/setup-java@v6
         with:
@@ -133,9 +145,13 @@ jobs:
           flutter analyze --no-fatal-infos
           flutter test test/
 
-      - name: Build release Android APKs (arm64-v8a + Universal)
+      - name: Build and verify signed release Android APKs (arm64-v8a + Universal)
         env:
           RELEASE_TAG_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          AI_ANDROID_KEYSTORE_B64: ${{ secrets.AI_ANDROID_KEYSTORE_B64 }}
+          AI_ANDROID_KEYSTORE_PASS: ${{ secrets.AI_ANDROID_KEYSTORE_PASS }}
+          AI_ANDROID_KEY_ALIAS: ${{ secrets.AI_ANDROID_KEY_ALIAS }}
+          AI_ANDROID_KEY_PASS: ${{ secrets.AI_ANDROID_KEY_PASS }}
         run: |
           set -euo pipefail
           TAG="$RELEASE_TAG_INPUT"
@@ -146,15 +162,49 @@ jobs:
             echo "Invalid release tag format: $TAG" >&2
             exit 1
           fi
+          if [ -n "${AI_ANDROID_KEYSTORE_B64:-}" ]; then
+            KS_PATH="${RUNNER_TEMP}/android_release.p12"
+            echo "$AI_ANDROID_KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            export AI_ANDROID_KEYSTORE="$KS_PATH"
+            export AI_RELEASE_BUILD=1
+          elif [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            echo "ERROR: AI_ANDROID_KEYSTORE_B64 secret is required for tagged release builds." >&2
+            exit 1
+          else
+            echo "::warning::AI_ANDROID_KEYSTORE_B64 not configured for manual dispatch; falling back to debug signing."
+          fi
+
           python3 scripts/build_android_app.py --setup-gradle-only
-          cd apps/mobile
+          pushd apps/mobile >/dev/null
           flutter config --jdk-dir="$JAVA_HOME"
-          # Build clean arm64-v8a split APK (strips non-arm64 CMake/JNI .so libs)
           flutter build apk --release --split-per-abi
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "../../AI_NetController_${TAG}_arm64-v8a.apk"
-          # Build true Universal APK containing arm64-v8a, armeabi-v7a, and x86_64
           flutter build apk --release
           cp build/app/outputs/flutter-apk/app-release.apk "../../AI_NetController_${TAG}.apk"
+          popd >/dev/null
+
+          if [ "${AI_RELEASE_BUILD:-}" = "1" ]; then
+            APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)"
+            if [ -z "$APKSIGNER" ]; then
+              echo "ERROR: apksigner not found in Android SDK build-tools." >&2
+              exit 1
+            fi
+            ARM_CERT="$("$APKSIGNER" verify --print-certs "AI_NetController_${TAG}_arm64-v8a.apk")"
+            UNIV_CERT="$("$APKSIGNER" verify --print-certs "AI_NetController_${TAG}.apk")"
+            echo "$ARM_CERT"
+            echo "$UNIV_CERT"
+            if echo "$ARM_CERT" | grep -q "CN=Android Debug"; then
+              echo "ERROR: Refusing debug-signed arm64-v8a APK." >&2
+              exit 1
+            fi
+            ARM_SHA="$(echo "$ARM_CERT" | sed -n 's/.*SHA-256 digest: \([0-9a-fA-F]\{64\}\).*/\1/p' | head -n 1)"
+            UNIV_SHA="$(echo "$UNIV_CERT" | sed -n 's/.*SHA-256 digest: \([0-9a-fA-F]\{64\}\).*/\1/p' | head -n 1)"
+            if [ -z "$ARM_SHA" ] || [ "$ARM_SHA" != "$UNIV_SHA" ]; then
+              echo "ERROR: APK certificate SHA-256 mismatch: arm64=$ARM_SHA vs universal=$UNIV_SHA" >&2
+              exit 1
+            fi
+          fi
 
       - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v7
@@ -181,6 +231,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install cryptography for Ed25519 manifest signing
+        run: python -m pip install --no-cache-dir cryptography
+
       - name: Resolve target release tag
         id: meta
         env:
@@ -202,16 +255,21 @@ jobs:
         with:
           path: ${{ runner.temp }}/release-downloads
 
-      - name: Stage release directory, checksums, and manifest
+      - name: Stage release directory, checksums, and signed schema-v2 manifest
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           DOWNLOAD_DIR: ${{ runner.temp }}/release-downloads
+          AI_MANIFEST_ED25519_KEY_B64: ${{ secrets.AI_MANIFEST_ED25519_KEY_B64 }}
         run: |
           set -euo pipefail
           REL_DIR="public/releases/${RELEASE_TAG}"
           mkdir -p "$REL_DIR"
           find "$DOWNLOAD_DIR" -type f \( -name "*.exe" -o -name "*.zip" -o -name "*.apk" \) -exec cp -f {} "$REL_DIR/" \;
-          python3 scripts/update_release_manifest.py --tag "$RELEASE_TAG"
+          REQ_SIG=""
+          if [ -n "${AI_MANIFEST_ED25519_KEY_B64:-}" ]; then
+            REQ_SIG="--require-signature"
+          fi
+          python3 scripts/update_release_manifest.py --tag "$RELEASE_TAG" $REQ_SIG
 
       - name: Publish GitHub Release
         env:

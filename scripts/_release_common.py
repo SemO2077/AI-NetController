@@ -16,12 +16,69 @@ from typing import Dict, List, Optional, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 RELEASES_ROOT = ROOT_DIR / "public" / "releases"
+VERSION_FILE = ROOT_DIR / "VERSION.json"
 SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")
 GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
-def get_release_tag(default: str = "v0.120.0") -> str:
-    """Read package.json version and normalize to a leading-'v' tag."""
+def load_version_manifest() -> Dict:
+    """Load root VERSION.json if present."""
+    if VERSION_FILE.is_file():
+        try:
+            data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError, TypeError):
+            pass
+    return {}
+
+
+def get_keys_dir() -> Path:
+    """Return persistent local signing keys directory outside git."""
+    override = os.environ.get("AI_KEYS_DIR", "").strip()
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+        return base / "AI NetController" / "keys"
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
+    return base / "AI NetController" / "keys"
+
+
+def load_keys_env(keys_dir: Optional[Path] = None) -> Dict[str, str]:
+    """Parse key=value pairs from <keys_dir>/keys.env if present."""
+    target = (keys_dir or get_keys_dir()) / "keys.env"
+    result: Dict[str, str] = {}
+    if not target.is_file():
+        return result
+    try:
+        for raw_line in target.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                v = v[1:-1]
+            if k:
+                result[k] = v
+    except OSError:
+        pass
+    return result
+
+
+def get_release_tag(default: str = "v0.130.0") -> str:
+    """Read VERSION.json (falling back to package.json) and normalize to a leading-'v' tag."""
+    manifest = load_version_manifest()
+    for cand in (manifest.get("semver"),):
+        ver = str(cand or "").strip()
+        if ver:
+            tag = ver if ver.startswith("v") else f"v{ver}"
+            if SEMVER_TAG_RE.match(tag):
+                return tag
     pkg_json = ROOT_DIR / "package.json"
     if pkg_json.is_file():
         try:
@@ -67,15 +124,15 @@ def format_beta_label(tag: str) -> str:
 
 
 def version_name_and_code(tag: str) -> Tuple[str, int]:
-    """Compute Android versionName and numeric versionCode from a semver tag."""
+    """Compute Android versionName and monotonic numeric versionCode from a semver tag."""
     ver = tag.lstrip("v")
     core = ver.split("-", 1)[0]
     parts = [int(p) for p in core.split(".")[:3] if p.isdigit()]
     if len(parts) == 3:
-        code = parts[0] * 1000 + parts[1] * 10 + parts[2]
+        code = parts[0] * 1_000_000 + parts[1] * 1_000 + parts[2]
         name = f"0.{parts[1]:02d}.{parts[2]:02d}-beta" if parts[0] == 0 else ver
         return name, code
-    return ver, 1000
+    return ver, 130000
 
 
 def format_size(size_bytes: int) -> str:

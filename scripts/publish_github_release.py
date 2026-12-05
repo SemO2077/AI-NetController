@@ -65,7 +65,7 @@ def _github_request(
     token: str,
     method: str = "GET",
     payload: Optional[Dict] = None,
-    raw_bytes: Optional[bytes] = None,
+    file_path: Optional[Path] = None,
     content_type: str = "application/json",
 ) -> Dict:
     validate_https_url(url, ("api.github.com", "uploads.github.com"))
@@ -75,11 +75,19 @@ def _github_request(
         "User-Agent": f"AINetController-Release-Publisher/{get_release_tag().lstrip('v')}",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    data = None
-    if raw_bytes is not None:
-        data = raw_bytes
+
+    if file_path is not None:
+        file_size = file_path.stat().st_size
         headers["Content-Type"] = content_type
-    elif payload is not None:
+        headers["Content-Length"] = str(file_size)
+        with file_path.open("rb") as fh:
+            req = urllib.request.Request(url, data=fh, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                body = resp.read().decode("utf-8")
+                return json.loads(body) if body else {}
+
+    data = None
+    if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = content_type
 
@@ -124,7 +132,7 @@ def main() -> None:
     artifacts = sorted(
         p
         for p in release_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in (".exe", ".apk", ".zip", ".msix", ".txt", ".json")
+        if p.is_file() and p.suffix.lower() in (".exe", ".apk", ".zip", ".msix", ".txt", ".json", ".sig")
     )
     if not artifacts:
         print(f"[!] No release artifacts found in {release_dir}", file=sys.stderr)
@@ -154,29 +162,49 @@ def main() -> None:
             print(f"[DRY-RUN] Artifact: {path.name} ({path.stat().st_size} bytes)")
         return
 
-    # If gh CLI is available, prefer it
+    # If gh CLI is available, check if release already exists and create or update cleanly
     gh_bin = shutil.which("gh")
     if gh_bin:
         print("[*] Using GitHub CLI (gh) to create/update release...")
-        cmd = [
-            gh_bin,
-            "release",
-            "create",
-            target_tag,
-            *(str(p) for p in artifacts),
-            "--repo",
-            args.repo,
-            "--title",
-            release_title,
-        ]
-        if is_prerelease:
-            cmd.append("--prerelease")
-        if notes_file.is_file():
-            cmd.extend(["--notes-file", str(notes_file)])
-        res = subprocess.run(cmd, check=False)
-        if res.returncode == 0:
-            print(f"[SUCCESS] GitHub Release created: https://github.com/{args.repo}/releases/tag/{target_tag}")
-            return
+        exists_res = subprocess.run(
+            [gh_bin, "release", "view", target_tag, "--repo", args.repo],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if exists_res.returncode == 0:
+            edit_cmd = [gh_bin, "release", "edit", target_tag, "--repo", args.repo, "--title", release_title]
+            edit_cmd.append(f"--prerelease={'true' if is_prerelease else 'false'}")
+            if notes_file.is_file():
+                edit_cmd.extend(["--notes-file", str(notes_file)])
+            edit_res = subprocess.run(edit_cmd, check=False)
+            up_res = subprocess.run(
+                [gh_bin, "release", "upload", target_tag, *(str(p) for p in artifacts), "--repo", args.repo, "--clobber"],
+                check=False,
+            )
+            if edit_res.returncode == 0 and up_res.returncode == 0:
+                print(f"[SUCCESS] GitHub Release updated: https://github.com/{args.repo}/releases/tag/{target_tag}")
+                return
+        else:
+            cmd = [
+                gh_bin,
+                "release",
+                "create",
+                target_tag,
+                *(str(p) for p in artifacts),
+                "--repo",
+                args.repo,
+                "--title",
+                release_title,
+            ]
+            if is_prerelease:
+                cmd.append("--prerelease")
+            if notes_file.is_file():
+                cmd.extend(["--notes-file", str(notes_file)])
+            res = subprocess.run(cmd, check=False)
+            if res.returncode == 0:
+                print(f"[SUCCESS] GitHub Release created: https://github.com/{args.repo}/releases/tag/{target_tag}")
+                return
         print("[WARN] gh CLI returned non-zero, falling back to GitHub REST API...")
 
     token = get_github_token()
@@ -238,15 +266,14 @@ def main() -> None:
                 print(f"[*] Replacing existing asset {fname} (id={asset_id})...")
                 _github_request(f"{api_base}/releases/assets/{asset_id}", token, method="DELETE")
 
-            blob = artifact_path.read_bytes()
-            size_mb = len(blob) / (1024 * 1024)
-            print(f"[*] Uploading {fname} ({size_mb:.2f} MB)...")
+            size_mb = artifact_path.stat().st_size / (1024 * 1024)
+            print(f"[*] Streaming upload {fname} ({size_mb:.2f} MB)...")
             upload_url = f"{upload_base}?name={urllib.parse.quote(fname, safe='')}"
             uploaded = _github_request(
                 upload_url,
                 token,
                 method="POST",
-                raw_bytes=blob,
+                file_path=artifact_path,
                 content_type="application/octet-stream",
             )
             print(f"    [OK] Uploaded -> {uploaded.get('browser_download_url', fname)}")

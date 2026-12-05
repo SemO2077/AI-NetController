@@ -138,7 +138,7 @@ def main() -> None:
         notes_body = patch_notes_path.read_text(encoding="utf-8")
 
     # Sort files so executables and packages come first
-    allowed_suffixes = {".exe", ".apk", ".zip", ".msix", ".txt", ".json", ".md"}
+    allowed_suffixes = {".exe", ".apk", ".zip", ".msix", ".txt", ".json", ".sig", ".md"}
     priority_order = [
         f"AI_NetController_HostAgent_{target_tag}_win64.exe",
         f"AI_NetController_HostAgent_{target_tag}_win64_portable.zip",
@@ -146,6 +146,7 @@ def main() -> None:
         f"AI_NetController_{target_tag}_arm64-v8a.apk",
         "SHA256SUMS.txt",
         "RELEASE_MANIFEST.json",
+        "RELEASE_MANIFEST.json.sig",
         "PATCH_NOTES.md",
     ]
 
@@ -225,42 +226,48 @@ def main() -> None:
         f"AI_NetController_{target_tag}_arm64-v8a.apk": "Android arm64-v8a Companion (.APK)",
         "SHA256SUMS.txt": "SHA-256 Checksums",
         "RELEASE_MANIFEST.json": "Release Manifest (JSON)",
+        "RELEASE_MANIFEST.json.sig": "Release Manifest Signature (Ed25519)",
         "PATCH_NOTES.md": "Patch Notes (Markdown)",
     }
 
     encoded_tag = urllib.parse.quote(target_tag, safe="")
     for fname in files_to_upload:
         fpath = assets_dir / fname
-        size_mb = fpath.stat().st_size / (1024 * 1024)
-        print(f"[*] Uploading {fname} ({size_mb:.2f} MB) to GitLab Generic Packages...")
+        file_size = fpath.stat().st_size
+        size_mb = file_size / (1024 * 1024)
+        print(f"[*] Streaming {fname} ({size_mb:.2f} MB) to GitLab Generic Packages...")
 
         encoded_fname = urllib.parse.quote(fname, safe="")
         package_url = f"{api_base}/packages/generic/ainetcontroller/{encoded_tag}/{encoded_fname}"
-        file_data = fpath.read_bytes()
 
-        req = urllib.request.Request(
-            package_url,
-            data=file_data,
-            headers={**headers, "Content-Type": "application/octet-stream"},
-            method="PUT",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                if resp.status in (200, 201):
-                    print(f"    [OK] Uploaded {fname}")
-                    link_name = labels.get(fname, fname)
-                    link_type = "package" if fname.endswith((".exe", ".zip", ".apk", ".msix")) else "other"
-                    uploaded_links.append(
-                        {
-                            "name": link_name,
-                            "url": package_url,
-                            "link_type": link_type,
-                            "direct_asset_path": f"/downloads/{fname}",
-                        }
-                    )
-                else:
-                    print(f"    [ERROR] Unexpected status uploading {fname}: HTTP {resp.status}", file=sys.stderr)
-                    failed_uploads.append(fname)
+            with fpath.open("rb") as fh:
+                req = urllib.request.Request(
+                    package_url,
+                    data=fh,
+                    headers={
+                        **headers,
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(file_size),
+                    },
+                    method="PUT",
+                )
+                with urllib.request.urlopen(req, timeout=300) as resp:
+                    if resp.status in (200, 201):
+                        print(f"    [OK] Uploaded {fname}")
+                        link_name = labels.get(fname, fname)
+                        link_type = "package" if fname.endswith((".exe", ".zip", ".apk", ".msix")) else "other"
+                        uploaded_links.append(
+                            {
+                                "name": link_name,
+                                "url": package_url,
+                                "link_type": link_type,
+                                "direct_asset_path": f"/downloads/{fname}",
+                            }
+                        )
+                    else:
+                        print(f"    [ERROR] Unexpected status uploading {fname}: HTTP {resp.status}", file=sys.stderr)
+                        failed_uploads.append(fname)
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
             print(f"    [ERROR] Package upload failed for {fname}: {e.code} {e.reason} {err_body}", file=sys.stderr)

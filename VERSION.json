@@ -1,0 +1,10 @@
+{
+  "semver": "0.130.0",
+  "label": "0.130.00-beta",
+  "androidVersionCode": 130000,
+  "protocolVersion": 3,
+  "minCompatibleClient": "0.120.0",
+  "minCompatibleAgent": "0.120.0",
+  "channel": "beta",
+  "releaseManifestEd25519PubkeyB64": "4syU9xnzPSZecr7xEWZ1/xIGZWCa71S5PQKzRH8XtpI="
+}

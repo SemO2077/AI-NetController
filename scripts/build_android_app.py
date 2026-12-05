@@ -22,7 +22,11 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from scripts._release_common import (
+    atomic_write_text,
+    get_keys_dir,
     get_release_tag,
+    load_keys_env,
+    load_version_manifest,
     parse_version_tuple,
     resolve_release_dir,
     sha256_file,
@@ -145,61 +149,134 @@ BUILD_TOOLS_DIR = _resolve_build_tools(SDK_DIR)
 
 
 def ensure_flutter_gradle_setup(flutter_bin: str = "") -> None:
-    """Configures Gradle pluginManagement init script, Flutter gradle settings, and local.properties."""
-    init_d = Path.home() / ".gradle" / "init.d"
-    init_d.mkdir(parents=True, exist_ok=True)
-    init_gradle = init_d / "flutter-plugin-repos.init.gradle"
-    init_content = (
-        "beforeSettings { s ->\n"
-        "    s.pluginManagement {\n"
-        "        repositories {\n"
-        "            google()\n"
-        "            mavenCentral()\n"
-        "            gradlePluginPortal()\n"
-        "        }\n"
-        "    }\n"
-        "}\n"
-    )
-    if not init_gradle.is_file():
-        init_gradle.write_text(init_content, encoding="utf-8")
-
+    """
+    Refreshes project-local apps/mobile/android/local.properties with SDK paths and
+    VERSION.json versionCode/versionName without mutating global Flutter SDK or ~/.gradle files.
+    """
     fl_root_str = os.environ.get("FLUTTER_ROOT", "").strip()
     if not fl_root_str and flutter_bin:
         fl_root_str = str(Path(flutter_bin).resolve().parent.parent)
 
-    if fl_root_str:
-        settings_kts = Path(fl_root_str) / "packages" / "flutter_tools" / "gradle" / "settings.gradle.kts"
-        if settings_kts.is_file():
-            try:
-                txt = settings_kts.read_text(encoding="utf-8")
-                if "pluginManagement" not in txt:
-                    block = (
-                        "pluginManagement {\n"
-                        "    repositories {\n"
-                        "        google()\n"
-                        "        mavenCentral()\n"
-                        "        gradlePluginPortal()\n"
-                        "    }\n"
-                        "}\n\n"
-                    )
-                    settings_kts.write_text(block + txt, encoding="utf-8")
-            except OSError as exc:
-                print(f"[WARN] Could not patch Flutter settings.gradle.kts ({exc}); init.d hook remains active.")
-
     local_props = ROOT_DIR / "apps" / "mobile" / "android" / "local.properties"
-    if not local_props.is_file() and os.path.isdir(SDK_DIR) and fl_root_str and os.path.isdir(fl_root_str):
-        rel_tag = get_release_tag()
-        _ver_name, ver_code = version_name_and_code(rel_tag)
-        sdk_esc = SDK_DIR.replace("\\", "\\\\")
-        fl_esc = fl_root_str.replace("\\", "\\\\")
-        local_props.write_text(
-            f"sdk.dir={sdk_esc}\n"
-            f"flutter.sdk={fl_esc}\n"
-            "flutter.buildMode=release\n"
-            f"flutter.versionName={rel_tag.lstrip('v')}\n"
-            f"flutter.versionCode={ver_code}\n",
-            encoding="utf-8",
+    rel_tag = get_release_tag()
+    version_meta = load_version_manifest()
+    semver = str(version_meta.get("semver") or rel_tag.lstrip("v"))
+    _ver_name, ver_code = version_name_and_code(f"v{semver}")
+    if version_meta.get("androidVersionCode"):
+        ver_code = int(version_meta["androidVersionCode"])
+
+    existing_props: dict[str, str] = {}
+    if local_props.is_file():
+        try:
+            for raw_line in local_props.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                existing_props[k.strip()] = v.strip()
+        except OSError:
+            pass
+
+    if os.path.isdir(SDK_DIR):
+        existing_props["sdk.dir"] = SDK_DIR.replace("\\", "\\\\")
+    if fl_root_str and os.path.isdir(fl_root_str):
+        existing_props["flutter.sdk"] = fl_root_str.replace("\\", "\\\\")
+
+    existing_props.setdefault("flutter.buildMode", "release")
+    existing_props["flutter.versionName"] = semver
+    existing_props["flutter.versionCode"] = str(ver_code)
+
+    if "sdk.dir" in existing_props and "flutter.sdk" in existing_props:
+        lines = [f"{k}={v}" for k, v in existing_props.items()]
+        atomic_write_text(local_props, "\n".join(lines) + "\n")
+
+
+def _configure_release_signing_env(env: dict[str, str]) -> str:
+    """
+    Populate AI_ANDROID_KEYSTORE* and AI_RELEASE_BUILD=1 from environment or
+    persistent %LOCALAPPDATA%\\AI NetController\\keys\\keys.env.
+    Returns expected certificate SHA-256 if known.
+    """
+    keys_dir = get_keys_dir()
+    keys_env = load_keys_env(keys_dir)
+    for k in ("AI_ANDROID_KEYSTORE", "AI_ANDROID_KEYSTORE_PASS", "AI_ANDROID_KEY_ALIAS", "AI_ANDROID_KEY_PASS"):
+        if not env.get(k, "").strip() and keys_env.get(k):
+            env[k] = keys_env[k]
+
+    if not env.get("AI_ANDROID_KEYSTORE", "").strip():
+        default_p12 = keys_dir / "android_release.p12"
+        if default_p12.is_file():
+            env["AI_ANDROID_KEYSTORE"] = str(default_p12)
+
+    if not env.get("AI_ANDROID_KEY_PASS", "").strip() and env.get("AI_ANDROID_KEYSTORE_PASS", "").strip():
+        env["AI_ANDROID_KEY_PASS"] = env["AI_ANDROID_KEYSTORE_PASS"]
+
+    ks_path = env.get("AI_ANDROID_KEYSTORE", "").strip()
+    ks_pass = env.get("AI_ANDROID_KEYSTORE_PASS", "").strip()
+    ks_alias = env.get("AI_ANDROID_KEY_ALIAS", "").strip()
+    if not (ks_path and ks_pass and ks_alias and os.path.isfile(ks_path)):
+        raise RuntimeError(
+            "Android release keystore not configured. Set AI_ANDROID_KEYSTORE, AI_ANDROID_KEYSTORE_PASS, "
+            "and AI_ANDROID_KEY_ALIAS or run `python scripts/setup_signing_keys.py`."
         )
+
+    env["AI_RELEASE_BUILD"] = "1"
+    return (env.get("AI_ANDROID_CERT_SHA256") or keys_env.get("AI_ANDROID_CERT_SHA256") or "").strip().lower()
+
+
+def verify_apk_signatures(apk_paths: List[Path], env: dict[str, str]) -> str:
+    """
+    Verify each APK with `apksigner verify --print-certs`, reject debug certificates,
+    and assert all APKs in a release share the exact same signer SHA-256 digest.
+    """
+    import re
+
+    exe_name = "apksigner.bat" if IS_WIN else "apksigner"
+    apksigner_candidates = [
+        os.path.join(BUILD_TOOLS_DIR, exe_name),
+        shutil.which(exe_name) or "",
+    ]
+    apksigner_bin = next((c for c in apksigner_candidates if c and os.path.isfile(c)), "")
+    if not apksigner_bin:
+        raise RuntimeError(
+            f"Android SDK {exe_name} not found in {BUILD_TOOLS_DIR} or PATH; cannot verify APK signatures."
+        )
+
+    digests: dict[str, str] = {}
+    for apk in apk_paths:
+        if not apk.is_file():
+            continue
+        res = subprocess.run(
+            [apksigner_bin, "verify", "--print-certs", str(apk)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(f"apksigner verify failed for {apk.name}: {detail}")
+
+        out = res.stdout or ""
+        if "CN=Android Debug" in out:
+            raise RuntimeError(f"Refusing debug-signed release APK: {apk.name} (CN=Android Debug)")
+
+        m = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})", out)
+        if not m:
+            raise RuntimeError(f"Could not parse Signer #1 SHA-256 digest for {apk.name}:\n{out}")
+        digests[apk.name] = m.group(1).lower()
+
+    if not digests:
+        raise RuntimeError("No APKs found to verify with apksigner.")
+
+    unique_digests = set(digests.values())
+    if len(unique_digests) != 1:
+        raise RuntimeError(f"APK signing certificate mismatch across variants: {digests}")
+
+    cert_sha = next(iter(unique_digests))
+    print(f"[OK] apksigner verified {len(digests)} APK(s) share release cert SHA-256: {cert_sha}")
+    return cert_sha
 
 
 def _try_adb_install(apk_path: Path) -> bool:
@@ -363,6 +440,8 @@ def build_flutter_apks(
             _try_adb_install(built_debug)
         return built_debug
 
+    expected_cert_sha = _configure_release_signing_env(fl_env)
+
     if fast_arm64_only:
         print("[*] Compiling Release arm64-v8a Split APK (incremental fast mode)...")
         subprocess.run(
@@ -403,16 +482,24 @@ def build_flutter_apks(
         raise RuntimeError(f"Expected Flutter arm64-v8a APK not found at {src_arm64}")
 
     shutil.copy2(src_arm64, dest_arm64)
+    built_apks = [dest_arm64]
     if not fast_arm64_only:
         if src_univ.is_file():
             shutil.copy2(src_univ, dest_univ)
+            built_apks.append(dest_univ)
         else:
             print(
                 f"[WARN] Universal APK not produced at {src_univ}; "
                 "refusing to alias arm64-v8a split APK to avoid mislabeling ABI coverage."
             )
 
-    update_manifest(rel_tag)
+    cert_sha256 = verify_apk_signatures(built_apks, fl_env)
+    if expected_cert_sha and cert_sha256 != expected_cert_sha:
+        raise RuntimeError(
+            f"Built APK cert SHA-256 ({cert_sha256}) does not match expected keystore cert ({expected_cert_sha})"
+        )
+
+    update_manifest(rel_tag, android_cert_sha256=cert_sha256)
     elapsed = time.perf_counter() - t0
     arm64_mb = dest_arm64.stat().st_size / (1024 * 1024)
     arm64_sha = sha256_file(dest_arm64)

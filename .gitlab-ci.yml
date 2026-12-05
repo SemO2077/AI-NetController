@@ -54,6 +54,7 @@ agent:test:
     - apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0
     - pip install --cache-dir .cache/pip -r agent/requirements.txt
   script:
+    - python scripts/sync_version.py --check
     - python -c "import glob, py_compile; [py_compile.compile(p, doraise=True) for p in sorted(glob.glob('scripts/*.py'))]"
     - python -m unittest discover -s agent/tests -v
 
@@ -73,6 +74,43 @@ mobile:test:
     - flutter analyze --no-fatal-infos
     - flutter test test/
 
+windows:build:
+  stage: build
+  tags:
+    - saas-windows-medium-amd64
+  timeout: 25m
+  needs:
+    - agent:test
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+  script:
+    - |
+      $ErrorActionPreference = "Stop"
+      python -m pip install --upgrade pip
+      pip install -r agent/requirements.txt
+      python scripts/sync_version.py --check
+      cmake -S native/win/launcher_shim -B native/win/launcher_shim/build
+      cmake --build native/win/launcher_shim/build --config Release
+      ctest --test-dir native/win/launcher_shim/build -C Release --output-on-failure
+      $tag = if ($env:CI_COMMIT_TAG) { $env:CI_COMMIT_TAG } else { python -c "from scripts._release_common import get_release_tag; print(get_release_tag())" }
+      if ($env:AI_CODESIGN_PFX_B64) {
+        $pfxPath = Join-Path $env:TEMP "codesign.pfx"
+        [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:AI_CODESIGN_PFX_B64))
+        $env:AI_CODESIGN_PFX = $pfxPath
+        $env:AI_STRICT_CODESIGN = "1"
+      } elseif ($env:AI_CODESIGN_THUMBPRINT) {
+        $env:AI_STRICT_CODESIGN = "1"
+      }
+      python scripts/build_release_binaries.py --exe-only --tag "$tag" --fast
+  artifacts:
+    name: "windows-agent-$CI_COMMIT_REF_SLUG"
+    expire_in: 30 days
+    paths:
+      - public/releases/*/AI_NetController_HostAgent_*_win64.exe
+      - public/releases/*/AI_NetController_HostAgent_*_win64_portable.zip
+
 android:build:
   stage: build
   image: ghcr.io/cirruslabs/flutter:stable
@@ -84,12 +122,23 @@ android:build:
     - if: $CI_PIPELINE_SOURCE == "web"
       when: manual
   script:
-    - set -euo pipefail
-    - python3 scripts/build_android_app.py --setup-gradle-only
-    - cd apps/mobile
-    - flutter pub get
-    - flutter build apk --release --split-per-abi
-    - flutter build apk --release
+    - |
+      set -euo pipefail
+      if [ -n "${AI_ANDROID_KEYSTORE_B64:-}" ]; then
+        KS_PATH="/tmp/android_release.p12"
+        echo "$AI_ANDROID_KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+        chmod 600 "$KS_PATH"
+        export AI_ANDROID_KEYSTORE="$KS_PATH"
+        export AI_RELEASE_BUILD=1
+      elif [ -n "${CI_COMMIT_TAG:-}" ]; then
+        echo "ERROR: AI_ANDROID_KEYSTORE_B64 is required for tagged release builds." >&2
+        exit 1
+      fi
+      python3 scripts/build_android_app.py --setup-gradle-only
+      cd apps/mobile
+      flutter pub get
+      flutter build apk --release --split-per-abi
+      flutter build apk --release
   artifacts:
     name: "android-apk-$CI_COMMIT_REF_SLUG"
     expire_in: 30 days
@@ -103,9 +152,12 @@ package:upload:
   needs:
     - web:test
     - agent:test
+    - windows:build
     - android:build
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/
+  before_script:
+    - pip install --no-cache-dir cryptography
   script:
     - |
       set -euo pipefail
@@ -116,8 +168,20 @@ package:upload:
       if [ -f "apps/mobile/build/app/outputs/flutter-apk/app-release.apk" ]; then
         cp -f "apps/mobile/build/app/outputs/flutter-apk/app-release.apk" "public/releases/$CI_COMMIT_TAG/AI_NetController_${CI_COMMIT_TAG}.apk"
       fi
-      python3 scripts/update_release_manifest.py --tag "$CI_COMMIT_TAG"
+      REQ_SIG=""
+      if [ -n "${AI_MANIFEST_ED25519_KEY_B64:-}" ]; then
+        REQ_SIG="--require-signature"
+      fi
+      python3 scripts/update_release_manifest.py --tag "$CI_COMMIT_TAG" $REQ_SIG
       python3 scripts/publish_gitlab_release.py --tag "$CI_COMMIT_TAG" --packages-only
+  artifacts:
+    name: "release-manifest-$CI_COMMIT_REF_SLUG"
+    expire_in: 30 days
+    paths:
+      - public/releases/*/SHA256SUMS.txt
+      - public/releases/*/RELEASE_MANIFEST.json
+      - public/releases/*/RELEASE_MANIFEST.json.sig
+      - public/releases/*/PATCH_NOTES.md
 
 release:publish:
   stage: release
@@ -127,13 +191,19 @@ release:publish:
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/
   script:
-    - echo "Publishing GitLab release for $CI_COMMIT_TAG"
+    - echo "Publishing symmetric GitLab release for $CI_COMMIT_TAG"
   release:
     tag_name: "$CI_COMMIT_TAG"
     name: "AI NetController $CI_COMMIT_TAG"
     description: "./PATCH_NOTES.md"
     assets:
       links:
+        - name: "Windows Host Agent (Standalone .EXE)"
+          url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_HostAgent_${CI_COMMIT_TAG}_win64.exe"
+          link_type: package
+        - name: "Windows Host Agent (Portable .ZIP)"
+          url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_HostAgent_${CI_COMMIT_TAG}_win64_portable.zip"
+          link_type: package
         - name: "Android Universal Companion (.APK)"
           url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_${CI_COMMIT_TAG}.apk"
           link_type: package
@@ -145,4 +215,7 @@ release:publish:
           link_type: other
         - name: "Release Manifest (JSON)"
           url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/RELEASE_MANIFEST.json"
+          link_type: other
+        - name: "Release Manifest Signature (Ed25519)"
+          url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/RELEASE_MANIFEST.json.sig"
           link_type: other

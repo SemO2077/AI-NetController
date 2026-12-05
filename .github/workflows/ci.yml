@@ -79,14 +79,28 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r agent/requirements.txt
 
+      - name: Verify single-source version synchronization
+        run: python scripts/sync_version.py --check
+
       - name: Syntax-check repository Python scripts
         run: |
           python -c "import glob, py_compile; [py_compile.compile(p, doraise=True) for p in sorted(glob.glob('scripts/*.py'))]"
           python scripts/ainet.py --help
-          python scripts/publish_release.py --platform all --dry-run
+          python scripts/publish_release.py --platform all --tag v0.120.0 --dry-run
 
       - name: Run unit and security tests
         run: python -m unittest discover -s agent/tests -v
+
+      - name: Build and test Windows A/B launcher shim
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          cmake -S native/win/launcher_shim -B native/win/launcher_shim/build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build native/win/launcher_shim/build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir native/win/launcher_shim/build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   mobile-tests:
     name: Mobile Companion (Flutter)
