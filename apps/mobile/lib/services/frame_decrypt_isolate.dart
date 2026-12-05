@@ -17,6 +17,7 @@ typedef DroppedFrameCallback = void Function(int droppedSeq);
 typedef FrameDecryptErrorCallback = void Function(int seq, String reason);
 typedef FrameSyncRequestCallback = void Function(int syncOpcode);
 typedef VerifiedNonceCallback = void Function(int nonceSeq);
+typedef CommitInboundNonceCallback = bool Function(int nonceSeq);
 
 typedef _DecryptFrameResult = ({
   Uint8List? plaintext,
@@ -105,6 +106,11 @@ class NativeAeadBridge {
 
   static bool? _supported;
   static Future<bool>? _probeFuture;
+  @visibleForTesting
+  static Future<({Uint8List? plaintext, String? errorKind})> Function(
+    Uint8List recvKey,
+    Uint8List rawWirePacket,
+  )? debugDecryptOverride;
 
   /// Probes once whether Android BoringSSL `ChaCha20-Poly1305` is available.
   static Future<bool> checkSupported() {
@@ -139,6 +145,10 @@ class NativeAeadBridge {
     Uint8List recvKey,
     Uint8List rawWirePacket,
   ) async {
+    final override = debugDecryptOverride;
+    if (override != null) {
+      return override(recvKey, rawWirePacket);
+    }
     final Uint8List req = Uint8List(kKeySize + rawWirePacket.length);
     req.setRange(0, kKeySize, recvKey);
     req.setRange(kKeySize, req.length, rawWirePacket);
@@ -386,6 +396,7 @@ class FrameDecryptIsolate {
   final FrameDecryptErrorCallback? onDecryptError;
   final FrameSyncRequestCallback? onFrameSyncRequested;
   final VerifiedNonceCallback? onVerifiedNonce;
+  final CommitInboundNonceCallback? commitInboundNonce;
 
   final Uint8List _fallbackKey;
   final ChaCha20Poly1305Cipher _fallbackCipher = ChaCha20Poly1305Cipher();
@@ -407,6 +418,7 @@ class FrameDecryptIsolate {
   bool _isBusy = false;
 
   int? _inflightSeq;
+  int? _inflightNonceSeq;
   Uint8List? _pendingPacket;
   int? _pendingSeq;
   int? _pendingNonceSeq;
@@ -423,6 +435,7 @@ class FrameDecryptIsolate {
     this.onDecryptError,
     this.onFrameSyncRequested,
     this.onVerifiedNonce,
+    this.commitInboundNonce,
     bool enableIsolate = true,
   }) : _fallbackKey = Uint8List.fromList(recvKey) {
     if (recvKey.length != kKeySize) {
@@ -468,6 +481,14 @@ class FrameDecryptIsolate {
   /// Current queued frame count waiting for decryption.
   int get pendingQueueDepth =>
       (_pendingPacket != null ? 1 : 0) + (_pendingFragments.isNotEmpty ? 1 : 0);
+
+  @visibleForTesting
+  void forceNativeAeadForTest({bool enabled = true}) {
+    _useNativeAead = enabled;
+    if (enabled && !_readyCompleter.isCompleted) {
+      _readyCompleter.complete();
+    }
+  }
 
   Future<void> _initWorker() async {
     if (Platform.isAndroid && await NativeAeadBridge.checkSupported()) {
@@ -565,6 +586,16 @@ class FrameDecryptIsolate {
     }
   }
 
+  bool _commitVerifiedNonce(int nonceSeq) {
+    _lastVerifiedNonceSeq = nonceSeq;
+    final commit = commitInboundNonce;
+    if (commit != null) {
+      return nonceSeq > 0 && commit(nonceSeq);
+    }
+    onVerifiedNonce?.call(nonceSeq);
+    return true;
+  }
+
   void _emitSuccess({
     required int seq,
     required int nonceSeq,
@@ -572,8 +603,9 @@ class FrameDecryptIsolate {
     required int decryptTimeUs,
     required Uint8List plaintext,
   }) {
-    _lastVerifiedNonceSeq = nonceSeq;
-    onVerifiedNonce?.call(nonceSeq);
+    if (!_commitVerifiedNonce(nonceSeq)) {
+      return;
+    }
     final int droppedDelta = _droppedSinceLastDelivery;
     _droppedSinceLastDelivery = 0;
     final int qDepth = pendingQueueDepth;
@@ -604,8 +636,7 @@ class FrameDecryptIsolate {
     required String reason,
   }) {
     if (reason == 'jpeg' || reason == 'envelope') {
-      _lastVerifiedNonceSeq = nonceSeq;
-      onVerifiedNonce?.call(nonceSeq);
+      _commitVerifiedNonce(nonceSeq);
     }
     onDecryptError?.call(seq, reason);
   }
@@ -616,6 +647,7 @@ class FrameDecryptIsolate {
       final next = _pendingFragments.removeFirst();
       _isBusy = true;
       _inflightSeq = next.seq;
+      _inflightNonceSeq = next.nonceSeq;
       _dispatchJob(next.raw, next.seq, next.nonceSeq);
       return;
     }
@@ -628,6 +660,7 @@ class FrameDecryptIsolate {
       _pendingNonceSeq = null;
       _isBusy = true;
       _inflightSeq = nextSeq;
+      _inflightNonceSeq = nextNonceSeq;
       _dispatchJob(nextPkt, nextSeq, nextNonceSeq);
     }
   }
@@ -647,6 +680,7 @@ class FrameDecryptIsolate {
       if (!_readyCompleter.isCompleted) {
         _readyCompleter.complete();
       }
+      _pumpNextPending();
       return;
     }
 
@@ -657,13 +691,13 @@ class FrameDecryptIsolate {
 
     _isBusy = false;
     _inflightSeq = null;
+    _inflightNonceSeq = null;
 
     try {
       if (msg is (String, int, int) && msg.$1 == 'fragPending') {
         final int nonceSeq = msg.$3;
         if (nonceSeq > 0) {
-          _lastVerifiedNonceSeq = nonceSeq;
-          onVerifiedNonce?.call(nonceSeq);
+          _commitVerifiedNonce(nonceSeq);
         }
       } else if (msg is (String, int, int, int, int, TransferableTypedData) &&
           msg.$1 == 'ok') {
@@ -727,14 +761,29 @@ class FrameDecryptIsolate {
       return;
     }
 
+    final int epoch = (rawWirePacket[kHeaderSize] << 24) |
+        (rawWirePacket[kHeaderSize + 1] << 16) |
+        (rawWirePacket[kHeaderSize + 2] << 8) |
+        rawWirePacket[kHeaderSize + 3];
+    if (epoch != 0) {
+      _finishNativeJob(() {
+        _emitError(seq: seq, nonceSeq: 0, reason: 'header');
+      });
+      return;
+    }
+
     final nativeRes =
         await NativeAeadBridge.decryptWirePacket(_fallbackKey, rawWirePacket);
     sw.stop();
     if (_disposed) return;
 
     if (nativeRes.errorKind == 'fallback') {
-      // Native AEAD failed/unavailable: fall back cleanly to Dart isolate/sync
+      // Native AEAD failed/unavailable: spawn Dart worker BEFORE pumping queued
+      // frames so _dispatchToWorker never deadlocks on _workerSendPort == null.
       _useNativeAead = false;
+      if (!_isolateUnavailable && _workerSendPort == null && _isolate == null) {
+        unawaited(_spawnIsolate());
+      }
       final _DecryptFrameResult syncRes = _decryptAndValidateWireFrame(
         rawWirePacket,
         _fallbackKey,
@@ -744,8 +793,7 @@ class FrameDecryptIsolate {
       _finishNativeJob(() {
         if (syncRes.isFragmentPending) {
           if (syncRes.nonceSeq > 0) {
-            _lastVerifiedNonceSeq = syncRes.nonceSeq;
-            onVerifiedNonce?.call(syncRes.nonceSeq);
+            _commitVerifiedNonce(syncRes.nonceSeq);
           }
         } else if (syncRes.plaintext != null) {
           _emitSuccess(
@@ -763,7 +811,6 @@ class FrameDecryptIsolate {
           );
         }
       });
-      unawaited(_spawnIsolate());
       return;
     }
 
@@ -790,8 +837,7 @@ class FrameDecryptIsolate {
       if (completed == null) {
         _finishNativeJob(() {
           if (nonceSeq > 0) {
-            _lastVerifiedNonceSeq = nonceSeq;
-            onVerifiedNonce?.call(nonceSeq);
+            _commitVerifiedNonce(nonceSeq);
           }
         });
         return;
@@ -821,6 +867,7 @@ class FrameDecryptIsolate {
     if (_disposed) return;
     _isBusy = false;
     _inflightSeq = null;
+    _inflightNonceSeq = null;
     try {
       deliver();
     } catch (e) {
@@ -832,7 +879,17 @@ class FrameDecryptIsolate {
 
   void _dispatchToWorker(Uint8List rawWirePacket, int seq) {
     final SendPort? port = _workerSendPort;
-    if (port == null || _disposed) return;
+    if (_disposed) return;
+    if (port == null) {
+      // Worker isolate still booting (e.g. immediately after native AEAD fallback);
+      // clear _isBusy and decrypt synchronously so the pipeline never stalls.
+      _isBusy = false;
+      _inflightSeq = null;
+      _inflightNonceSeq = null;
+      _decryptSynchronously(rawWirePacket, seq);
+      _pumpNextPending();
+      return;
+    }
     final TransferableTypedData packetTtd =
         TransferableTypedData.fromList(<TypedData>[rawWirePacket]);
     port.send((seq, packetTtd));
@@ -849,8 +906,7 @@ class FrameDecryptIsolate {
 
     if (result.isFragmentPending) {
       if (result.nonceSeq > 0) {
-        _lastVerifiedNonceSeq = result.nonceSeq;
-        onVerifiedNonce?.call(result.nonceSeq);
+        _commitVerifiedNonce(result.nonceSeq);
       }
       return;
     }
@@ -887,12 +943,20 @@ class FrameDecryptIsolate {
     }
 
     final int nonceSeq = _extractNonceSeq(rawWirePacket);
+    if (nonceSeq > 0 &&
+        (nonceSeq == _inflightNonceSeq ||
+            nonceSeq == _pendingNonceSeq ||
+            _pendingFragments.any((f) => f.nonceSeq == nonceSeq))) {
+      // Duplicate packet with identical nonceSeq already in-flight or queued.
+      return;
+    }
     final bool isFragmented = rawWirePacket.length >= kHeaderSize &&
         (rawWirePacket[3] & ProtocolFlags.isFragmented) != 0;
 
     if (!_isBusy) {
       _isBusy = true;
       _inflightSeq = seq;
+      _inflightNonceSeq = nonceSeq;
       _dispatchJob(rawWirePacket, seq, nonceSeq);
       return;
     }
@@ -933,6 +997,7 @@ class FrameDecryptIsolate {
     _pendingNonceSeq = null;
     _pendingFragments.clear();
     _inflightSeq = null;
+    _inflightNonceSeq = null;
 
     unawaited(_localSyncSub?.cancel());
     _localSyncSub = null;

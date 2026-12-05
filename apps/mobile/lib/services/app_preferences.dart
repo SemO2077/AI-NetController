@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -10,6 +11,7 @@ import '../theme/fluid_theme.dart';
 
 const String kAppPrefsBoxName = 'app_preferences';
 const String kVaultSecretsBoxName = 'vault_secrets';
+const int kAppPrefsSchemaVersion = 2;
 
 /// Default remote cursor input mode for live desktop streaming.
 enum RemoteInputMode { touchscreen, trackpad }
@@ -327,6 +329,13 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
   void _hydrateFromStorage() {
     final box = _box;
     if (box == null) return;
+
+    final dynamic rawSchema = box.get('schemaVersion');
+    final int existingSchema =
+        (rawSchema is num && rawSchema.isFinite) ? rawSchema.toInt() : 1;
+    if (existingSchema < kAppPrefsSchemaVersion) {
+      unawaited(box.put('schemaVersion', kAppPrefsSchemaVersion));
+    }
 
     final parsed = _parsePreferences(
       hasKey: box.containsKey,
@@ -1078,7 +1087,8 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
     }
 
     final payload = <String, Object?>{
-      'version': 1,
+      'version': 2,
+      'schemaVersion': kAppPrefsSchemaVersion,
       'exportedAt': DateTime.now().toUtc().toIso8601String(),
       'preferences': _preferencesPayloadMap(state, includeRuntimeMeta: false),
       'hosts': sanitizedHosts,
@@ -1127,10 +1137,12 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
     }
 
     final versionRaw = decoded['version'];
-    if (versionRaw is! num || !versionRaw.isFinite || versionRaw.toInt() != 1) {
+    final int? configVersion =
+        (versionRaw is num && versionRaw.isFinite) ? versionRaw.toInt() : null;
+    if (configVersion == null || (configVersion != 1 && configVersion != 2)) {
       return (
         ok: false,
-        message: 'Unsupported or missing config version (expected version 1).',
+        message: 'Unsupported or missing config version (expected version 1 or 2).',
         importedHosts: const <Map<String, dynamic>>[],
       );
     }

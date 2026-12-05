@@ -30,6 +30,10 @@ class BinaryOpcode {
       0x0E; // 14: Client Frame Decode ACK (Backpressure Credit)
   static const int aiControl =
       0x0F; // 15: Structured AI Companion Control, App Discovery & Memory Sync
+  static const int hello =
+      0x10; // 16: Post-Auth Protocol & Version Capability Negotiation
+  static const int updateTrigger =
+      0x11; // 17: Verified OTA Update Status, Manifest Relay & Apply Trigger
   static const int llmStream = 0x0B; // 11: Local LLM Chunk Stream (matches agent.py OP_LLM_STREAM)
   static const int fileTransfer =
       0x0C; // 12: Chunked Zero-Trust File Transfer (Opcode 0x0C)

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto_pkg;
@@ -24,6 +25,7 @@ const int kFileStatusErrChecksum = 0x12;
 const int kFileStatusErrIo = 0x13;
 
 const int kFileTransferChunkSize = 64 * 1024; // 64 KB block streaming
+const int kFileTransferMaxInFlightBytes = 1024 * 1024; // 1 MiB sliding window
 
 enum TransferState {
   idle,
@@ -92,13 +94,19 @@ class FileTransferEngine {
 
     bool observedHostAck = false;
     bool completedAck = false;
+    int bytesAcked = 0;
     String? hostError;
     Completer<void>? finishAckWaiter;
+    Completer<void>? windowWaiter;
 
     void wakeWaiter() {
       final waiter = finishAckWaiter;
       if (waiter != null && !waiter.isCompleted) {
         waiter.complete();
+      }
+      final wWaiter = windowWaiter;
+      if (wWaiter != null && !wWaiter.isCompleted) {
+        wWaiter.complete();
       }
     }
 
@@ -114,12 +122,21 @@ class FileTransferEngine {
         if (ackId != transferId) return;
         observedHostAck = true;
         final int status = bd.getUint8(4);
+        final int ackedOffset = bd.getUint64(5, Endian.big);
+        if (ackedOffset > bytesAcked) {
+          bytesAcked = ackedOffset;
+        }
         final String msg = pkt.payload.length > 13
             ? utf8.decode(pkt.payload.sublist(13), allowMalformed: true).trim()
             : '';
         if (status == kFileStatusCompleted) {
           completedAck = true;
           wakeWaiter();
+        } else if (status == kFileStatusProgress || status == kFileStatusOk) {
+          final wWaiter = windowWaiter;
+          if (wWaiter != null && !wWaiter.isCompleted) {
+            wWaiter.complete();
+          }
         } else if (status >= kFileStatusErrTraversal) {
           hostError = msg.isNotEmpty
               ? msg
@@ -168,8 +185,13 @@ class FileTransferEngine {
         state: TransferState.hashing,
       );
 
-      // 1. Calculate SHA-256 Checksum without loading entire file into memory
-      final digest = await crypto_pkg.sha256.bind(file.openRead()).first;
+      // 1. Calculate SHA-256 Checksum off the UI isolate without loading entire file into RAM
+      final String filePath = file.path;
+      final String shaHex = await Isolate.run<String>(() async {
+        final digest =
+            await crypto_pkg.sha256.bind(File(filePath).openRead()).first;
+        return digest.toString();
+      });
       if (_isCancelled) {
         yield TransferProgress(
           transferId: transferId,
@@ -182,7 +204,6 @@ class FileTransferEngine {
         );
         return;
       }
-      final String shaHex = digest.toString();
 
       // 2. Transmit INIT Packet (Sub-cmd 0x01)
       // Format: [1 cmd][4 id][8 total_size][64 sha256_hex][filename_utf8]
@@ -217,7 +238,23 @@ class FileTransferEngine {
       bdChunk.setUint8(0, kFileCmdChunk);
       bdChunk.setUint32(1, transferId, Endian.big);
 
+      int chunksDispatched = 0;
       while (bytesSent < totalBytes && !_isCancelled && hostError == null) {
+        // Sliding-window backpressure: cap unacknowledged in-flight bytes when host sends ACKs
+        if (observedHostAck &&
+            (bytesSent - bytesAcked) >= kFileTransferMaxInFlightBytes) {
+          final w = Completer<void>();
+          windowWaiter = w;
+          await w.future.timeout(
+            const Duration(seconds: 5),
+            onTimeout: () {},
+          );
+          if (identical(windowWaiter, w)) {
+            windowWaiter = null;
+          }
+          if (_isCancelled || hostError != null) break;
+        }
+
         final int remaining = totalBytes - bytesSent;
         final int chunkSize = min(remaining, kFileTransferChunkSize);
         final int readBytes = await raf.readInto(chunkBuf, 13, 13 + chunkSize);
@@ -232,6 +269,7 @@ class FileTransferEngine {
 
         sendPacket(buildFrame(chunkPayload));
         bytesSent += readBytes;
+        chunksDispatched++;
 
         final double elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
         final double speed = elapsedSec > 0 ? (bytesSent / elapsedSec) : 0.0;
@@ -248,8 +286,10 @@ class FileTransferEngine {
           state: TransferState.transferring,
         );
 
-        // Yield slightly to prevent blocking the event loop
-        await Future.delayed(const Duration(milliseconds: 1));
+        // Yield cooperatively without throttling LAN speed on every 64KB chunk
+        if ((chunksDispatched & 7) == 0) {
+          await Future<void>.delayed(Duration.zero);
+        }
       }
 
       if (hostError != null) {
@@ -286,8 +326,8 @@ class FileTransferEngine {
         return;
       }
 
-      // 4. Transmit FINISH Packet (Sub-cmd 0x03)
-      if (observedHostAck && !completedAck) {
+      // 4. Transmit FINISH Packet (Sub-cmd 0x03) and ALWAYS await kFileStatusCompleted ACK
+      if (!completedAck && hostError == null && !_isCancelled) {
         finishAckWaiter = Completer<void>();
       }
       final Uint8List finishPayload = Uint8List(5);

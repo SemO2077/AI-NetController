@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
@@ -10,9 +11,11 @@ import '../security/network_validators.dart';
 import '../security/secure_secret_store.dart';
 import 'ai_companion_models.dart';
 import 'ai_provider_client.dart';
+import 'hive_box_guard.dart';
 import 'host_connection_client.dart';
 
 const String kAiCompanionBoxName = 'ai_companion_v1';
+const int kAiCompanionSchemaVersion = 2;
 
 /// Lightweight host descriptor passed from FleetNotifier into AiCompanionController
 /// so this service stays cleanly decoupled from `main.dart`.
@@ -171,11 +174,27 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
             ],
           ),
         ) {
-    unawaited(_hydrate());
+    _hydrateFuture = _hydrate();
+    unawaited(_hydrateFuture);
   }
 
   Box<dynamic>? _box;
+  Future<void>? _hydrateFuture;
   int _idSeq = 0;
+
+  bool _dirtySelectedModel = false;
+  bool _dirtyScope = false;
+  bool _dirtyAutonomy = false;
+  bool _dirtyActiveGroup = false;
+  bool _dirtyGroups = false;
+  bool _dirtyCustomRoutines = false;
+  final Set<String> _dirtyEndpoints = <String>{};
+  final Set<String> _dirtyCustomModels = <String>{};
+  final Set<String> _deletedCustomModels = <String>{};
+  final Set<String> _dirtyMemoryHosts = <String>{};
+
+  @visibleForTesting
+  Future<void> get hydrationReady => _hydrateFuture ?? Future<void>.value();
 
   static const int _maxStoredMessages = 80;
   static const int _maxMessagesWithVision = 6;
@@ -201,21 +220,35 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
     return capped;
   }
 
+  bool _schemaVersionPersisted = false;
+
   Future<Box<dynamic>?> _ensureBox() async {
     if (_box != null && _box!.isOpen) return _box;
     try {
-      _box = Hive.isBoxOpen(kAiCompanionBoxName)
-          ? Hive.box<dynamic>(kAiCompanionBoxName)
-          : await Hive.openBox<dynamic>(kAiCompanionBoxName);
+      final box = await HiveBoxGuard.openBoxSafely<dynamic>(kAiCompanionBoxName);
+      if (!box.isOpen) return null;
+      final dynamic rawSchema = box.get('schemaVersion');
+      final int existingSchema =
+          (rawSchema is num && rawSchema.isFinite) ? rawSchema.toInt() : 1;
+      _schemaVersionPersisted = existingSchema >= kAiCompanionSchemaVersion;
+      if (box.isNotEmpty && !_schemaVersionPersisted && box.isOpen) {
+        // Persist migrated schema marker only when non-empty data exists so
+        // empty widget-test boxes do not hold a FakeAsync write lock on close.
+        await box.put('schemaVersion', kAiCompanionSchemaVersion);
+        _schemaVersionPersisted = true;
+      }
+      _box = box;
       return _box;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('[AiCompanionController] Failed to open Hive box: $e');
       return null;
     }
   }
 
   Future<void> _hydrate() async {
     final box = await _ensureBox();
-    if (box == null || !mounted) return;
+    if (box == null || !box.isOpen || !mounted) return;
+    try {
 
     final String? savedModel = box.get('selected_model')?.toString();
     final String? savedScope = box.get('scope')?.toString();
@@ -224,7 +257,12 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
     final Map<String, String> endpoints = Map<String, String>.from(state.providerEndpoints);
     final dynamic rawEps = box.get('provider_endpoints');
     if (rawEps is Map) {
-      rawEps.forEach((k, v) => endpoints.putIfAbsent(k.toString(), () => v.toString()));
+      rawEps.forEach((k, v) {
+        final key = k.toString();
+        if (!_dirtyEndpoints.contains(key)) {
+          endpoints.putIfAbsent(key, () => v.toString());
+        }
+      });
     }
 
     final List<AiModelOption> customModels = <AiModelOption>[];
@@ -237,7 +275,12 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
       for (final item in rawCm) {
         if (item is Map) {
           final parsed = AiModelOption.fromMap(item);
-          if (parsed != null && seenModels.add(parsed.id)) customModels.add(parsed);
+          if (parsed != null &&
+              !_deletedCustomModels.contains(parsed.id) &&
+              !_dirtyCustomModels.contains(parsed.id) &&
+              seenModels.add(parsed.id)) {
+            customModels.add(parsed);
+          }
         }
       }
     }
@@ -246,7 +289,10 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
     final dynamic rawMem = box.get('memory_by_host');
     if (rawMem is Map) {
       rawMem.forEach((k, v) {
-        if (v is Map) memMap[k.toString()] = HostAiMemory.fromMap(v);
+        final hostId = k.toString();
+        if (v is Map && !_dirtyMemoryHosts.contains(hostId)) {
+          memMap[hostId] = HostAiMemory.fromMap(v);
+        }
       });
     }
     state.memoryByHost.forEach((k, v) {
@@ -258,12 +304,14 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
     for (final g in state.groups) {
       if (seenGroups.add(g.id)) groups.add(g);
     }
-    final dynamic rawGrps = box.get('groups');
-    if (rawGrps is List) {
-      for (final g in rawGrps) {
-        if (g is Map) {
-          final parsed = AiHostGroup.fromMap(g);
-          if (seenGroups.add(parsed.id)) groups.add(parsed);
+    if (!_dirtyGroups) {
+      final dynamic rawGrps = box.get('groups');
+      if (rawGrps is List) {
+        for (final g in rawGrps) {
+          if (g is Map) {
+            final parsed = AiHostGroup.fromMap(g);
+            if (seenGroups.add(parsed.id)) groups.add(parsed);
+          }
         }
       }
     }
@@ -273,25 +321,28 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
     for (final r in state.customRoutines) {
       if (seenRoutines.add(r.id)) customRoutines.add(r);
     }
-    final dynamic rawRtn = box.get('custom_routines');
-    if (rawRtn is List) {
-      for (final r in rawRtn) {
-        if (r is Map) {
-          final parsed = AiRoutineModel.fromMap(r);
-          if (seenRoutines.add(parsed.id)) customRoutines.add(parsed);
+    if (!_dirtyCustomRoutines) {
+      final dynamic rawRtn = box.get('custom_routines');
+      if (rawRtn is List) {
+        for (final r in rawRtn) {
+          if (r is Map) {
+            final parsed = AiRoutineModel.fromMap(r);
+            if (seenRoutines.add(parsed.id)) customRoutines.add(parsed);
+          }
         }
       }
     }
 
     state = state.copyWith(
-      selectedModelId: savedModel ?? state.selectedModelId,
-      scope: savedScope != null
+      selectedModelId:
+          (!_dirtySelectedModel && savedModel != null) ? savedModel : state.selectedModelId,
+      scope: (!_dirtyScope && !_dirtyActiveGroup && savedScope != null)
           ? TargetScopeMode.values.firstWhere(
               (s) => s.name == savedScope,
               orElse: () => state.scope,
             )
           : state.scope,
-      autonomy: savedAuto != null
+      autonomy: (!_dirtyAutonomy && savedAuto != null)
           ? AutonomyMode.values.firstWhere(
               (a) => a.name == savedAuto,
               orElse: () => state.autonomy,
@@ -303,11 +354,18 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
       groups: groups,
       customRoutines: customRoutines,
     );
+    } on HiveError catch (e) {
+      debugPrint('[AiCompanionController] Hydration aborted (box closed): $e');
+    }
   }
 
   Future<void> _persistKey(String key, dynamic val) async {
     final box = await _ensureBox();
-    if (box != null) {
+    if (box != null && box.isOpen) {
+      if (!_schemaVersionPersisted) {
+        await box.put('schemaVersion', kAiCompanionSchemaVersion);
+        _schemaVersionPersisted = true;
+      }
       await box.put(key, val);
     }
   }
@@ -316,11 +374,13 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
   // SETTINGS, PROVIDERS, ENCRYPTED API KEYS & LOCAL DISCOVERY
   // -------------------------------------------------------------------
   void selectModel(String modelId) {
+    _dirtySelectedModel = true;
     state = state.copyWith(selectedModelId: modelId);
     unawaited(_persistKey('selected_model', modelId));
   }
 
   void setScope(TargetScopeMode mode) {
+    _dirtyScope = true;
     state = state.copyWith(scope: mode);
     unawaited(_persistKey('scope', mode.name));
   }
@@ -344,10 +404,13 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
   }
 
   void setActiveGroup(String groupId) {
+    _dirtyActiveGroup = true;
+    _dirtyScope = true;
     state = state.copyWith(activeGroupId: groupId, scope: TargetScopeMode.group);
   }
 
   void cycleAutonomy() {
+    _dirtyAutonomy = true;
     final next = switch (state.autonomy) {
       AutonomyMode.askAlways => AutonomyMode.smartAuto,
       AutonomyMode.smartAuto => AutonomyMode.fullAuto,
@@ -413,6 +476,7 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
     if (!mounted) return;
     if (endpointUrl != null) {
       final trimmedEp = endpointUrl.trim();
+      _dirtyEndpoints.add(provider.wireKey);
       final nextEps = Map<String, String>.from(state.providerEndpoints);
       if (trimmedEp.isEmpty) {
         nextEps.remove(provider.wireKey);
@@ -446,6 +510,9 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
       await appSecretStore.saveAiApiKey('model:${model.id}', apiKey.trim());
     }
     if (!mounted) return;
+    _dirtyCustomModels.add(model.id);
+    _deletedCustomModels.remove(model.id);
+    _dirtySelectedModel = true;
     final next = [
       ...state.customModels.where((m) => m.id != model.id),
       model,
@@ -458,6 +525,8 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
   Future<void> deleteCustomModel(String modelId) async {
     await appSecretStore.deleteAiApiKey('model:$modelId');
     if (!mounted) return;
+    _deletedCustomModels.add(modelId);
+    _dirtyCustomModels.remove(modelId);
     final next = state.customModels.where((m) => m.id != modelId).toList();
     state = state.copyWith(customModels: next);
     await _persistKey('custom_models', next.map((m) => m.toMap()).toList());
@@ -483,21 +552,26 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
       final List<AiModelOption> relayFound = <AiModelOption>[];
       try {
         final client = _acquireClient(host);
-        final list = await client.listHostRelayModels();
-        for (final m in list) {
-          final mid = (m['id'] ?? '').toString().trim();
-          if (mid.isEmpty) continue;
-          relayFound.add(AiModelOption(
-            id: 'relay@${host.id}/$mid',
-            name: '$mid (via ${host.name})',
-            provider: AiProviderId.hostRelay,
-            description: 'Encrypted WebSocket AI Relay on ${host.name}',
-            supportsVision: _visionNameRe.hasMatch(mid),
-            isSelfHosted: true,
-            relayHostIp: host.ip,
-            relayHostPort: host.wsPort,
-            relayBackend: (m['backend'] ?? 'ollama').toString(),
-          ));
+        client.retain();
+        try {
+          final list = await client.listHostRelayModels();
+          for (final m in list) {
+            final mid = (m['id'] ?? '').toString().trim();
+            if (mid.isEmpty) continue;
+            relayFound.add(AiModelOption(
+              id: 'relay@${host.id}/$mid',
+              name: '$mid (via ${host.name})',
+              provider: AiProviderId.hostRelay,
+              description: 'Encrypted WebSocket AI Relay on ${host.name}',
+              supportsVision: _visionNameRe.hasMatch(mid),
+              isSelfHosted: true,
+              relayHostIp: host.ip,
+              relayHostPort: host.wsPort,
+              relayBackend: (m['backend'] ?? 'ollama').toString(),
+            ));
+          }
+        } finally {
+          client.release();
         }
       } catch (_) {}
       return relayFound;
@@ -526,6 +600,9 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
   // -------------------------------------------------------------------
   Future<void> saveGroup(String name, List<String> hostIds) async {
     if (!mounted) return;
+    _dirtyGroups = true;
+    _dirtyActiveGroup = true;
+    _dirtyScope = true;
     final grp = AiHostGroup(
       id: _nextId('grp'),
       name: name.trim(),
@@ -538,6 +615,7 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
 
   Future<void> deleteGroup(String id) async {
     if (!mounted) return;
+    _dirtyGroups = true;
     final next = state.groups.where((g) => g.id != id).toList();
     state = state.copyWith(
       groups: next,
@@ -548,6 +626,7 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
 
   Future<void> saveCustomRoutine(AiRoutineModel routine) async {
     if (!mounted) return;
+    _dirtyCustomRoutines = true;
     final next = [
       ...state.customRoutines.where((r) => r.id != routine.id),
       routine,
@@ -558,6 +637,7 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
 
   Future<void> deleteCustomRoutine(String id) async {
     if (!mounted) return;
+    _dirtyCustomRoutines = true;
     final next = state.customRoutines.where((r) => r.id != id).toList();
     state = state.copyWith(customRoutines: next);
     await _persistKey('custom_routines', next.map((r) => r.toMap()).toList());
@@ -581,6 +661,7 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
 
   Future<void> _saveMemoryLocal(String hostId, HostAiMemory mem) async {
     if (!mounted) return;
+    _dirtyMemoryHosts.add(hostId);
     final nextMap = Map<String, HostAiMemory>.from(state.memoryByHost)
       ..[hostId] = mem.copyWith(updatedAtMs: DateTime.now().millisecondsSinceEpoch);
     state = state.copyWith(memoryByHost: nextMap);
@@ -594,27 +675,32 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
     if (host.sharedSecret.trim().isEmpty) return false;
     try {
       final client = _acquireClient(host);
-      final rpc = await client.getHostMemory(includeApps: true);
-      if (rpc['ok'] != true || rpc['memory'] is! Map) return false;
-      final local = getMemoryFor(host.id);
-      final remote = HostAiMemory.fromMap(rpc['memory'] as Map);
-      final List<AppCandidate> apps = rpc['apps'] is List
-          ? (rpc['apps'] as List).whereType<Map>().map(AppCandidate.fromMap).toList()
-          : local.discoveredApps;
-      final mergedDefaults = remote.updatedAtMs >= local.updatedAtMs
-          ? {...local.defaults, ...remote.defaults}
-          : {...remote.defaults, ...local.defaults};
-      final mergedFacts = <String>{...local.facts, ...remote.facts}.toList();
-      await _saveMemoryLocal(
-        host.id,
-        HostAiMemory(
-          defaults: mergedDefaults,
-          facts: mergedFacts,
-          session: remote.session.isNotEmpty ? remote.session : local.session,
-          discoveredApps: apps,
-        ),
-      );
-      return true;
+      client.retain();
+      try {
+        final rpc = await client.getHostMemory(includeApps: true);
+        if (rpc['ok'] != true || rpc['memory'] is! Map) return false;
+        final local = getMemoryFor(host.id);
+        final remote = HostAiMemory.fromMap(rpc['memory'] as Map);
+        final List<AppCandidate> apps = rpc['apps'] is List
+            ? (rpc['apps'] as List).whereType<Map>().map(AppCandidate.fromMap).toList()
+            : local.discoveredApps;
+        final mergedDefaults = remote.updatedAtMs >= local.updatedAtMs
+            ? {...local.defaults, ...remote.defaults}
+            : {...remote.defaults, ...local.defaults};
+        final mergedFacts = <String>{...local.facts, ...remote.facts}.toList();
+        await _saveMemoryLocal(
+          host.id,
+          HostAiMemory(
+            defaults: mergedDefaults,
+            facts: mergedFacts,
+            session: remote.session.isNotEmpty ? remote.session : local.session,
+            discoveredApps: apps,
+          ),
+        );
+        return true;
+      } finally {
+        client.release();
+      }
     } catch (_) {
       return false;
     }
@@ -650,8 +736,13 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
     if (hostId != '__global__' && host != null && host.sharedSecret.isNotEmpty) {
       try {
         final client = _acquireClient(host);
-        final res = await client.updateHostMemory(patch);
-        return res['ok'] == true;
+        client.retain();
+        try {
+          final res = await client.updateHostMemory(patch);
+          return res['ok'] == true;
+        } finally {
+          client.release();
+        }
       } catch (_) {}
     }
     return false;
@@ -1089,9 +1180,9 @@ Tools:
           );
         }
 
+        final client = _acquireClient(host);
+        client.retain();
         try {
-          final client = _acquireClient(host);
-
           if (tool == 'discover_apps') {
             final rpc = await client.discoverApps(
               category: args['category']?.toString(),
@@ -1336,6 +1427,8 @@ Tools:
             status: 'error',
             summary: e.toString(),
           );
+        } finally {
+          client.release();
         }
       }),
     );
@@ -1462,16 +1555,16 @@ Tools:
     final historyWithUser = _trimMessages([...state.messages, userMsg]);
     state = state.copyWith(messages: historyWithUser);
 
+    HostConnectionClient? relayClient;
     try {
       final model = state.activeModel;
       final String? apiKey = appSecretStore.getAiApiKey('model:${model.id}') ??
           appSecretStore.getAiApiKey(model.provider.wireKey);
       final String? epOverride = state.providerEndpoints[model.provider.wireKey];
-      HostConnectionClient? relayClient;
       if (model.provider == AiProviderId.hostRelay) {
         final relayHost = resolveRelayHost(model, allHosts);
         if (relayHost != null) {
-          relayClient = _acquireClient(relayHost);
+          relayClient = _acquireClient(relayHost)..retain();
         }
       }
 
@@ -1674,6 +1767,8 @@ Tools:
         ]),
         isBusy: false,
       );
+    } finally {
+      relayClient?.release();
     }
   }
 

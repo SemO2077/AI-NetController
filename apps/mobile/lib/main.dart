@@ -15,8 +15,10 @@ import 'security/secure_secret_store.dart';
 import 'services/ai_companion_controller.dart';
 import 'services/ai_companion_models.dart';
 import 'services/app_preferences.dart';
+import 'services/app_update_service.dart';
 import 'services/file_transfer_engine.dart';
 import 'services/history_store.dart';
+import 'services/hive_box_guard.dart';
 import 'services/host_connection_client.dart';
 import 'services/lan_discovery_service.dart';
 import 'services/os_integrations_manager.dart';
@@ -922,17 +924,7 @@ final RegExp _kSixDigitPinRegex = RegExp(r'^\d{6}$');
 
 Future<void> _openHiveBoxSafely(String boxName) async {
   try {
-    if (!Hive.isBoxOpen(boxName)) {
-      await Hive.openBox(boxName);
-    }
-  } on HiveError catch (e) {
-    debugPrint('Hive box "$boxName" corrupted ($e); recreating cleanly.');
-    try {
-      await Hive.deleteBoxFromDisk(boxName);
-      await Hive.openBox(boxName);
-    } catch (inner) {
-      debugPrint('Hive box "$boxName" recovery failed: $inner');
-    }
+    await HiveBoxGuard.openBoxSafely<dynamic>(boxName);
   } catch (e) {
     debugPrint('Hive box "$boxName" open failed (preserving disk data): $e');
   }
@@ -1040,6 +1032,8 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
   @override
   void initState() {
     super.initState();
+    unawaited(ref.read(appUpdateProvider.notifier).loadIdentity());
+    unawaited(ref.read(appUpdateProvider.notifier).cleanupStaleUpdateFiles());
     if (Platform.isAndroid || Platform.isIOS) {
       try {
         unawaited(
@@ -2917,7 +2911,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
 
         bool hadError = false;
         String? ollamaErrorMsg;
-        final sub = client.llmTokenStream.listen(
+        final sub = client.ollamaPromptStream.listen(
           (token) {
             if (token.trimLeft().startsWith('{')) {
               try {
@@ -3365,6 +3359,72 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
     });
 
     return List<HostState>.unmodifiable(filtered);
+  }
+
+  Widget _buildUpdateBanner() {
+    final updateState = ref.watch(appUpdateProvider);
+    if (!updateState.hasUpdateAvailable || updateState.bannerDismissed) {
+      return const SizedBox.shrink();
+    }
+    final manifest = updateState.latestManifest!;
+    final palette = context.palette;
+    final accent = updateState.signerMismatch ? palette.warning : palette.primary;
+    return Container(
+      key: const ValueKey('app-update-banner'),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: accent.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.system_update_rounded, color: accent, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              updateState.signerMismatch
+                  ? 'Update v${manifest.version} requires manual reinstall (signing key changed).'
+                  : 'Update v${manifest.version} verified & ready.',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: palette.textPrimary,
+                fontWeight: FontWeight.w600,
+                fontSize: 12,
+              ),
+            ),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              minimumSize: Size.zero,
+            ),
+            onPressed: () {
+              if (updateState.signerMismatch) {
+                setState(() => _currentTabIndex = 3);
+              } else {
+                unawaited(ref.read(appUpdateProvider.notifier).downloadAndInstall());
+              }
+            },
+            child: Text(
+              updateState.signerMismatch ? 'Settings' : 'Update',
+              style: TextStyle(color: accent, fontSize: 12, fontWeight: FontWeight.bold),
+            ),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            iconSize: 16,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+            onPressed: () => ref.read(appUpdateProvider.notifier).dismissBanner(),
+            icon: Icon(Icons.close_rounded, color: palette.textSecondary),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildOnboardingBanner() {
@@ -4353,6 +4413,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
         ),
         padding: FluidSize.pagePadding(context),
         children: [
+          _buildUpdateBanner(),
           _buildOnboardingBanner(),
           _buildFleetToolbar(hosts, sortMode: fleetPrefs.fleetSortMode),
           if (hosts.isEmpty)
@@ -4461,6 +4522,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
             ),
             padding: pad,
             children: [
+              _buildUpdateBanner(),
               _buildOnboardingBanner(),
               _buildFleetToolbar(hosts, sortMode: fleetPrefs.fleetSortMode),
               ...fleetItems,
@@ -4489,6 +4551,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       physics: const BouncingScrollPhysics(),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       children: [
+        _buildUpdateBanner(),
         _buildOnboardingBanner(),
         _buildFleetToolbar(hosts, sortMode: fleetPrefs.fleetSortMode),
         if (hosts.isEmpty)

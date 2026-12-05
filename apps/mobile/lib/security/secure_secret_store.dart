@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:flutter/services.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
+import '../services/hive_box_guard.dart';
+
 /// Encrypted local storage for host credentials (`pairingToken`) and pinned TLS
 /// certificate fingerprints, backed by Android Keystore (`AES/GCM/NoPadding`)
 /// wrapping a 256-bit `HiveAesCipher` box key.
@@ -73,21 +75,10 @@ class SecureSecretStore {
       // copy into a mutable buffer so in-place zeroization never throws UnsupportedError.
       final Uint8List masterKey = Uint8List.fromList(rawMasterKey);
       try {
-        try {
-          _vaultBox = await Hive.openBox<dynamic>(
-            vaultBoxName,
-            encryptionCipher: HiveAesCipher(masterKey),
-          );
-        } on HiveError {
-          // Box key mismatch or corruption (e.g. keystore rotated after restore): recreate cleanly.
-          try {
-            await Hive.deleteBoxFromDisk(vaultBoxName);
-          } catch (_) {}
-          _vaultBox = await Hive.openBox<dynamic>(
-            vaultBoxName,
-            encryptionCipher: HiveAesCipher(masterKey),
-          );
-        }
+        _vaultBox = await HiveBoxGuard.openBoxSafely<dynamic>(
+          vaultBoxName,
+          encryptionCipher: HiveAesCipher(masterKey),
+        );
         _initialized = _vaultBox != null && _vaultBox!.isOpen;
       } catch (_) {
         _vaultBox = null;
