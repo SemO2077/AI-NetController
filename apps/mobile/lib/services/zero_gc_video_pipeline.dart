@@ -612,11 +612,15 @@ class HardwareH264Decoder {
   static bool? _supportedCache;
   static Future<bool>? _probeFuture;
 
+  static int _nextDecoderId = 1;
+
+  final int _decoderId = _nextDecoderId++;
   int? _textureId;
   int _width = 0;
   int _height = 0;
   bool _disposed = false;
 
+  int get decoderId => _decoderId;
   int? get textureId => _textureId;
   int get width => _width;
   int get height => _height;
@@ -660,6 +664,7 @@ class HardwareH264Decoder {
       final int? id = await _channel.invokeMethod<int>(
         'createDecoder',
         <String, Object>{
+          'decoderId': _decoderId,
           'width': width,
           'height': height,
           'fps': fps,
@@ -694,6 +699,7 @@ class HardwareH264Decoder {
       final dynamic resp = await _channel.invokeMethod<dynamic>(
         'feedAnnexB',
         <String, Object?>{
+          'decoderId': _decoderId,
           'bytes': bytes,
           'ptsUs': ptsUs,
           'isKeyframe': isKeyframe,
@@ -702,6 +708,9 @@ class HardwareH264Decoder {
         },
       );
       final H264FeedResult res = H264FeedResult.fromPlatformResponse(resp);
+      if (resp is Map && resp['textureId'] is int) {
+        _textureId = resp['textureId'] as int;
+      }
       if (res.ok && width != null && height != null) {
         _width = width;
         _height = height;
@@ -717,7 +726,7 @@ class HardwareH264Decoder {
     try {
       await _channel.invokeMethod<bool>(
         'setFrameRate',
-        <String, Object>{'fps': fps},
+        <String, Object>{'decoderId': _decoderId, 'fps': fps},
       );
     } catch (_) {}
   }
@@ -729,7 +738,10 @@ class HardwareH264Decoder {
     _height = 0;
     if (!hadTexture || !Platform.isAndroid) return;
     try {
-      await _channel.invokeMethod<bool>('releaseDecoder');
+      await _channel.invokeMethod<bool>(
+        'releaseDecoder',
+        <String, Object>{'decoderId': _decoderId},
+      );
     } catch (_) {}
   }
 

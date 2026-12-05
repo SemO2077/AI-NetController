@@ -3,6 +3,83 @@ plugins {
     id "dev.flutter.flutter-gradle-plugin"
 }
 
+def localProperties = new Properties()
+def localPropertiesFile = rootProject.file("local.properties")
+if (localPropertiesFile.exists()) {
+    localPropertiesFile.withReader("UTF-8") { reader ->
+        localProperties.load(reader)
+    }
+}
+
+def pubspecVersionName = null
+def pubspecVersionCode = null
+def pubspecFile = file("../../pubspec.yaml")
+if (pubspecFile.exists()) {
+    def versionLine = pubspecFile.readLines("UTF-8").find { it.trim().startsWith("version:") }
+    if (versionLine != null) {
+        def rawVer = versionLine.substring(versionLine.indexOf(":") + 1).trim()
+        def parts = rawVer.split("\\+", 2)
+        if (parts.length == 2) {
+            pubspecVersionName = parts[0].trim()
+            try {
+                pubspecVersionCode = parts[1].trim().toInteger()
+            } catch (Exception ignored) {}
+        } else if (rawVer.length() > 0) {
+            pubspecVersionName = rawVer
+        }
+    }
+}
+
+def resolvedVersionCodeRaw = (project.findProperty("flutter.versionCode")
+    ?: localProperties.getProperty("flutter.versionCode")
+    ?: pubspecVersionCode
+    ?: "1200").toString().trim()
+def resolvedVersionCode = resolvedVersionCodeRaw.toInteger()
+def resolvedVersionName = (project.findProperty("flutter.versionName")
+    ?: localProperties.getProperty("flutter.versionName")
+    ?: pubspecVersionName
+    ?: "0.120.0").toString().trim()
+
+def keysEnvValues = [:]
+def localAppData = (System.getenv("LOCALAPPDATA") ?: "").trim()
+def defaultKeysDir = localAppData
+    ? new File(new File(localAppData, "AI NetController"), "keys")
+    : new File(new File(new File(System.getProperty("user.home"), ".local"), "share"), "AI NetController/keys")
+def keysEnvFile = new File(defaultKeysDir, "keys.env")
+if (keysEnvFile.isFile() && keysEnvFile.canRead()) {
+    keysEnvFile.readLines("UTF-8").each { rawLine ->
+        def line = rawLine.trim()
+        if (!line || line.startsWith("#")) return
+        def eqIdx = line.indexOf("=")
+        if (eqIdx > 0) {
+            def k = line.substring(0, eqIdx).trim()
+            if (k.startsWith("export ")) k = k.substring(7).trim()
+            def v = line.substring(eqIdx + 1).trim()
+            if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+                if (v.length() >= 2) v = v.substring(1, v.length() - 1)
+            }
+            keysEnvValues[k] = v
+        }
+    }
+}
+
+def resolveSigningVar = { String name ->
+    def envVal = (System.getenv(name) ?: "").trim()
+    if (envVal) return envVal
+    def propVal = (project.findProperty(name) ?: "").toString().trim()
+    if (propVal) return propVal
+    return (keysEnvValues[name] ?: "").trim()
+}
+
+def defaultKeystoreFile = new File(defaultKeysDir, "android_release.p12")
+def releaseKsPath = resolveSigningVar("AI_ANDROID_KEYSTORE")
+if (!releaseKsPath && defaultKeystoreFile.isFile()) {
+    releaseKsPath = defaultKeystoreFile.absolutePath
+}
+def releaseKsPass = resolveSigningVar("AI_ANDROID_KEYSTORE_PASS")
+def releaseKsAlias = resolveSigningVar("AI_ANDROID_KEY_ALIAS")
+def releaseKsKeyPass = resolveSigningVar("AI_ANDROID_KEY_PASS") ?: releaseKsPass
+
 android {
     namespace "com.cst.autonomouslan"
     compileSdk 36
@@ -17,22 +94,20 @@ android {
         applicationId "com.cst.autonomouslan"
         minSdk 24
         targetSdk 36
-        versionCode 1200
-        versionName "0.120.00-beta"
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         multiDexEnabled true
     }
 
     signingConfigs {
         release {
-            def ksPath = (System.getenv("AI_ANDROID_KEYSTORE") ?: "").trim()
-            def ksPass = (System.getenv("AI_ANDROID_KEYSTORE_PASS") ?: "").trim()
-            def ksAlias = (System.getenv("AI_ANDROID_KEY_ALIAS") ?: "").trim()
-            def ksKeyPass = (System.getenv("AI_ANDROID_KEY_PASS") ?: "").trim() ?: ksPass
-            if (ksPath && ksPass && ksAlias) {
-                storeFile file(ksPath)
-                storePassword ksPass
-                keyAlias ksAlias
-                keyPassword ksKeyPass
+            if (releaseKsPath && releaseKsPass && releaseKsAlias) {
+                storeFile file(releaseKsPath)
+                storePassword releaseKsPass
+                keyAlias releaseKsAlias
+                keyPassword releaseKsKeyPass
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -40,18 +115,18 @@ android {
     buildTypes {
         release {
             def strictRelease = System.getenv("AI_RELEASE_BUILD") == "1"
-            def ksPath = (System.getenv("AI_ANDROID_KEYSTORE") ?: "").trim()
-            def ksPass = (System.getenv("AI_ANDROID_KEYSTORE_PASS") ?: "").trim()
-            def ksAlias = (System.getenv("AI_ANDROID_KEY_ALIAS") ?: "").trim()
-            def hasReleaseKeystore = ksPath.length() > 0 &&
-                ksPass.length() > 0 &&
-                ksAlias.length() > 0
+            def ksFile = releaseKsPath ? file(releaseKsPath) : null
+            def hasReleaseKeystore = ksFile != null &&
+                ksFile.isFile() &&
+                ksFile.canRead() &&
+                releaseKsPass.length() > 0 &&
+                releaseKsAlias.length() > 0
             if (strictRelease) {
-                if (!hasReleaseKeystore) {
-                    throw new GradleException("AI_RELEASE_BUILD=1 requires AI_ANDROID_KEYSTORE, AI_ANDROID_KEYSTORE_PASS, and AI_ANDROID_KEY_ALIAS")
+                if (!releaseKsPath || !releaseKsPass || !releaseKsAlias) {
+                    throw new GradleException("AI_RELEASE_BUILD=1 requires AI_ANDROID_KEYSTORE, AI_ANDROID_KEYSTORE_PASS, and AI_ANDROID_KEY_ALIAS (via env or ${keysEnvFile.absolutePath})")
                 }
-                if (!file(ksPath).exists()) {
-                    throw new GradleException("AI_ANDROID_KEYSTORE file does not exist: ${ksPath}")
+                if (ksFile == null || !ksFile.isFile() || !ksFile.canRead()) {
+                    throw new GradleException("AI_ANDROID_KEYSTORE file is missing or unreadable: ${releaseKsPath}")
                 }
             }
             signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug

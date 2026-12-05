@@ -21,6 +21,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.view.Surface
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BasicMessageChannel
@@ -34,9 +35,12 @@ import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.UnrecoverableKeyException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -77,7 +81,17 @@ class MainActivity : FlutterFragmentActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val keystoreLock = Any()
-    private val decoderLock = Any()
+
+    private class DecoderSession(
+        val decoderId: Long,
+        val lock: Any = Any(),
+        var surfaceProducer: TextureRegistry.SurfaceProducer? = null,
+        var mediaCodec: MediaCodec? = null,
+        var width: Int = 0,
+        var height: Int = 0,
+        var desiredSurfaceFps: Float = 60.0f,
+        @Volatile var hasRenderedFirstFrame: Boolean = false,
+    )
 
     private var deeplinkChannel: MethodChannel? = null
     private var keystoreChannel: MethodChannel? = null
@@ -86,29 +100,28 @@ class MainActivity : FlutterFragmentActivity() {
     private var nativeCryptoCtrlChannel: MethodChannel? = null
     private var nativeCryptoDataChannel: BasicMessageChannel<ByteBuffer?>? = null
     private var videoDecoderChannel: MethodChannel? = null
+    private var updaterChannel: MethodChannel? = null
+    private var updaterBridge: ApkUpdaterBridge? = null
     private var pendingInitialUri: String? = null
 
     // Thermal & battery monitoring state
-    private var thermalEventSink: EventChannel.EventSink? = null
+    @Volatile private var thermalEventSink: EventChannel.EventSink? = null
     private var batteryReceiver: BroadcastReceiver? = null
     private var thermalListenerObj: Any? = null
-    private var lastThermalStatus: Int = 0
-    private var lastBatteryPct: Int = 100
-    private var lastIsCharging: Boolean = false
+    @Volatile private var lastThermalStatus: Int = 0
+    @Volatile private var lastBatteryPct: Int = 100
+    @Volatile private var lastIsCharging: Boolean = false
 
     // Display refresh-rate listener
     private var displayListener: DisplayManager.DisplayListener? = null
 
-    // Hardware H.264 MediaCodec + Flutter SurfaceProducer state
-    private var textureRegistry: TextureRegistry? = null
-    private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
-    private var mediaCodec: MediaCodec? = null
-    private var decoderWidth: Int = 0
-    private var decoderHeight: Int = 0
-    private var desiredSurfaceFps: Float = 60.0f
-    @Volatile private var hasRenderedFirstFrame: Boolean = false
-    private var chachaSupportedCached: Boolean? = null
-    private var h264SupportedCached: Boolean? = null
+    // Multi-instance Hardware H.264 MediaCodec + Flutter SurfaceProducer registry
+    @Volatile private var textureRegistry: TextureRegistry? = null
+    private val decoders = ConcurrentHashMap<Long, DecoderSession>()
+    private val nextAutoDecoderId = AtomicLong(1_000_000L)
+    @Volatile private var activeDecoderId: Long? = null
+    @Volatile private var chachaSupportedCached: Boolean? = null
+    @Volatile private var h264SupportedCached: Boolean? = null
 
     private fun extractPairingUri(intent: Intent?): String? {
         val data = intent?.data ?: return null
@@ -263,6 +276,7 @@ class MainActivity : FlutterFragmentActivity() {
             decoderTaskQueue
         ).also { ch ->
             ch.setMethodCallHandler { call, result ->
+                val reqDecoderId = call.argument<Number>("decoderId")?.toLong()
                 when (call.method) {
                     "isSupported" -> result.success(isHardwareH264Supported())
                     "createDecoder" -> {
@@ -273,8 +287,10 @@ class MainActivity : FlutterFragmentActivity() {
                             result.error("INVALID_ARGS", "Invalid decoder dimensions", null)
                         } else {
                             try {
-                                val texId = createOrResizeH264Decoder(width, height, fps)
+                                val resolvedId = reqDecoderId ?: nextAutoDecoderId.incrementAndGet()
+                                val texId = createOrResizeH264Decoder(resolvedId, width, height, fps)
                                 if (texId != null) {
+                                    activeDecoderId = resolvedId
                                     result.success(texId)
                                 } else {
                                     result.error("DECODER_INIT_FAILED", "Unable to start MediaCodec H.264 decoder", null)
@@ -290,24 +306,38 @@ class MainActivity : FlutterFragmentActivity() {
                         val isKeyframe = call.argument<Boolean>("isKeyframe") ?: false
                         val width = call.argument<Int>("width")
                         val height = call.argument<Int>("height")
-                        if (bytes == null || bytes.isEmpty()) {
+                        val targetId = reqDecoderId ?: activeDecoderId
+                        if (bytes == null || bytes.isEmpty() || targetId == null) {
                             result.success(mapOf("ok" to false, "rendered" to false))
                         } else {
-                            result.success(feedH264AnnexB(bytes, ptsUs, isKeyframe, width, height))
+                            result.success(feedH264AnnexB(targetId, bytes, ptsUs, isKeyframe, width, height))
                         }
                     }
                     "setFrameRate" -> {
                         val fps = call.argument<Number>("fps")?.toFloat() ?: 60.0f
-                        updateDecoderFrameRate(fps)
+                        val targetId = reqDecoderId ?: activeDecoderId
+                        if (targetId != null) {
+                            updateDecoderFrameRate(targetId, fps)
+                        }
                         result.success(true)
                     }
                     "releaseDecoder" -> {
-                        releaseH264Decoder()
+                        val targetId = reqDecoderId ?: activeDecoderId
+                        if (targetId != null) {
+                            releaseH264Decoder(targetId)
+                        }
                         result.success(true)
                     }
                     else -> result.notImplemented()
                 }
             }
+        }
+
+        // 4. Verified In-App APK Updater Channel
+        val bridge = ApkUpdaterBridge(this)
+        updaterBridge = bridge
+        updaterChannel = MethodChannel(messenger, ApkUpdaterBridge.CHANNEL_NAME).also { ch ->
+            ch.setMethodCallHandler(bridge)
         }
     }
 
@@ -317,10 +347,15 @@ class MainActivity : FlutterFragmentActivity() {
         thermalChannel = null
         thermalEventSink = null
 
-        releaseH264Decoder()
+        releaseAllH264Decoders()
         videoDecoderChannel?.setMethodCallHandler(null)
         videoDecoderChannel = null
         textureRegistry = null
+
+        updaterChannel?.setMethodCallHandler(null)
+        updaterChannel = null
+        updaterBridge?.dispose()
+        updaterBridge = null
 
         nativeCryptoDataChannel?.setMessageHandler(null)
         nativeCryptoDataChannel = null
@@ -354,14 +389,16 @@ class MainActivity : FlutterFragmentActivity() {
     private fun startThermalAndBatteryMonitoring() {
         stopThermalAndBatteryMonitoring()
 
-        val batteryIntent = registerReceiver(
+        val batteryIntent = ContextCompat.registerReceiver(
+            this,
             object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     updateBatteryFromIntent(intent)
                     emitThermalAndBattery()
                 }
             }.also { batteryReceiver = it },
-            IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
         )
         updateBatteryFromIntent(batteryIntent)
 
@@ -496,7 +533,18 @@ class MainActivity : FlutterFragmentActivity() {
         val ok = try {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
             list.codecInfos.any { info ->
-                !info.isEncoder && info.supportedTypes.any { it.equals(AVC_MIME, ignoreCase = true) }
+                if (info.isEncoder) return@any false
+                if (!info.supportedTypes.any { it.equals(AVC_MIME, ignoreCase = true) }) {
+                    return@any false
+                }
+                val lowerName = info.name.lowercase()
+                if (lowerName.startsWith("c2.android.") || lowerName.startsWith("omx.google.")) {
+                    return@any false
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !info.isHardwareAccelerated) {
+                    return@any false
+                }
+                true
             }
         } catch (_: Throwable) {
             false
@@ -540,14 +588,15 @@ class MainActivity : FlutterFragmentActivity() {
         } catch (_: Throwable) {}
     }
 
-    private fun updateDecoderFrameRate(fps: Float) {
+    private fun updateDecoderFrameRate(decoderId: Long, fps: Float) {
+        val session = decoders[decoderId] ?: return
         val clamped = fps.coerceIn(5.0f, 120.0f)
-        synchronized(decoderLock) {
-            desiredSurfaceFps = clamped
+        synchronized(session.lock) {
+            session.desiredSurfaceFps = clamped
         }
         mainHandler.post {
             val surface = try {
-                surfaceProducer?.surface
+                session.surfaceProducer?.surface
             } catch (_: Throwable) {
                 null
             }
@@ -555,50 +604,79 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
-    private fun createOrResizeH264Decoder(width: Int, height: Int, fps: Float): Long? {
+    private fun releaseProducerSafely(prod: TextureRegistry.SurfaceProducer?) {
+        if (prod == null) return
+        val released = runOnMainThreadSync(timeoutMs = 1000L) {
+            try {
+                prod.setCallback(null)
+                prod.release()
+            } catch (_: Throwable) {}
+        }
+        if (released == null && Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post {
+                try {
+                    prod.setCallback(null)
+                    prod.release()
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private fun createOrResizeH264Decoder(
+        decoderId: Long,
+        width: Int,
+        height: Int,
+        fps: Float
+    ): Long? {
         val reg = textureRegistry ?: return null
         val clampedFps = fps.coerceIn(5.0f, 120.0f)
+        val session = decoders.computeIfAbsent(decoderId) { DecoderSession(it) }
 
         var existingProd: TextureRegistry.SurfaceProducer? = null
         var fastPathId: Long? = null
-        synchronized(decoderLock) {
-            desiredSurfaceFps = clampedFps
-            if (mediaCodec != null && surfaceProducer != null && decoderWidth == width && decoderHeight == height) {
-                fastPathId = surfaceProducer!!.id()
+        synchronized(session.lock) {
+            session.desiredSurfaceFps = clampedFps
+            if (session.mediaCodec != null &&
+                session.surfaceProducer != null &&
+                session.width == width &&
+                session.height == height
+            ) {
+                fastPathId = session.surfaceProducer!!.id()
             } else {
-                stopCodecOnlyLocked()
-                existingProd = surfaceProducer
+                stopCodecOnlyLocked(session)
+                existingProd = session.surfaceProducer
             }
         }
         if (fastPathId != null) {
             mainHandler.post {
-                val s = try { surfaceProducer?.surface } catch (_: Throwable) { null }
+                val s = try { session.surfaceProducer?.surface } catch (_: Throwable) { null }
                 applySurfaceFrameRate(s, clampedFps)
             }
             return fastPathId
         }
 
-        // CRITICAL: Never hold decoderLock while blocking on Main Thread (callbacks also acquire decoderLock)
+        val createdNewProducer = existingProd == null
+        // CRITICAL: Never hold session.lock while blocking on Main Thread (callbacks also acquire session.lock)
         val surfaceAndId: Triple<TextureRegistry.SurfaceProducer, Surface, Long>? = runOnMainThreadSync {
             var prod = existingProd
             if (prod == null) {
                 prod = reg.createSurfaceProducer()
                 prod.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
                     override fun onSurfaceAvailable() {
-                        synchronized(decoderLock) {
-                            val surf = try { surfaceProducer?.surface } catch (_: Throwable) { null }
-                            if (surf != null && mediaCodec != null) {
+                        synchronized(session.lock) {
+                            val surf = try { session.surfaceProducer?.surface } catch (_: Throwable) { null }
+                            if (surf != null && session.mediaCodec != null) {
                                 try {
-                                    mediaCodec?.setOutputSurface(surf)
-                                    applySurfaceFrameRate(surf, desiredSurfaceFps)
+                                    session.mediaCodec?.setOutputSurface(surf)
+                                    applySurfaceFrameRate(surf, session.desiredSurfaceFps)
                                 } catch (_: Throwable) {}
                             }
                         }
                     }
 
                     override fun onSurfaceCleanup() {
-                        synchronized(decoderLock) {
-                            stopCodecOnlyLocked()
+                        synchronized(session.lock) {
+                            stopCodecOnlyLocked(session)
                         }
                     }
                 })
@@ -611,8 +689,8 @@ class MainActivity : FlutterFragmentActivity() {
         if (surfaceAndId == null) return null
 
         val (producer, surface, texId) = surfaceAndId
-        synchronized(decoderLock) {
-            stopCodecOnlyLocked()
+        synchronized(session.lock) {
+            stopCodecOnlyLocked(session)
             var codec: MediaCodec? = null
             return try {
                 val format = MediaFormat.createVideoFormat(AVC_MIME, width, height)
@@ -623,14 +701,23 @@ class MainActivity : FlutterFragmentActivity() {
                 codec.configure(format, surface, null, 0)
                 codec.start()
 
-                surfaceProducer = producer
-                mediaCodec = codec
-                decoderWidth = width
-                decoderHeight = height
-                hasRenderedFirstFrame = false
+                session.surfaceProducer = producer
+                session.mediaCodec = codec
+                session.width = width
+                session.height = height
+                session.hasRenderedFirstFrame = false
                 texId
             } catch (_: Throwable) {
                 try { codec?.release() } catch (_: Throwable) {}
+                if (createdNewProducer) {
+                    session.surfaceProducer = null
+                    mainHandler.post {
+                        try {
+                            producer.setCallback(null)
+                            producer.release()
+                        } catch (_: Throwable) {}
+                    }
+                }
                 null
             }
         }
@@ -676,32 +763,36 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun feedH264AnnexB(
+        decoderId: Long,
         bytes: ByteArray,
         ptsUs: Long,
         isKeyframe: Boolean,
         width: Int?,
         height: Int?
-    ): Map<String, Boolean> {
-        val needsInitOrResize = synchronized(decoderLock) {
+    ): Map<String, Any?> {
+        val session = decoders[decoderId] ?: return mapOf("ok" to false, "rendered" to false)
+        val needsInitOrResize = synchronized(session.lock) {
             (width != null && height != null && width > 0 && height > 0 &&
-                (width != decoderWidth || height != decoderHeight)) || mediaCodec == null
+                (width != session.width || height != session.height)) || session.mediaCodec == null
         }
         if (needsInitOrResize) {
-            val targetW = if (width != null && width > 0) width else decoderWidth
-            val targetH = if (height != null && height > 0) height else decoderHeight
+            val targetW = if (width != null && width > 0) width else session.width
+            val targetH = if (height != null && height > 0) height else session.height
             if (targetW <= 0 || targetH <= 0) {
                 return mapOf("ok" to false, "rendered" to false)
             }
-            createOrResizeH264Decoder(targetW, targetH, desiredSurfaceFps)
+            createOrResizeH264Decoder(decoderId, targetW, targetH, session.desiredSurfaceFps)
                 ?: return mapOf("ok" to false, "rendered" to false)
         }
 
         val (csdBytes, frameBytes) = extractAnnexBSpsPpsAndSlice(bytes)
         var renderedAny = false
+        var activeTexId: Long? = null
 
-        synchronized(decoderLock) {
-            val codec = mediaCodec ?: return mapOf("ok" to false, "rendered" to false)
-            if (surfaceProducer == null) return mapOf("ok" to false, "rendered" to false)
+        synchronized(session.lock) {
+            val codec = session.mediaCodec ?: return mapOf("ok" to false, "rendered" to false)
+            val prod = session.surfaceProducer ?: return mapOf("ok" to false, "rendered" to false)
+            activeTexId = prod.id()
 
             try {
                 if (csdBytes.isNotEmpty()) {
@@ -752,9 +843,9 @@ class MainActivity : FlutterFragmentActivity() {
                 var loops = 0
                 while (loops < 32) {
                     val waitUs = when {
-                        loops == 0 && (!hasRenderedFirstFrame || isKeyframe) -> 15_000L
+                        loops == 0 && (!session.hasRenderedFirstFrame || isKeyframe) -> 15_000L
                         loops == 0 -> 4_000L
-                        !renderedAny && !hasRenderedFirstFrame -> 8_000L
+                        !renderedAny && !session.hasRenderedFirstFrame -> 8_000L
                         else -> 0L
                     }
                     loops++
@@ -767,7 +858,7 @@ class MainActivity : FlutterFragmentActivity() {
                         codec.releaseOutputBuffer(outIdx, render)
                         if (render) {
                             renderedAny = true
-                            hasRenderedFirstFrame = true
+                            session.hasRenderedFirstFrame = true
                         }
                     } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val newFmt = codec.outputFormat
@@ -778,19 +869,19 @@ class MainActivity : FlutterFragmentActivity() {
                         } else if (newFmt.containsKey(MediaFormat.KEY_WIDTH)) {
                             newFmt.getInteger(MediaFormat.KEY_WIDTH)
                         } else {
-                            decoderWidth
+                            session.width
                         }
                         val h = if (hasCrop) {
                             newFmt.getInteger("crop-bottom") - newFmt.getInteger("crop-top") + 1
                         } else if (newFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
                             newFmt.getInteger(MediaFormat.KEY_HEIGHT)
                         } else {
-                            decoderHeight
+                            session.height
                         }
                         if (w > 0 && h > 0) {
                             mainHandler.post {
                                 try {
-                                    surfaceProducer?.setSize(w, h)
+                                    session.surfaceProducer?.setSize(w, h)
                                 } catch (_: Throwable) {}
                             }
                         }
@@ -801,7 +892,7 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 }
             } catch (_: Throwable) {
-                stopCodecOnlyLocked()
+                stopCodecOnlyLocked(session)
                 return mapOf("ok" to false, "rendered" to false)
             }
         }
@@ -809,15 +900,19 @@ class MainActivity : FlutterFragmentActivity() {
         if (renderedAny) {
             mainHandler.post {
                 try {
-                    surfaceProducer?.scheduleFrame()
+                    session.surfaceProducer?.scheduleFrame()
                 } catch (_: Throwable) {}
             }
         }
-        return mapOf("ok" to true, "rendered" to renderedAny)
+        return mapOf(
+            "ok" to true,
+            "rendered" to renderedAny,
+            "textureId" to activeTexId,
+        )
     }
 
-    private fun stopCodecOnlyLocked() {
-        mediaCodec?.let { codec ->
+    private fun stopCodecOnlyLocked(session: DecoderSession) {
+        session.mediaCodec?.let { codec ->
             try {
                 codec.stop()
             } catch (_: Throwable) {}
@@ -825,35 +920,32 @@ class MainActivity : FlutterFragmentActivity() {
                 codec.release()
             } catch (_: Throwable) {}
         }
-        mediaCodec = null
-        decoderWidth = 0
-        decoderHeight = 0
-        hasRenderedFirstFrame = false
+        session.mediaCodec = null
+        session.width = 0
+        session.height = 0
+        session.hasRenderedFirstFrame = false
     }
 
-    private fun releaseH264Decoder() {
+    private fun releaseH264Decoder(decoderId: Long) {
+        val session = decoders.remove(decoderId) ?: return
+        if (activeDecoderId == decoderId) {
+            activeDecoderId = decoders.keys.firstOrNull()
+        }
         val prod: TextureRegistry.SurfaceProducer?
-        synchronized(decoderLock) {
-            stopCodecOnlyLocked()
-            prod = surfaceProducer
-            surfaceProducer = null
+        synchronized(session.lock) {
+            stopCodecOnlyLocked(session)
+            prod = session.surfaceProducer
+            session.surfaceProducer = null
         }
-        if (prod != null) {
-            val released = runOnMainThreadSync(timeoutMs = 1000L) {
-                try {
-                    prod.setCallback(null)
-                    prod.release()
-                } catch (_: Throwable) {}
-            }
-            if (released == null && Looper.myLooper() != Looper.getMainLooper()) {
-                mainHandler.post {
-                    try {
-                        prod.setCallback(null)
-                        prod.release()
-                    } catch (_: Throwable) {}
-                }
-            }
+        releaseProducerSafely(prod)
+    }
+
+    private fun releaseAllH264Decoders() {
+        val ids = decoders.keys.toList()
+        for (id in ids) {
+            releaseH264Decoder(id)
         }
+        activeDecoderId = null
     }
 
     // =========================================================================
@@ -948,7 +1040,12 @@ class MainActivity : FlutterFragmentActivity() {
                         return unwrapped
                     }
                     unwrapped.fill(0)
-                } catch (_: Exception) {
+                    // Unexpected unwrapped length without Keystore error: treat as permanent corruption
+                    throw AEADBadTagException("Unexpected wrapped Hive key size")
+                } catch (_: KeyPermanentlyInvalidatedException) {
+                    // Master key permanently invalidated (e.g. lock screen/biometric reset): regenerate below.
+                } catch (_: AEADBadTagException) {
+                    // Ciphertext/tag mismatch or regenerated master key: regenerate below.
                 }
             }
             val freshKey = ByteArray(HIVE_KEY_BYTES)

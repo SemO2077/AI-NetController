@@ -1140,45 +1140,6 @@ class _WolHubPanelState extends ConsumerState<WolHubPanel> {
                 ),
             ],
           ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Gratuitous ARP Cache Injection',
-                      style: TextStyle(
-                        color: palette.textPrimary,
-                        fontSize: context.fluidFont(12),
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      'Primes Wi-Fi AP ARP mapping before sending Magic Packets.',
-                      style: TextStyle(
-                        color: palette.textSecondary,
-                        fontSize: context.fluidFont(10.5),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              Switch.adaptive(
-                key: const ValueKey('wol-garp-switch'),
-                value: wolSendGratuitousArp,
-                activeTrackColor: palette.primary.withValues(alpha: 0.5),
-                activeThumbColor: palette.primary,
-                onChanged: (enabled) {
-                  _hapticTap();
-                  unawaited(prefsNotifier.setWolSendGratuitousArp(enabled));
-                },
-              ),
-            ],
-          ),
         ],
       ),
     );

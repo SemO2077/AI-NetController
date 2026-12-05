@@ -267,6 +267,8 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   final ListQueue<double> _jitterSamplesMs = ListQueue<double>();
   bool _hwH264Supported = false;
   bool _hwH264Failed = false;
+  int _hwH264FailureCount = 0;
+  DateTime? _hwH264NextRetryAt;
   bool _isPumpingH264 = false;
   bool _h264HasKeyframe = false;
   bool _h264RenderedAtLeastOnce = false;
@@ -888,6 +890,9 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
         });
       }
       if (!wasAuthed && snap.isVaultEstablished) {
+        _hwH264Failed = false;
+        _hwH264FailureCount = 0;
+        _hwH264NextRetryAt = null;
         _negotiateViewportIfReady();
         client.requestDisplayEnum();
         client.requestKeyframe();
@@ -997,6 +1002,17 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       _lastUiFrameUs = nowUs;
 
       _activeCodecName = FrameCodec.nameOf(frame.codec).toUpperCase();
+      if (_hwH264Failed &&
+          _hwH264Supported &&
+          _hwH264NextRetryAt != null &&
+          DateTime.now().isAfter(_hwH264NextRetryAt!) &&
+          (frame.parsed?.envelope?.isKeyframe ?? false)) {
+        // Capped backoff elapsed: re-enable HW H.264 on clean keyframe boundary.
+        _hwH264Failed = false;
+        _hwH264NextRetryAt = null;
+        _negotiateViewportIfReady();
+        client.requestKeyframe();
+      }
       if (frame.codec == FrameCodec.h264AnnexB &&
           _hwH264Supported &&
           !_hwH264Failed &&
@@ -1103,6 +1119,8 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
           _h264RenderedAtLeastOnce = true;
           _h264FramesFedWithoutRender = 0;
           _h264FirstFedAtUs = 0;
+          _hwH264FailureCount = 0;
+          _hwH264NextRetryAt = null;
           if (_activeTextureIdNotifier.value != texId) {
             _activeTextureIdNotifier.value = texId;
           }
@@ -1143,6 +1161,10 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
 
   void _fallbackFromHardwareH264() {
     _hwH264Failed = true;
+    _hwH264FailureCount++;
+    final int shift = (_hwH264FailureCount - 1).clamp(0, 5);
+    final int backoffSec = min(60, 2 << shift);
+    _hwH264NextRetryAt = DateTime.now().add(Duration(seconds: backoffSec));
     _h264HasKeyframe = false;
     _h264RenderedAtLeastOnce = false;
     _h264FramesFedWithoutRender = 0;
@@ -1156,6 +1178,9 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
 
   void _handleReconnect() {
     _hapticLight();
+    _hwH264Failed = false;
+    _hwH264FailureCount = 0;
+    _hwH264NextRetryAt = null;
     _h264RenderedAtLeastOnce = false;
     _h264FramesFedWithoutRender = 0;
     _h264FirstFedAtUs = 0;

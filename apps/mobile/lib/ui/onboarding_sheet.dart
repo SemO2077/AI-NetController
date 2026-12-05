@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../services/app_preferences.dart';
+import '../services/app_update_service.dart';
 import '../theme/fluid_theme.dart';
 
 /// Interactive 5-step Cyber Glass onboarding sheet designed for first-time
@@ -276,13 +277,16 @@ class _AdaptiveOnboardingSheetState
     AppPreferencesNotifier prefsNotifier,
   ) {
     final isDaylight = prefs.themeMode == AppThemeMode.daylight;
+    final appVersion = ref.watch(
+      appUpdateProvider.select((u) => u.identity.versionName),
+    );
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
       child: Column(
         children: [
           _buildHeroIcon(Icons.devices_other_rounded, palette.primary),
           const SizedBox(height: 10),
-          _buildBadge('v0.120.0 Beta', palette.primary),
+          _buildBadge('v$appVersion', palette.primary),
           const SizedBox(height: 10),
           Text(
             'Your Phone, Now Your PC Command Deck',

@@ -49,6 +49,11 @@ class HostConnectionSnapshot {
   final int reconnectAttempt;
   final DateTime? connectedSince;
   final String? errorHint;
+  final String? hostAppVersion;
+  final int? hostProtocolVersion;
+  final List<String> hostCapabilities;
+  final String? versionSkewWarning;
+  final bool isProtocolIncompatible;
 
   const HostConnectionSnapshot({
     this.isConnecting = false,
@@ -61,6 +66,11 @@ class HostConnectionSnapshot {
     this.reconnectAttempt = 0,
     this.connectedSince,
     this.errorHint,
+    this.hostAppVersion,
+    this.hostProtocolVersion,
+    this.hostCapabilities = const <String>[],
+    this.versionSkewWarning,
+    this.isProtocolIncompatible = false,
   });
 }
 
@@ -68,6 +78,12 @@ class HostConnectionSnapshot {
 /// communicating with `agent/agent.py` over the canonical 12-byte binary frame
 /// protocol (`0xC5 0x71`).
 class HostConnectionClient {
+  static const int kClientProtocolVersion = 3;
+  static const int kMinSupportedHostProtocolVersion = 2;
+
+  /// Live client app version populated at startup from `ApkUpdaterBridge.getAppIdentity()`.
+  static String clientAppVersion = '0.130.0';
+
   final String hostIp;
   final int port;
   final String sharedSecret;
@@ -109,6 +125,13 @@ class HostConnectionClient {
   int _retainCount = 0;
   int _liveStreamCount = 0;
   Map<String, dynamic> _hostStreamCaps = const <String, dynamic>{};
+  String? _hostAppVersion;
+  int? _hostProtocolVersion;
+  int? _hostMinProtocolVersion;
+  String? _hostMinCompatibleClient;
+  List<String> _hostCapabilities = const <String>[];
+  String? _versionSkewWarning;
+  bool _isProtocolIncompatible = false;
   final ValueNotifier<int> frameKbPerSecNotifier = ValueNotifier<int>(0);
   final ListQueue<({int tsMs, int bytes})> _throughputSamples =
       ListQueue<({int tsMs, int bytes})>();
@@ -140,6 +163,8 @@ class HostConnectionClient {
   final StreamController<Map<String, dynamic>> _hitlRawCtrl =
       StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<Map<String, dynamic>> _aiControlCtrl =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<Map<String, dynamic>> _updateTriggerCtrl =
       StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<HostConnectionSnapshot> _stateCtrl =
       StreamController<HostConnectionSnapshot>.broadcast();
@@ -191,6 +216,16 @@ class HostConnectionClient {
   bool get hasActiveLiveStream => _liveStreamCount > 0;
   Map<String, dynamic> get hostStreamCaps =>
       Map<String, dynamic>.unmodifiable(_hostStreamCaps);
+  String? get hostAppVersion => _hostAppVersion;
+  int? get hostProtocolVersion => _hostProtocolVersion;
+  int? get hostMinProtocolVersion => _hostMinProtocolVersion;
+  String? get hostMinCompatibleClient => _hostMinCompatibleClient;
+  List<String> get hostCapabilities =>
+      List<String>.unmodifiable(_hostCapabilities);
+  String? get versionSkewWarning => _versionSkewWarning;
+  bool get isProtocolIncompatible => _isProtocolIncompatible;
+
+  bool hasCapability(String capability) => _hostCapabilities.contains(capability);
 
   void acquireLiveStream() {
     _liveStreamCount++;
@@ -213,6 +248,11 @@ class HostConnectionClient {
         reconnectAttempt: _reconnectAttempt,
         connectedSince: _connectedSince,
         errorHint: _errorHint,
+        hostAppVersion: _hostAppVersion,
+        hostProtocolVersion: _hostProtocolVersion,
+        hostCapabilities: List<String>.unmodifiable(_hostCapabilities),
+        versionSkewWarning: _versionSkewWarning,
+        isProtocolIncompatible: _isProtocolIncompatible,
       );
 
   Stream<Uint8List> get frameStream => _frameCtrl.stream;
@@ -222,10 +262,27 @@ class HostConnectionClient {
   Stream<ProtocolPacket> get fileAckStream => _fileAckCtrl.stream;
   Stream<String> get clipboardStream => _clipCtrl.stream;
   Stream<String> get llmTokenStream => _llmCtrl.stream;
+
+  /// Filtered `OP_LLM_STREAM` stream for legacy single-prompt `/api/generate`
+  /// calls (`sendOllamaPrompt`), excluding JSON responses carrying a `req_id`
+  /// for `chatOverHostRelay()` or `listHostRelayModels()`.
+  Stream<String> get ollamaPromptStream => _llmCtrl.stream.where((chunk) {
+        final trimmed = chunk.trimLeft();
+        if (!trimmed.startsWith('{')) return true;
+        try {
+          final decoded = jsonDecode(trimmed);
+          if (decoded is Map<String, dynamic>) {
+            final rid = decoded['req_id']?.toString() ?? '';
+            if (rid.isNotEmpty) return false;
+          }
+        } catch (_) {}
+        return true;
+      });
   Stream<List<Map<String, dynamic>>> get displayEnumStream =>
       _displayEnumCtrl.stream;
   Stream<Map<String, dynamic>> get hitlChallengeStream => _hitlRawCtrl.stream;
   Stream<Map<String, dynamic>> get aiControlStream => _aiControlCtrl.stream;
+  Stream<Map<String, dynamic>> get updateTriggerStream => _updateTriggerCtrl.stream;
   Stream<HostConnectionSnapshot> get stateStream => _stateCtrl.stream;
 
   void _setError(String? message) {
@@ -375,17 +432,31 @@ class HostConnectionClient {
           (proxyHost != null && proxyHost.isNotEmpty && proxyPort != null)
               ? proxyPort
               : targetPort;
+      Socket? resolvedSocket;
+      bool cancelled = false;
       final Future<Socket> sockFuture = Socket.connect(
         connectHost,
         connectPort,
         timeout: timeout,
       ).then((Socket s) {
+        if (cancelled) {
+          try {
+            s.destroy();
+          } catch (_) {}
+          throw const SocketException('Connection attempt cancelled');
+        }
+        resolvedSocket = s;
         try {
           s.setOption(SocketOption.tcpNoDelay, true);
         } catch (_) {}
         return s;
       });
-      return ConnectionTask.fromSocket(sockFuture, () {});
+      return ConnectionTask.fromSocket(sockFuture, () {
+        cancelled = true;
+        try {
+          resolvedSocket?.destroy();
+        } catch (_) {}
+      });
     };
     final String expectedFp = _normalizeFp(expectedCertFingerprint ?? '');
     if (uri.scheme == 'wss') {
@@ -1086,14 +1157,28 @@ class HostConnectionClient {
           final decoded =
               jsonDecode(utf8.decode(dispatchPayload, allowMalformed: true));
           if (decoded is Map<String, dynamic>) {
-            if (decoded['stream_caps'] is Map) {
-              _hostStreamCaps = Map<String, dynamic>.from(
-                decoded['stream_caps'] as Map,
-              );
-            }
+            _updateHostProtocolMetadata(decoded);
             if (!_telemetryCtrl.isClosed) {
               _telemetryCtrl.add(decoded);
             }
+          }
+        } catch (_) {}
+        break;
+      case BinaryOpcode.hello:
+        try {
+          final decoded =
+              jsonDecode(utf8.decode(dispatchPayload, allowMalformed: true));
+          if (decoded is Map<String, dynamic>) {
+            _updateHostProtocolMetadata(decoded);
+          }
+        } catch (_) {}
+        break;
+      case BinaryOpcode.updateTrigger:
+        try {
+          final decoded =
+              jsonDecode(utf8.decode(dispatchPayload, allowMalformed: true));
+          if (decoded is Map<String, dynamic> && !_updateTriggerCtrl.isClosed) {
+            _updateTriggerCtrl.add(decoded);
           }
         } catch (_) {}
         break;
@@ -1179,25 +1264,24 @@ class HostConnectionClient {
     if (recvKeyCopy == null) return;
 
     final int activeGen = _connectionGeneration;
-    bool lastNonceCommitted = true;
     try {
       _frameDecryptIsolate = FrameDecryptIsolate(
         recvKey: recvKeyCopy,
-        onVerifiedNonce: (int nonceSeq) {
+        commitInboundNonce: (int nonceSeq) {
           if (_disposed ||
               activeGen != _connectionGeneration ||
               !_isVaultEstablished) {
-            return;
+            return false;
           }
-          lastNonceCommitted =
+          final bool committed =
               nonceSeq > 0 && (_crypto?.commitInboundSeq(nonceSeq) ?? false);
-          if (!lastNonceCommitted) {
+          if (!committed) {
             _recordAeadError(null);
           }
+          return committed;
         },
         onFrameReady: (DecryptedVideoFrame frame) {
-          if (!lastNonceCommitted ||
-              _disposed ||
+          if (_disposed ||
               activeGen != _connectionGeneration ||
               !_isVaultEstablished) {
             return;
@@ -1323,13 +1407,18 @@ class HostConnectionClient {
   }
 
   /// Encrypts and dispatches a canonical 12-byte wire frame over the AEAD vault.
-  bool sendEncrypted(int opcode, Uint8List plaintext, {int? seq}) {
+  bool sendEncrypted(int opcode, Uint8List plaintext, {int? seq}) =>
+      sendEncryptedWithSeq(opcode, plaintext, seq: seq) != null;
+
+  /// Encrypts and dispatches a canonical 12-byte wire frame over the AEAD vault,
+  /// returning the assigned 32-bit sequence number on success or `null` on failure.
+  int? sendEncryptedWithSeq(int opcode, Uint8List plaintext, {int? seq}) {
     if (_disposed ||
         _channel == null ||
         !_isConnected ||
         !_isVaultEstablished ||
         _crypto == null) {
-      return false;
+      return null;
     }
     try {
       final Uint8List framed = _crypto!.encryptWirePacket(
@@ -1337,12 +1426,14 @@ class HostConnectionClient {
         plaintext,
         forcedSeq: seq,
       );
+      final int assignedSeq =
+          (framed[4] << 24) | (framed[5] << 16) | (framed[6] << 8) | framed[7];
       _channel!.sink.add(framed);
-      return true;
+      return assignedSeq;
     } catch (e) {
       _setError('Encrypted transmit error: $e');
       _emitState();
-      return false;
+      return null;
     }
   }
 
@@ -1709,6 +1800,228 @@ class HostConnectionClient {
         'text': text,
       });
 
+  /// Requests the latest signed `RELEASE_MANIFEST.json` + `.sig` via the
+  /// authenticated Host Agent WSS LAN relay (`OP_UPDATE_TRIGGER` `0x11`).
+  Future<Map<String, dynamic>> fetchReleaseManifestViaRelay({
+    String? tag,
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    await ensureConnected(timeout: const Duration(seconds: 7));
+    final String reqId =
+        'upd-${DateTime.now().microsecondsSinceEpoch}-${_rnd.nextInt(9999)}';
+    final Completer<Map<String, dynamic>> completer =
+        Completer<Map<String, dynamic>>();
+    final sub = updateTriggerStream.listen(
+      (msg) {
+        if (!completer.isCompleted && (msg['req_id'] ?? '') == reqId) {
+          completer.complete(msg);
+        }
+      },
+      onDone: () {
+        if (!completer.isCompleted) {
+          completer.complete(<String, dynamic>{
+            'event': 'UPDATE_ERROR',
+            'error': 'Connection closed while awaiting OP_UPDATE_TRIGGER response.',
+          });
+        }
+      },
+    );
+    final stateSub = stateStream.listen((snap) {
+      if (!snap.isConnected && !snap.isConnecting && !completer.isCompleted) {
+        completer.complete(<String, dynamic>{
+          'event': 'UPDATE_ERROR',
+          'error': snap.errorMessage ??
+              'Connection lost while awaiting manifest relay from $hostIp:$port.',
+        });
+      }
+    });
+    try {
+      final body = <String, dynamic>{
+        'action': 'relay_manifest',
+        'req_id': reqId,
+        if (tag != null && tag.isNotEmpty) 'tag': tag,
+      };
+      final sent = sendEncrypted(
+        BinaryOpcode.updateTrigger,
+        Uint8List.fromList(utf8.encode(jsonEncode(body))),
+      );
+      if (!sent) {
+        return <String, dynamic>{
+          'event': 'UPDATE_ERROR',
+          'error': 'Unable to transmit OP_UPDATE_TRIGGER frame.',
+        };
+      }
+      return await completer.future.timeout(
+        timeout,
+        onTimeout: () => <String, dynamic>{
+          'event': 'UPDATE_ERROR',
+          'error': 'Timed out awaiting manifest relay from $hostIp:$port.',
+        },
+      );
+    } finally {
+      await sub.cancel();
+      await stateSub.cancel();
+    }
+  }
+
+  /// Updates host version, protocol version, capabilities, and skew state
+  /// from an `OP_TELEMETRY` (`0x02`) or `OP_HELLO` (`0x10`) payload.
+  @visibleForTesting
+  void updateHostProtocolMetadataForTest(Map<String, dynamic> decoded) =>
+      _updateHostProtocolMetadata(decoded);
+
+  void _updateHostProtocolMetadata(Map<String, dynamic> decoded) {
+    bool changed = false;
+    if (decoded['stream_caps'] is Map) {
+      _hostStreamCaps = Map<String, dynamic>.from(
+        decoded['stream_caps'] as Map,
+      );
+    }
+
+    final rawAppVer = (decoded['app_version'] ?? decoded['version'])?.toString().trim();
+    if (rawAppVer != null && rawAppVer.isNotEmpty && rawAppVer != _hostAppVersion) {
+      _hostAppVersion = rawAppVer;
+      changed = true;
+    }
+
+    int? parsedProto;
+    final rawProtoNum = decoded['protocol_version'];
+    if (rawProtoNum is num && rawProtoNum.isFinite) {
+      parsedProto = rawProtoNum.toInt();
+    } else if (decoded['protocol'] is String) {
+      final match = RegExp(r'(\d+)').firstMatch(decoded['protocol'] as String);
+      if (match != null) {
+        parsedProto = int.tryParse(match.group(1) ?? '');
+      }
+    }
+    if (parsedProto != null && parsedProto != _hostProtocolVersion) {
+      _hostProtocolVersion = parsedProto;
+      changed = true;
+    }
+
+    final rawMinProto = decoded['min_protocol_version'];
+    if (rawMinProto is num && rawMinProto.isFinite) {
+      final nextMin = rawMinProto.toInt();
+      if (nextMin != _hostMinProtocolVersion) {
+        _hostMinProtocolVersion = nextMin;
+        changed = true;
+      }
+    }
+
+    final rawMinClient = decoded['min_compatible_client']?.toString().trim();
+    if (rawMinClient != null && rawMinClient.isNotEmpty) {
+      if (rawMinClient != _hostMinCompatibleClient) {
+        _hostMinCompatibleClient = rawMinClient;
+        changed = true;
+      }
+    }
+
+    if (decoded['capabilities'] is List) {
+      final caps = (decoded['capabilities'] as List)
+          .map((e) => e.toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toList(growable: false);
+      if (!listEquals(caps, _hostCapabilities)) {
+        _hostCapabilities = caps;
+        changed = true;
+      }
+    }
+
+    final skew = _evaluateVersionSkew(
+      hostAppVersion: _hostAppVersion,
+      hostProtocolVersion: _hostProtocolVersion,
+      hostMinProtocolVersion: _hostMinProtocolVersion,
+      hostMinCompatibleClient: _hostMinCompatibleClient,
+    );
+    if (skew.warning != _versionSkewWarning ||
+        skew.incompatible != _isProtocolIncompatible) {
+      _versionSkewWarning = skew.warning;
+      _isProtocolIncompatible = skew.incompatible;
+      changed = true;
+    }
+
+    if (changed) {
+      _emitState();
+    }
+  }
+
+  static ({bool incompatible, String? warning}) _evaluateVersionSkew({
+    String? hostAppVersion,
+    int? hostProtocolVersion,
+    int? hostMinProtocolVersion,
+    String? hostMinCompatibleClient,
+  }) {
+    if (hostMinProtocolVersion != null &&
+        kClientProtocolVersion < hostMinProtocolVersion) {
+      return (
+        incompatible: true,
+        warning:
+            'Mobile app (protocol v$kClientProtocolVersion) is below host minimum (protocol v$hostMinProtocolVersion). Update AI NetController Mobile.',
+      );
+    }
+    if (hostProtocolVersion != null &&
+        hostProtocolVersion < kMinSupportedHostProtocolVersion) {
+      return (
+        incompatible: true,
+        warning:
+            'Host Agent (${hostAppVersion ?? 'protocol v$hostProtocolVersion'}) is too old for this app. Update the PC Host Agent.',
+      );
+    }
+    if (hostMinCompatibleClient != null &&
+        _compareSemverParts(clientAppVersion, hostMinCompatibleClient) < 0) {
+      return (
+        incompatible: true,
+        warning:
+            'Mobile app v$clientAppVersion is below host minimum v$hostMinCompatibleClient. Please update the app.',
+      );
+    }
+    if (hostAppVersion != null && hostAppVersion.isNotEmpty) {
+      final cmp = _compareSemverParts(hostAppVersion, clientAppVersion);
+      if (cmp > 0) {
+        return (
+          incompatible: false,
+          warning:
+              'Host Agent v$hostAppVersion is newer than app v$clientAppVersion. Update app for full feature parity.',
+        );
+      }
+      if (cmp < 0) {
+        return (
+          incompatible: false,
+          warning:
+              'Host Agent v$hostAppVersion is older than app v$clientAppVersion. Update Host Agent for new features.',
+        );
+      }
+    }
+    if (hostProtocolVersion != null &&
+        hostProtocolVersion != kClientProtocolVersion) {
+      return (
+        incompatible: false,
+        warning:
+            'Protocol version mismatch (host v$hostProtocolVersion vs app v$kClientProtocolVersion). Some features may degrade gracefully.',
+      );
+    }
+    return (incompatible: false, warning: null);
+  }
+
+  static int _compareSemverParts(String a, String b) {
+    List<int> parse(String s) {
+      final clean = s.trim().replaceFirst(RegExp(r'^[vV]'), '').split('-').first;
+      final parts = clean.split('.');
+      return <int>[
+        parts.isNotEmpty ? (int.tryParse(parts[0]) ?? 0) : 0,
+        parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0,
+        parts.length > 2 ? (int.tryParse(parts[2]) ?? 0) : 0,
+      ];
+    }
+
+    final pa = parse(a);
+    final pb = parse(b);
+    for (int i = 0; i < 3; i++) {
+      if (pa[i] != pb[i]) return pa[i].compareTo(pb[i]);
+    }
+    return 0;
+  }
+
   /// Discovers local Ollama / LM Studio models running on this PC via `OP_LLM_STREAM` (`0x0B`).
   Future<List<Map<String, dynamic>>> listHostRelayModels({
     Duration timeout = const Duration(seconds: 6),
@@ -1783,32 +2096,31 @@ class HostConnectionClient {
     final sub = llmTokenStream.listen(
       (chunk) {
         if (completer.isCompleted) return;
-        if (chunk.startsWith('{')) {
-          try {
-            final decoded = jsonDecode(chunk);
-            if (decoded is Map<String, dynamic>) {
-              final cid = decoded['req_id']?.toString() ?? '';
-              if (cid.isNotEmpty && cid != reqId) return;
-              if (decoded['error'] != null) {
-                completer.completeError(StateError(decoded['error'].toString()));
-                return;
-              }
-              if (decoded['token'] is String) {
-                final String tok = decoded['token'] as String;
-                if (buffer.length + tok.length <= _maxRelayResponseChars) {
-                  buffer.write(tok);
-                }
-              }
-              if (decoded['done'] == true) {
-                completer.complete(buffer.toString());
-              }
-              return;
+        final trimmed = chunk.trimLeft();
+        if (!trimmed.startsWith('{')) {
+          // Ignore unattributed legacy /api/generate raw text chunks so
+          // sendOllamaPrompt() never leaks into chatOverHostRelay().
+          return;
+        }
+        try {
+          final decoded = jsonDecode(trimmed);
+          if (decoded is! Map<String, dynamic>) return;
+          final cid = decoded['req_id']?.toString() ?? '';
+          if (cid != reqId) return;
+          if (decoded['error'] != null) {
+            completer.completeError(StateError(decoded['error'].toString()));
+            return;
+          }
+          if (decoded['token'] is String) {
+            final String tok = decoded['token'] as String;
+            if (buffer.length + tok.length <= _maxRelayResponseChars) {
+              buffer.write(tok);
             }
-          } catch (_) {}
-        }
-        if (buffer.length + chunk.length <= _maxRelayResponseChars) {
-          buffer.write(chunk);
-        }
+          }
+          if (decoded['done'] == true) {
+            completer.complete(buffer.toString());
+          }
+        } catch (_) {}
       },
       onDone: () {
         if (!completer.isCompleted) {
@@ -1901,7 +2213,8 @@ class HostConnectionClient {
   }
 
   /// Executes a shell command over the encrypted AEAD vault channel,
-  /// automatically driving interactive biometric HITL approval if requested.
+  /// automatically driving interactive biometric HITL approval if requested
+  /// and correlating responses by `commandId` (`cmd-<txSeq>`).
   Future<ShellResult> executeCommand(
     String command, {
     Duration timeout = const Duration(seconds: 45),
@@ -1910,15 +2223,26 @@ class HostConnectionClient {
       await ensureConnected(timeout: const Duration(seconds: 7));
 
       final Completer<ShellResult> completer = Completer<ShellResult>();
+      String? expectedCommandId;
+      final Set<String> activeHitlApprovalIds = <String>{};
       late final StreamSubscription<ShellResult> shellSub;
       late final StreamSubscription<Map<String, dynamic>> hitlSub;
       late final StreamSubscription<HostConnectionSnapshot> stateSub;
 
       shellSub = shellResultStream.listen(
         (res) {
-          if (!completer.isCompleted) {
-            completer.complete(res);
+          if (completer.isCompleted) return;
+          final String? resId = res.commandId?.trim();
+          if (resId != null && resId.isNotEmpty) {
+            if (expectedCommandId != null &&
+                resId != expectedCommandId &&
+                !activeHitlApprovalIds.contains(resId)) {
+              return;
+            }
+          } else if (res.command.isNotEmpty && res.command != command) {
+            return;
           }
+          completer.complete(res);
         },
         onDone: () {
           if (!completer.isCompleted) {
@@ -1932,6 +2256,10 @@ class HostConnectionClient {
         },
       );
       hitlSub = hitlChallengeStream.listen((chal) {
+        final approvalId = (chal['approval_id'] ?? '').toString().trim();
+        if (approvalId.isNotEmpty) {
+          activeHitlApprovalIds.add(approvalId);
+        }
         unawaited(respondToHitlChallenge(chal).catchError((_) => false));
       });
       stateSub = stateStream.listen((snap) {
@@ -1947,13 +2275,14 @@ class HostConnectionClient {
       });
 
       try {
-        final sent = sendEncrypted(
+        final int? txSeq = sendEncryptedWithSeq(
           BinaryOpcode.shell,
           Uint8List.fromList(utf8.encode(command)),
         );
-        if (!sent) {
+        if (txSeq == null) {
           throw StateError('Unable to transmit encrypted shell command.');
         }
+        expectedCommandId = 'cmd-$txSeq';
         return await completer.future.timeout(
           timeout,
           onTimeout: () => ShellResult(
@@ -2105,6 +2434,13 @@ class HostConnectionClient {
     _lastVideoFrame = null;
     _lastFrameSeq = 0;
     _hostStreamCaps = const <String, dynamic>{};
+    _hostAppVersion = null;
+    _hostProtocolVersion = null;
+    _hostMinProtocolVersion = null;
+    _hostMinCompatibleClient = null;
+    _hostCapabilities = const <String>[];
+    _versionSkewWarning = null;
+    _isProtocolIncompatible = false;
     _lastMonitors = const <Map<String, dynamic>>[];
     _resetFrameThroughput();
     _resetReassembler(recreate: !_disposed);
@@ -2167,6 +2503,7 @@ class HostConnectionClient {
     unawaited(_displayEnumCtrl.close());
     unawaited(_hitlRawCtrl.close());
     unawaited(_aiControlCtrl.close());
+    unawaited(_updateTriggerCtrl.close());
     unawaited(_stateCtrl.close());
   }
 }

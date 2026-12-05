@@ -314,6 +314,7 @@ void main() {
                             ramUsage: host.ramUsage,
                           ),
                           SizedBox(
+                            width: double.infinity,
                             height: 240,
                             child: ViewportStreamWidget(
                               hostIp: host.ip,

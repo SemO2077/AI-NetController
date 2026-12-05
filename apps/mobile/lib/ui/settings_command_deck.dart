@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../security/network_validators.dart';
 import '../services/app_preferences.dart';
+import '../services/app_update_service.dart';
 import '../services/history_store.dart';
 import '../services/os_integrations_manager.dart';
 import '../theme/fluid_theme.dart';
@@ -562,6 +563,10 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
                 : const SizedBox.shrink(),
           ),
           const SizedBox(height: 18),
+          _buildSectionHeader(context, 'UPDATES & RELEASE VERIFICATION'),
+          const SizedBox(height: 8),
+          _buildUpdatesCard(context, palette),
+          const SizedBox(height: 18),
           _buildSectionHeader(context, 'BACKUP & MAINTENANCE'),
           const SizedBox(height: 8),
           _buildConfigBackupCard(context, palette),
@@ -580,7 +585,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
   ) {
     final int totalCount = widget.hosts.length;
     final int onlineCount = widget.hosts.where((h) => h.isOnline).length;
-    final bool vaultLocked = _hasSecret && prefs.enableE2eVault;
+    final bool vaultLocked = _hasSecret;
 
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 11, 14, 14),
@@ -869,8 +874,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
         hub: SettingsDeckHub.security,
         icon: Icons.shield_rounded,
         title: 'Security & Vault',
-        readout:
-            '${prefs.enableE2eVault ? 'AEAD On' : 'AEAD Off'} • ${prefs.preferTls ? 'WSS' : 'WS'}',
+        readout: 'AEAD On • ${prefs.preferTls ? 'WSS' : 'WS'}',
         isModified: prefs.isModified(SettingsSection.security),
         gradientStart: palette.success,
         gradientEnd: palette.sky,
@@ -2519,14 +2523,178 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
     );
   }
 
+  Widget _buildUpdatesCard(BuildContext context, CyberPalette palette) {
+    final updateState = ref.watch(appUpdateProvider);
+    final updateNotifier = ref.read(appUpdateProvider.notifier);
+    final id = updateState.identity;
+    final isChecking = updateState.status == AppUpdateStatus.checking;
+    final isDownloading = updateState.status == AppUpdateStatus.downloading;
+    final isVerifying = updateState.status == AppUpdateStatus.verifying;
+    final isInstalling = updateState.status == AppUpdateStatus.installing;
+    final busy = isChecking || isDownloading || isVerifying || isInstalling;
+
+    final String abiLabel =
+        id.primaryAbi.isNotEmpty ? id.primaryAbi : 'universal';
+    final String signerShort = id.signingCertSha256.length >= 12
+        ? '${id.signingCertSha256.substring(0, 12)}...'
+        : (id.signingCertSha256.isEmpty ? 'debug/unverified' : id.signingCertSha256);
+
+    return Container(
+      key: const ValueKey('settings-updates-card'),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        gradient: palette.cardBevelGradient(
+          isSelected: updateState.hasUpdateAvailable,
+        ),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(
+          color: updateState.hasUpdateAvailable
+              ? palette.primary.withValues(alpha: 0.45)
+              : palette.dividerColor,
+        ),
+        boxShadow: palette.elevationShadows(
+          isSelected: updateState.hasUpdateAvailable,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(9),
+                decoration: BoxDecoration(
+                  color: palette.primary.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(
+                  Icons.system_update_rounded,
+                  color: palette.primary,
+                  size: 20,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'App Updates (Signed OTA)',
+                      style: TextStyle(
+                        color: palette.textPrimary,
+                        fontWeight: FontWeight.w800,
+                        fontSize: context.fluidFont(14),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Installed v${id.versionName} (${id.versionCode}) • $abiLabel • Signer $signerShort',
+                      style: TextStyle(
+                        color: palette.textSecondary,
+                        fontFamily: 'monospace',
+                        fontSize: context.fluidFont(10.5),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (updateState.statusMessage != null &&
+              updateState.statusMessage!.trim().isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: (updateState.status == AppUpdateStatus.error ||
+                        updateState.signerMismatch)
+                    ? palette.accent.withValues(alpha: 0.12)
+                    : palette.primary.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: (updateState.status == AppUpdateStatus.error ||
+                          updateState.signerMismatch)
+                      ? palette.accent.withValues(alpha: 0.4)
+                      : palette.primary.withValues(alpha: 0.25),
+                ),
+              ),
+              child: Text(
+                updateState.statusMessage!,
+                style: TextStyle(
+                  color: (updateState.status == AppUpdateStatus.error ||
+                          updateState.signerMismatch)
+                      ? palette.accent
+                      : palette.textPrimary,
+                  fontSize: context.fluidFont(11.5),
+                ),
+              ),
+            ),
+          ],
+          if (isDownloading || isVerifying || isInstalling) ...[
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: LinearProgressIndicator(
+                value: isDownloading && updateState.downloadProgress > 0
+                    ? updateState.downloadProgress
+                    : null,
+                minHeight: 6,
+                color: palette.primary,
+                backgroundColor: palette.dividerColor,
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                key: const ValueKey('check-updates-btn'),
+                onPressed: busy ? null : () => updateNotifier.checkForUpdates(),
+                icon: Icon(
+                  isChecking ? Icons.sync_rounded : Icons.refresh_rounded,
+                  size: 16,
+                ),
+                label: Text(isChecking ? 'Checking...' : 'Check for Updates'),
+              ),
+              if (updateState.status == AppUpdateStatus.permissionRequired)
+                FilledButton.icon(
+                  key: const ValueKey('grant-install-perm-btn'),
+                  onPressed: () => updateNotifier.openPermissionSettings(),
+                  icon: const Icon(Icons.admin_panel_settings_rounded, size: 16),
+                  label: const Text('Allow Unknown Apps'),
+                ),
+              if (updateState.hasUpdateAvailable &&
+                  !updateState.signerMismatch &&
+                  updateState.status != AppUpdateStatus.permissionRequired)
+                FilledButton.icon(
+                  key: const ValueKey('install-update-btn'),
+                  onPressed: busy ? null : () => updateNotifier.downloadAndInstall(),
+                  icon: const Icon(Icons.download_rounded, size: 16),
+                  label: Text(
+                    'Install v${updateState.latestManifest!.version}',
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildAboutTile(BuildContext context, CyberPalette palette) {
+    final versionName = ref.watch(
+      appUpdateProvider.select((u) => u.identity.versionName),
+    );
     return _buildSettingsTile(
       context,
       icon: Icons.verified_rounded,
       title: 'AI NetController Mobile',
       subtitle: 'Impeller Hardware Engine • AI-NET/3.0-SECURE Protocol',
       trailing: Text(
-        'v0.120.0-beta',
+        'v$versionName',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(
@@ -2645,15 +2813,34 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
     BuildContext context,
     AppPreferencesState prefs,
     AppPreferencesNotifier prefsNotifier,
-  ) => _buildSettingsToggleTile(
-    context,
-    switchKey: const ValueKey('e2e-vault-switch'),
-    icon: Icons.enhanced_encryption_rounded,
-    title: 'E2E AEAD Payload Vault (Mutual ECDH)',
-    subtitle:
-        'Mutual X25519 + ChaCha20-Poly1305 AEAD is active for control & video frames.',
-    value: prefs.enableE2eVault,
-    onChanged: prefsNotifier.setEnableE2eVault,
+  ) => KeyedSubtree(
+    key: const ValueKey('e2e-vault-status-tile'),
+    child: _buildSettingsTile(
+      context,
+      icon: Icons.enhanced_encryption_rounded,
+      title: 'E2E AEAD Payload Vault (Enforced)',
+      subtitle:
+          'Mutual X25519 + ChaCha20-Poly1305 AEAD is unconditionally active for control & video frames.',
+      trailing: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: context.palette.success.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: context.palette.success.withValues(alpha: 0.35),
+          ),
+        ),
+        child: Text(
+          'ACTIVE',
+          style: TextStyle(
+            color: context.palette.success,
+            fontFamily: 'monospace',
+            fontSize: 10.5,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+      ),
+    ),
   );
 
   Widget _buildPreferTlsTile(
@@ -2967,7 +3154,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
         id: 'wol-hub',
         category: 'Wake-on-LAN',
         title: 'Wake-on-LAN Hub & Tuning',
-        subtitle: 'Magic Packet dispatcher, UDP port, broadcast IP, burst, ARP',
+        subtitle: 'Magic Packet dispatcher, UDP port, broadcast IP, burst',
         keywords: const [
           'wol',
           'wake',
@@ -2975,26 +3162,26 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
           'packet',
           'udp',
           'broadcast',
-          'arp',
           'burst',
           'mac',
         ],
-        builder: (ctx, p, n, pal) => Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _buildWolSummaryJumpTile(ctx, p, pal),
-            _buildSettingsToggleTile(
-              ctx,
-              switchKey: const ValueKey('wol-garp-switch'),
-              icon: Icons.router_rounded,
-              title: 'Gratuitous ARP Cache Injection (WoL)',
-              subtitle:
-                  'Primes Wi-Fi AP ARP mapping before sending Magic Packets.',
-              value: p.wolSendGratuitousArp,
-              onChanged: n.setWolSendGratuitousArp,
-            ),
-          ],
-        ),
+        builder: (ctx, p, n, pal) => _buildWolSummaryJumpTile(ctx, p, pal),
+      ),
+      _SearchableSettingEntry(
+        id: 'app-updates',
+        category: 'Updates & Maintenance',
+        title: 'App Updates (Signed OTA)',
+        subtitle: 'Ed25519 manifest check, SHA-256 verification, in-app APK install',
+        keywords: const [
+          'update',
+          'upgrade',
+          'apk',
+          'version',
+          'ota',
+          'release',
+          'ed25519',
+        ],
+        builder: (ctx, p, n, pal) => _buildUpdatesCard(ctx, pal),
       ),
       _SearchableSettingEntry(
         id: 'history-hub',
