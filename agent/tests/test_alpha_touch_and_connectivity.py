@@ -506,7 +506,7 @@ class TestUdpDiscoveryAndConnectivity(unittest.IsolatedAsyncioTestCase):
             self.assertIs(parsed["tls"], False)
             self.assertEqual(parsed["os"], platform.system())
             self.assertEqual(parsed["version"], agent_mod.AGENT_DISCOVERY_VERSION)
-            self.assertEqual(parsed["version"], "0.120.0")
+            self.assertEqual(parsed["version"], daemon_config_mod.get_app_version())
 
             # Strict zero-secret verification
             self.assertEqual(set(parsed.keys()), {"protocol", "hostname", "ws_port", "tls", "os", "version"})
@@ -592,6 +592,7 @@ class TestUdpDiscoveryAndConnectivity(unittest.IsolatedAsyncioTestCase):
         self.assertIn(fake_ws, daemon._stream_paused_clients)
         self.assertFalse(daemon._is_client_ready_for_stream(fake_ws))
 
+        daemon.require_aead = False
         daemon._clients_need_keyframe.clear()
         daemon._clients_explicit_sync.clear()
         await daemon._process_viewport_resize(json.dumps({"stream_enabled": True}).encode("utf-8"), ws=fake_ws)
@@ -724,7 +725,7 @@ class TestUdpDiscoveryAndConnectivity(unittest.IsolatedAsyncioTestCase):
             self.assertIs(disc_json["tls"], True)
             self.assertEqual(disc_json["ws_port"], 8765)
             self.assertEqual(disc_json["version"], agent_mod.AGENT_DISCOVERY_VERSION)
-            self.assertEqual(disc_json["version"], "0.120.0")
+            self.assertEqual(disc_json["version"], daemon_config_mod.get_app_version())
 
             mock_mm = MagicMock()
             mock_mm.enumerate_monitors.return_value = [

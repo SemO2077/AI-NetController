@@ -71,6 +71,8 @@ CRITICAL_COMMANDS = {
     "shred", "wipefs", "fdisk", "parted", "useradd", "userdel", "usermod",
     "passwd", "visudo", "crontab", "systemctl", "insmod", "rmmod", "modprobe",
     "nft", "ufw",
+    "copy", "xcopy", "robocopy", "move", "ren", "mklink", "setx", "attrib",
+    "assoc", "ftype", "start", "explorer", "certreq", "expand", "subst",
 }
 
 INLINE_EXEC_INTERPRETERS = {
@@ -115,6 +117,47 @@ _RE_HORIZ_SPACE = re.compile(r"[ \t]+")
 _RE_QUOTE_CARET_STRIP = re.compile(r'["\'`^]')
 _RE_RAW_TOKEN_SPLIT = re.compile(r'[\s/\\;|&(){}<>,=:\r\n"\'`^]+')
 _RE_QUOTED_LITERALS = re.compile(r'"[^"]*"|\'[^\']*\'')
+_RE_DOUBLE_QUOTED_LITERALS = re.compile(r'"[^"]*"')
+_WIN_FORCE_KILL_SIGNAL = -9
+
+
+def _strip_shell_quoted_literals(cmd: str) -> str:
+    """
+    Strips shell quote-delimited literals before scanning for unquoted operators.
+    On Windows cmd.exe, single quotes (') are literal characters and NEVER suppress
+    redirection (>) or chaining (&, |); only double quotes (") are delimiters.
+    """
+    if IS_WINDOWS:
+        return _RE_DOUBLE_QUOTED_LITERALS.sub(" ", cmd)
+    return _RE_QUOTED_LITERALS.sub(" ", cmd)
+
+
+def _win32_terminate_process(pid: int) -> bool:
+    """Hard-terminates a Windows process using kernel32 TerminateProcess."""
+    if not IS_WINDOWS or pid <= 0:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_TERMINATE = 0x0001
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.TerminateProcess(handle, 1))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
 
 _SAFE_WIN_ENV_MAP = {
     "comspec": "cmd.exe",
@@ -238,7 +281,7 @@ class CommandASTFirewall:
 
         # Hard-block redirection to sensitive system paths BEFORE any REQUIRES_BIOMETRIC early returns
         # so evasion/no-space prefixes (e.g. `cmd/c echo x > /etc/passwd`) cannot downgrade BLOCKED.
-        unquoted_outside = _RE_QUOTED_LITERALS.sub(" ", single_line_cleaned)
+        unquoted_outside = _strip_shell_quoted_literals(single_line_cleaned)
         has_redirection = bool(_RE_REDIRECTION.search(unquoted_outside))
         if has_redirection and _RE_SENSITIVE_REDIRECT_TARGET.search(unobfuscated_scan):
             return False, "BLOCKED", single_line_cleaned, "Shell redirection to a sensitive system path is prohibited."
@@ -360,10 +403,11 @@ class CommandASTFirewall:
 
     @staticmethod
     def _build_spawn_kwargs(safe_env: Dict[str, str]) -> Dict[str, Any]:
-        """Builds isolated OS subprocess kwargs (detached process group on POSIX, no window on Windows)."""
+        """Builds isolated OS subprocess kwargs (detached process group on POSIX, no window + process group on Windows)."""
         kwargs: Dict[str, Any] = {"env": safe_env}
         if IS_WINDOWS:
-            kwargs["creationflags"] = 0x08000000
+            # CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x00000200)
+            kwargs["creationflags"] = 0x08000000 | 0x00000200
         else:
             # Start a dedicated session/process group so timeouts kill shell grandchildren too.
             kwargs["start_new_session"] = True
@@ -375,16 +419,28 @@ class CommandASTFirewall:
         if proc.returncode is not None:
             return
         if IS_WINDOWS:
+            ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", -1)
+            sigkill = getattr(signal, "SIGKILL", _WIN_FORCE_KILL_SIGNAL)
+            kill_mode = sig in (sigkill, _WIN_FORCE_KILL_SIGNAL)
+            break_mode = sig == ctrl_break and ctrl_break != -1
+
+            if break_mode:
+                try:
+                    proc.send_signal(ctrl_break)
+                    return
+                except Exception:
+                    pass
+
             try:
                 import psutil  # type: ignore
 
                 parent = psutil.Process(proc.pid)
                 children = parent.children(recursive=True)
-                kill_mode = sig == getattr(signal, "SIGKILL", signal.SIGTERM)
                 for child in children:
                     try:
                         if kill_mode:
-                            child.kill()
+                            if not _win32_terminate_process(child.pid):
+                                child.kill()
                         else:
                             child.terminate()
                     except Exception:
@@ -392,8 +448,9 @@ class CommandASTFirewall:
             except Exception as exc:
                 logger.debug("Process tree signal notice for PID %s: %s", proc.pid, exc)
             try:
-                if sig == getattr(signal, "SIGKILL", signal.SIGTERM):
-                    proc.kill()
+                if kill_mode:
+                    if not _win32_terminate_process(proc.pid):
+                        proc.kill()
                 else:
                     proc.terminate()
             except ProcessLookupError:
@@ -470,7 +527,7 @@ class CommandASTFirewall:
         proc = None
         communicate_task = None
         try:
-            unquoted_outside = _RE_QUOTED_LITERALS.sub(" ", normalized_cmd)
+            unquoted_outside = _strip_shell_quoted_literals(normalized_cmd)
             python_match = _RE_PYTHON_CMD.match(normalized_cmd)
             has_shell_meta = bool(_RE_CHAIN_OPERATORS.search(unquoted_outside) or _RE_REDIRECTION.search(unquoted_outside))
 
@@ -533,10 +590,11 @@ class CommandASTFirewall:
             done, _ = await asyncio.wait({communicate_task}, timeout=timeout_sec)
             if not done:
                 logger.warning("Process timed out (%.2fs). Commencing escalating termination sequence...", timeout_sec)
-                sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+                first_sig = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM) if IS_WINDOWS else signal.SIGINT
+                sigkill = getattr(signal, "SIGKILL", _WIN_FORCE_KILL_SIGNAL)
                 try:
                     if proc.returncode is None:
-                        CommandASTFirewall._signal_process_tree(proc, signal.SIGINT)
+                        CommandASTFirewall._signal_process_tree(proc, first_sig)
                         await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=0.5)
                 except asyncio.TimeoutError:
                     if proc.returncode is None:

@@ -145,6 +145,7 @@ if IS_WINDOWS:
     wtsapi32 = ctypes.windll.wtsapi32
 
     # Job Object Constants
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
     JobObjectExtendedLimitInformation = 9
 
@@ -207,7 +208,9 @@ class WindowsJobObjectGuard:
                 self.job_handle = kernel32.CreateJobObjectW(None, None)
                 if self.job_handle:
                     info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    info.BasicLimitInformation.LimitFlags = (
+                        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+                    )
                     kernel32.SetInformationJobObject(
                         self.job_handle,
                         JobObjectExtendedLimitInformation,
@@ -929,6 +932,17 @@ def _parse_cli_host_port(argv: List[str]) -> Tuple[Optional[str], Optional[int]]
     return bind_host, bind_port
 
 
+def _parse_cli_health_file(argv: List[str]) -> Optional[str]:
+    for idx, arg in enumerate(argv):
+        if arg == "--health-file" and idx + 1 < len(argv):
+            val = str(argv[idx + 1]).strip()
+            return val or None
+        if arg.startswith("--health-file="):
+            val = arg.split("=", 1)[1].strip()
+            return val or None
+    return None
+
+
 def main():
     import multiprocessing
     multiprocessing.freeze_support()
@@ -967,6 +981,7 @@ def main():
             sys.exit(0)
 
     bind_host, bind_port = _parse_cli_host_port(sys.argv[1:])
+    health_file = _parse_cli_health_file(sys.argv[1:])
     job_guard = WindowsJobObjectGuard()
     ws_daemon = None
     try:
@@ -989,7 +1004,10 @@ def main():
                             HostAgentDaemon = getattr(mod, "HostAgentDaemon", None)
                             break
         if HostAgentDaemon:
-            ws_daemon = HostAgentDaemon(host=bind_host, port=bind_port)
+            try:
+                ws_daemon = HostAgentDaemon(host=bind_host, port=bind_port, health_file=health_file)
+            except TypeError:
+                ws_daemon = HostAgentDaemon(host=bind_host, port=bind_port)
     except Exception as e:
         logger.warning(f"WebSocket daemon fallback notice: {e}")
 
@@ -1063,6 +1081,9 @@ def main():
         job_guard.close()
         if guard:
             guard.release()
+    exit_code = int(getattr(ws_daemon, "_exit_code", 0) or 0) if ws_daemon is not None else 0
+    if exit_code:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

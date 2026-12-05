@@ -365,6 +365,8 @@ class TestHostAgentDaemonContracts(unittest.TestCase):
             with patch.dict(os.environ, env_patch, clear=False):
                 daemon = self._make_daemon(tmp_dir)
                 try:
+                    daemon.require_hmac_auth = False
+                    daemon.require_aead = False
                     daemon.pairing_pin = "654321"
                     daemon.pin_issued_at = time.time()
                     daemon.pairing_token = "ainet_strong_secret_token_test"

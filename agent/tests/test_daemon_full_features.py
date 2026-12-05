@@ -243,7 +243,11 @@ class TestDaemonFullFeatures(unittest.IsolatedAsyncioTestCase):
 
     async def test_02_pair_pin_lockout_cswsh_origin_and_ban_unban(self):
         gui_state = agent_gui_mod.HostDaemonState(host="127.0.0.1", port=8765)
+        gui_state.require_aead = False
+        gui_state.require_hmac_auth = False
         daemon, url = await self._start_daemon(gui_state=gui_state, fake_frame=_make_fake_jpeg_bytes())
+        daemon.require_aead = False
+        daemon.require_hmac_auth = False
 
         # CSWSH origin guard checks
         self.assertFalse(daemon._is_origin_allowed("https://evil.example.com"))
@@ -405,6 +409,7 @@ class TestDaemonFullFeatures(unittest.IsolatedAsyncioTestCase):
 
         # Live WS OP_VIEWPORT_RESIZE + OP_DISPLAY_ENUM monitor switch + OP_FRAME_SYNC
         daemon, url = await self._start_daemon(fake_frame=_make_fake_jpeg_bytes())
+        daemon.require_aead = False
         mock_monitor_mgr = MagicMock()
         mock_monitor_mgr.enumerate_monitors.return_value = [
             {"index": 1, "width": 1920, "height": 1080, "left": 0, "top": 0, "label": "Display 1"},
@@ -457,8 +462,10 @@ class TestDaemonFullFeatures(unittest.IsolatedAsyncioTestCase):
         fake_user32 = MagicMock()
         fake_ctypes = SimpleNamespace(windll=SimpleNamespace(user32=fake_user32))
         gui_state = agent_gui_mod.HostDaemonState(host="127.0.0.1", port=8765)
+        gui_state.require_aead = False
 
         daemon, url = await self._start_daemon(gui_state=gui_state, fake_frame=_make_fake_jpeg_bytes())
+        daemon.require_aead = False
         daemon.screen_pipeline.last_stream_size = (1280, 720)
         daemon.screen_pipeline.last_capture_rect = (100, 50, 2560, 1440)
 
@@ -520,6 +527,7 @@ class TestDaemonFullFeatures(unittest.IsolatedAsyncioTestCase):
 
     async def test_07_ast_firewall_shell_and_hitl_gates(self):
         daemon, url = await self._start_daemon(fake_frame=_make_fake_jpeg_bytes())
+        daemon.require_aead = False
 
         # Windows backslash path must pass AstCommandInspector on Windows cleanly
         if platform.system() == "Windows":
@@ -694,6 +702,7 @@ class TestDaemonFullFeatures(unittest.IsolatedAsyncioTestCase):
         t.start()
         try:
             daemon, url = await self._start_daemon(fake_frame=_make_fake_jpeg_bytes())
+            daemon.require_aead = False
             ws = await _connect_and_auth(url, daemon.pairing_token.encode("utf-8"))
             try:
                 with patch.dict(os.environ, {"OLLAMA_HOST": f"http://127.0.0.1:{srv_port}"}):
@@ -718,6 +727,7 @@ class TestDaemonFullFeatures(unittest.IsolatedAsyncioTestCase):
 
     async def test_10_panic_kill_and_resilient_service_supervision(self):
         daemon, url = await self._start_daemon(fake_frame=_make_fake_jpeg_bytes())
+        daemon.require_aead = False
         ws = await _connect_and_auth(url, daemon.pairing_token.encode("utf-8"))
         try:
             await ws.send(json.dumps({"action": "PANIC_KILL_ALL"}))

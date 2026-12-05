@@ -16,10 +16,12 @@ AV / Smart App Control (SAC) Hardened Native Implementation:
 
 from __future__ import annotations
 
+import json
 import logging
 import ntpath
 import os
 import platform
+import secrets
 import shutil
 import socket
 import subprocess
@@ -111,11 +113,19 @@ except ImportError:
         render_node_orb_image = lambda *_a, **_kw: None  # type: ignore[assignment]
         resolve_font_families = lambda *_a, **_kw: ("Segoe UI", "Consolas")  # type: ignore[assignment]
 
+try:
+    from daemon_config import get_app_version as _get_app_version
+except ImportError:
+    try:
+        from agent.daemon_config import get_app_version as _get_app_version
+    except ImportError:
+        _get_app_version = lambda: "0.130.0"  # type: ignore[assignment]
+
 logger = logging.getLogger("AI-NetController-WindowsIntegration")
 
 APP_NAME = "AI NetController"
 APP_DESCRIPTION = "AI NetController — PC Host Agent & Desktop Control Center"
-APP_VERSION = "0.120.0"
+APP_VERSION = _get_app_version()
 APP_PUBLISHER = "AI NetController"
 MUTEX_NAME = "Global\\AI_NetController_HostAgent_Mutex"
 REG_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -878,25 +888,15 @@ def perform_full_uninstall(
             if not os.path.isdir(install_dir):
                 continue
             shutil.rmtree(install_dir, ignore_errors=True)
-            if os.path.exists(install_dir) and IS_WINDOWS and kernel32 is not None and wintypes is not None:
-                # Self-running EXE inside install_dir cannot be unlinked immediately; schedule OS cleanup on reboot.
-                MOVEFILE_DELAY_UNTIL_REBOOT = 0x00000004
-                kernel32.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
-                kernel32.MoveFileExW.restype = wintypes.BOOL
-                scheduled_ok = True
-                for root_p, dirs_p, files_p in os.walk(install_dir, topdown=False):
-                    for fn in files_p:
-                        fp = os.path.join(root_p, fn)
-                        if not kernel32.MoveFileExW(fp, None, MOVEFILE_DELAY_UNTIL_REBOOT):
-                            scheduled_ok = False
-                    for dn in dirs_p:
-                        dp = os.path.join(root_p, dn)
-                        if not kernel32.MoveFileExW(dp, None, MOVEFILE_DELAY_UNTIL_REBOOT):
-                            scheduled_ok = False
-                if not kernel32.MoveFileExW(install_dir, None, MOVEFILE_DELAY_UNTIL_REBOOT):
-                    scheduled_ok = False
-                results["removed_install_dir"] = scheduled_ok
-                results["scheduled_reboot_cleanup"] = scheduled_ok
+            if os.path.exists(install_dir):
+                # Do not call MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT): unprivileged asInvoker
+                # processes lack HKLM write access and always fail with ERROR_ACCESS_DENIED.
+                logger.warning(
+                    "Some files in '%s' remain locked by an active process and could not be deleted immediately.",
+                    install_dir,
+                )
+                results["removed_install_dir"] = False
+                results["locked_files_remaining"] = True
             else:
                 results["removed_install_dir"] = not os.path.exists(install_dir)
     except Exception:
@@ -1080,6 +1080,9 @@ def perform_full_install(
 
     _update(35, "Deploying runtime application files...")
     is_frozen = getattr(sys, "frozen", False)
+    version_dir = os.path.join(valid_dir, "versions", APP_VERSION)
+    os.makedirs(version_dir, exist_ok=True)
+    harden_windows_acl(version_dir, is_dir=True)
     if is_frozen:
         src_exe = sys.executable
         if os.path.abspath(src_exe).lower() != os.path.abspath(dest_exe).lower():
@@ -1097,36 +1100,81 @@ def perform_full_install(
             if os.path.abspath(internal_src).lower() != os.path.abspath(internal_dest).lower():
                 try:
                     if os.path.exists(internal_dest):
-                        shutil.rmtree(internal_dest, ignore_errors=True)
+                        shutil.rmtree(internal_dest)
                     shutil.copytree(internal_src, internal_dest, dirs_exist_ok=True)
                 except Exception as e:
-                    logger.debug(f"Optional _internal bundle copy notice: {e}")
+                    result["message"] = f"Failed to copy runtime bundle (_internal) to {internal_dest}: {e}"
+                    result["error"] = "COPY_ERROR"
+                    return result
+
+        # Populate A/B shim version directory (versions/<ver>/)
+        ver_exe = os.path.join(version_dir, "AI_NetController_HostAgent.exe")
+        try:
+            shutil.copy2(src_exe, ver_exe)
+            if os.path.isdir(internal_src):
+                ver_internal = os.path.join(version_dir, "_internal")
+                if os.path.exists(ver_internal):
+                    shutil.rmtree(ver_internal)
+                shutil.copytree(internal_src, ver_internal, dirs_exist_ok=True)
+        except Exception as e:
+            result["message"] = f"Failed to populate versioned A/B directory {version_dir}: {e}"
+            result["error"] = "COPY_ERROR"
+            return result
+        payload_meta = {
+            "version": APP_VERSION,
+            "entrypoint": "AI_NetController_HostAgent.exe",
+            "args": [],
+        }
     else:
         src_agent_dir = os.path.dirname(os.path.abspath(__file__))
         dest_agent_dir = os.path.join(valid_dir, "agent")
         os.makedirs(dest_agent_dir, exist_ok=True)
+        ver_agent_dir = os.path.join(version_dir, "agent")
+        os.makedirs(ver_agent_dir, exist_ok=True)
         for fname in os.listdir(src_agent_dir):
             if fname.endswith((".py", ".txt", ".spec", ".xml", ".ico", ".png")):
                 sf = os.path.join(src_agent_dir, fname)
                 df = os.path.join(dest_agent_dir, fname)
+                vf = os.path.join(ver_agent_dir, fname)
                 if os.path.isfile(sf) and os.path.abspath(sf).lower() != os.path.abspath(df).lower():
                     shutil.copy2(sf, df)
+                if os.path.isfile(sf) and os.path.abspath(sf).lower() != os.path.abspath(vf).lower():
+                    shutil.copy2(sf, vf)
 
         # Native Python windowless entrypoint (.pyw) launched via PSF-signed pythonw.exe (no .bat dropper)
         launcher_pyw = os.path.join(valid_dir, "launch_agent.pyw")
+        launcher_code = (
+            "import os, sys\n"
+            "_HERE = os.path.dirname(os.path.abspath(__file__))\n"
+            "_AGENT = os.path.join(_HERE, 'agent')\n"
+            "if _AGENT not in sys.path:\n"
+            "    sys.path.insert(0, _AGENT)\n"
+            "from agent_daemon import main\n"
+            "if __name__ == '__main__':\n"
+            "    main()\n"
+        )
         with open(launcher_pyw, "w", encoding="utf-8") as f:
-            f.write(
-                "import os, sys\n"
-                "_HERE = os.path.dirname(os.path.abspath(__file__))\n"
-                "_AGENT = os.path.join(_HERE, 'agent')\n"
-                "if _AGENT not in sys.path:\n"
-                "    sys.path.insert(0, _AGENT)\n"
-                "from agent_daemon import main\n"
-                "if __name__ == '__main__':\n"
-                "    main()\n"
-            )
+            f.write(launcher_code)
+        with open(os.path.join(version_dir, "launch_agent.pyw"), "w", encoding="utf-8") as f:
+            f.write(launcher_code)
         dest_exe = launcher_pyw
         result["installed_exe"] = dest_exe
+        payload_meta = {
+            "version": APP_VERSION,
+            "entrypoint": "launch_agent.pyw",
+            "args": [],
+        }
+
+    # Write A/B launcher shim metadata (versions/<ver>/payload.json & current.json)
+    for meta_name, meta_obj in (
+        (os.path.join(version_dir, "payload.json"), payload_meta),
+        (os.path.join(valid_dir, "current.json"), {"version": APP_VERSION}),
+    ):
+        tmp_meta = f"{meta_name}.tmp.{secrets.token_hex(4)}"
+        with open(tmp_meta, "w", encoding="utf-8") as mf:
+            json.dump(meta_obj, mf, indent=2)
+            mf.write("\n")
+        os.replace(tmp_meta, meta_name)
 
     _update(55, "Deploying Cyber branding icons...")
     dest_ico = os.path.join(valid_dir, "icon.ico")

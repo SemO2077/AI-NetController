@@ -1238,7 +1238,22 @@ def collect_host_health_snapshot() -> Dict[str, Any]:
         return snap
 
     try:
-        cpu_pct = float(psutil.cpu_percent(interval=0.1))
+        # Prime both system-wide and per-process CPU counters across one 100ms window
+        psutil.cpu_percent(interval=None)
+        primed_procs: List[Any] = []
+        for proc in psutil.process_iter(["pid", "name", "memory_percent"]):
+            try:
+                info = proc.info
+                name = str(info.get("name") or "")
+                if not name or name.lower() in ("system idle process", "idle"):
+                    continue
+                proc.cpu_percent(interval=None)
+                primed_procs.append((proc, int(info.get("pid") or 0), name[:64], float(info.get("memory_percent") or 0.0)))
+            except Exception:
+                continue
+
+        time.sleep(0.1)
+        cpu_pct = float(psutil.cpu_percent(interval=None))
         vm = psutil.virtual_memory()
         disk_root = os.path.abspath(os.sep)
         du = psutil.disk_usage(disk_root)
@@ -1274,17 +1289,14 @@ def collect_host_health_snapshot() -> Dict[str, Any]:
             snap["anomalies"].append(f"Low disk space ({round(du.percent, 1)}% used, {round(du.free / (1024 ** 3), 1)} GB free)")
 
         procs: List[Dict[str, Any]] = []
-        for proc in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]):
+        for proc, pid, name, mem_pct in primed_procs:
             try:
-                info = proc.info
-                name = str(info.get("name") or "")
-                if not name or name.lower() in ("system idle process", "idle"):
-                    continue
+                p_cpu = float(proc.cpu_percent(interval=None) or 0.0)
                 procs.append({
-                    "pid": int(info.get("pid") or 0),
-                    "name": name[:64],
-                    "cpu_percent": round(float(info.get("cpu_percent") or 0.0), 1),
-                    "memory_percent": round(float(info.get("memory_percent") or 0.0), 1),
+                    "pid": pid,
+                    "name": name,
+                    "cpu_percent": round(p_cpu, 1),
+                    "memory_percent": round(mem_pct, 1),
                 })
             except Exception:
                 continue

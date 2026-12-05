@@ -15,6 +15,7 @@ packages, zero child processes):
     keyframe starts with `00 00 00 01 <SPS> 00 00 00 01 <PPS> ... <IDR>`.
 """
 
+from collections import deque
 import ctypes
 import logging
 import os
@@ -261,6 +262,8 @@ if _IS_WINDOWS:
             ("wReserved2", _wintypes.WORD),
             ("wReserved3", _wintypes.WORD),
             ("val", ctypes.c_uint64),
+            # 64-bit Windows PROPVARIANT is 24 bytes (8B header + 16B union).
+            *([("pad", ctypes.c_uint64)] if ctypes.sizeof(ctypes.c_void_p) == 8 else []),
         ]
 
     _MFT_CATEGORY_VIDEO_ENCODER = _GUID.from_str("f79eac7d-e545-4387-bdee-d647d7bde42a")
@@ -357,6 +360,8 @@ class MediaFoundationH264Encoder:
         self._force_kf_supported: Optional[bool] = None
         self._pending_force_kf: bool = False
         self._frame_index: int = 0
+        self._pending_outputs: deque = deque(maxlen=8)
+        self._com_tls = threading.local()
 
         # VideoProcessorMFT for ~2.4ms SIMD ARGB32 -> NV12 + scaling
         self._vp_mft: Optional[ctypes.c_void_p] = None
@@ -427,11 +432,24 @@ class MediaFoundationH264Encoder:
             self._ole32 = ole32
             self._mfplat = mfplat
             self._mf_started = True
+            self._com_tls.initialized = True
             return True
         except Exception as exc:
             self.last_error = f"Media Foundation load failed: {exc}"
             return False
 
+    def _ensure_thread_com_init(self) -> None:
+        """Ensures COM is initialized on the calling worker thread before touching MF/COM objects."""
+        if not _IS_WINDOWS or self._ole32 is None:
+            return
+        if getattr(self._com_tls, "initialized", False):
+            return
+        try:
+            hr_co = self._ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+            if hr_co in (0, 1) or (hr_co & 0xFFFFFFFF) == RPC_E_CHANGED_MODE:
+                self._com_tls.initialized = True
+        except Exception as exc:
+            logger.debug("Worker thread CoInitializeEx notice: %s", exc)
     def _create_h264_output_type(self) -> ctypes.c_void_p:
         mt = ctypes.c_void_p()
         self._mfplat.MFCreateMediaType(ctypes.byref(mt))
@@ -665,6 +683,7 @@ class MediaFoundationH264Encoder:
         self._release_vp_locked()
         self.sps = None
         self.pps = None
+        self._pending_outputs.clear()
 
     def _release_vp_locked(self) -> None:
         _com_release(self._vp_in_buf)
@@ -680,7 +699,14 @@ class MediaFoundationH264Encoder:
         self._vp_src_dims = (0, 0)
 
     def _ensure_video_processor_locked(self, src_w: int, src_h: int) -> bool:
-        if self._vp_mft is not None and self._vp_src_dims == (src_w, src_h):
+        if (
+            self._vp_mft is not None
+            and self._vp_src_dims == (src_w, src_h)
+            and self._vp_in_sample is not None
+            and getattr(self._vp_in_sample, "value", None)
+            and self._vp_out_sample is not None
+            and getattr(self._vp_out_sample, "value", None)
+        ):
             return True
         self._release_vp_locked()
         try:
@@ -774,6 +800,7 @@ class MediaFoundationH264Encoder:
         bitrate_bps: Optional[int] = None,
     ) -> bool:
         with self._lock:
+            self._ensure_thread_com_init()
             new_w = max(160, min(4096, int(width) & ~1))
             new_h = max(90, min(2160, int(height) & ~1))
             new_fps = max(5, min(120, int(fps))) if fps is not None else self.fps
@@ -790,6 +817,7 @@ class MediaFoundationH264Encoder:
 
     def set_bitrate(self, bitrate_bps: int) -> bool:
         with self._lock:
+            self._ensure_thread_com_init()
             clamped = max(500_000, min(50_000_000, int(bitrate_bps)))
             self.bitrate_bps = clamped
             if not self.available or self._codec_api is None:
@@ -831,7 +859,13 @@ class MediaFoundationH264Encoder:
 
     def _convert_bgra_to_nv12_sample_locked(self, bgra: Any, pts_100ns: int, dur_100ns: int) -> Optional[ctypes.c_void_p]:
         """Produces an IMFSample containing NV12 bytes ready for the H.264 MFT."""
+        if not hasattr(bgra, "ndim") or bgra.ndim != 3 or int(bgra.shape[2]) != 4:
+            raise ValueError(f"Expected 4-channel (H, W, 4) BGRA frame, got shape {getattr(bgra, 'shape', None)}")
         src_h, src_w = int(bgra.shape[0]), int(bgra.shape[1])
+        if src_h <= 0 or src_w <= 0:
+            raise ValueError(f"Invalid BGRA dimensions: {src_w}x{src_h}")
+        if np is not None and getattr(bgra, "dtype", None) != np.uint8:
+            bgra = np.ascontiguousarray(bgra, dtype=np.uint8)
         src_c = bgra if bgra.flags.c_contiguous else np.ascontiguousarray(bgra)
 
         # Fast path: CLSID_VideoProcessorMFT (~2.4ms @ 1080p, handles arbitrary src->dst scaling too)
@@ -869,11 +903,13 @@ class MediaFoundationH264Encoder:
                     ctypes.byref(odb),
                     ctypes.byref(st),
                 )
-                if hr_pi == 0 and hr_po == 0:
+                if hr_pi == 0 and hr_po == 0 and self._vp_out_sample is not None and self._vp_out_sample.value:
                     _com_vcall(self._vp_out_sample, 36, ctypes.c_long, [ctypes.c_int64], pts_100ns)
                     _com_vcall(self._vp_out_sample, 38, ctypes.c_long, [ctypes.c_int64], dur_100ns)
                     _com_vcall(self._vp_out_sample, 1, ctypes.c_ulong, [])  # AddRef
-                    return self._vp_out_sample
+                    # Return a fresh c_void_p copy so _com_release(samp) zeroes only the
+                    # temporary wrapper and never wipes self._vp_out_sample.value.
+                    return ctypes.c_void_p(self._vp_out_sample.value)
 
         # Numpy fallback (requires matching dims or center/stride slice)
         if src_w != self.width or src_h != self.height:
@@ -1029,6 +1065,8 @@ class MediaFoundationH264Encoder:
                 _com_vcall(ev, 33, ctypes.c_long, [ctypes.POINTER(_wintypes.DWORD)], ctypes.byref(et))
                 _com_release(ev)
                 return int(et.value)
+            if (hr & 0xFFFFFFFF) != MF_E_NO_EVENTS_AVAILABLE:
+                break
             time.sleep(0.0005)
         return None
 
@@ -1045,6 +1083,7 @@ class MediaFoundationH264Encoder:
         with self._lock:
             if not self.available or self._mft is None or bgra is None or np is None:
                 return None
+            self._ensure_thread_com_init()
 
             dur_100ns = max(1, int(round(10_000_000 / self.fps)))
             if timestamp_us is not None:
@@ -1052,23 +1091,35 @@ class MediaFoundationH264Encoder:
             else:
                 pts_100ns = self._frame_index * dur_100ns
 
-            samp = self._convert_bgra_to_nv12_sample_locked(bgra, pts_100ns, dur_100ns)
+            try:
+                samp = self._convert_bgra_to_nv12_sample_locked(bgra, pts_100ns, dur_100ns)
+            except ValueError as exc:
+                self.last_error = str(exc)
+                return None
             if samp is None:
                 return None
 
             try:
                 if self._is_async:
-                    # Wait for an input credit (draining any pending stale output)
+                    # Wait for an input credit while preserving any pending outputs in FIFO order
                     wait_deadline = time.perf_counter() + 0.25
                     while self._need_input_credits <= 0 and time.perf_counter() < wait_deadline:
                         et = self._poll_async_event_locked(timeout_sec=0.05)
                         if et == ME_TRANSFORM_NEED_INPUT:
                             self._need_input_credits += 1
                         elif et == ME_TRANSFORM_HAVE_OUTPUT:
-                            _ = self._pull_mft_output_locked()
+                            pulled = self._pull_mft_output_locked()
+                            if pulled:
+                                self._pending_outputs.append(pulled)
                         elif et is None:
                             break
                     if self._need_input_credits <= 0:
+                        if self._pending_outputs:
+                            raw_delayed = self._pending_outputs.popleft()
+                            norm_d, is_kf_d, sps_d, pps_d = normalize_h264_access_unit(raw_delayed, self.sps, self.pps)
+                            self.sps = sps_d
+                            self.pps = pps_d
+                            return norm_d, is_kf_d
                         return None
 
                 if force_keyframe or self._pending_force_kf or self._frame_index == 0:
@@ -1109,13 +1160,26 @@ class MediaFoundationH264Encoder:
             else:
                 raw_out = self._pull_mft_output_locked()
 
-            if not raw_out:
+            if raw_out:
+                self._pending_outputs.append(raw_out)
+
+            if not self._pending_outputs:
                 return None
 
-            norm, is_kf, sps, pps = normalize_h264_access_unit(raw_out, self.sps, self.pps)
-            self.sps = sps
-            self.pps = pps
-            return norm, is_kf
+            out_chunks: List[bytes] = []
+            any_kf = False
+            while self._pending_outputs:
+                au_raw = self._pending_outputs.popleft()
+                norm, is_kf, sps, pps = normalize_h264_access_unit(au_raw, self.sps, self.pps)
+                self.sps = sps
+                self.pps = pps
+                if norm:
+                    out_chunks.append(norm)
+                if is_kf:
+                    any_kf = True
+            if not out_chunks:
+                return None
+            return b"".join(out_chunks), any_kf
 
     def close(self) -> None:
         with self._lock:

@@ -254,6 +254,10 @@ class TestAndroidAppConnectionAndControl(unittest.IsolatedAsyncioTestCase):
 
     async def test_04_json_pairing_with_pin_and_token(self):
         """Verifies JSON PAIR and AUTH actions using PIN and persistent pairing token."""
+        self.gui_state.require_hmac_auth = False
+        self.gui_state.require_aead = False
+        self.daemon.require_hmac_auth = False
+        self.daemon.require_aead = False
         uri = f"ws://127.0.0.1:{self.port}"
         # 1. Test pairing using 6-digit PIN
         async with websockets.connect(uri) as ws:
@@ -277,6 +281,10 @@ class TestAndroidAppConnectionAndControl(unittest.IsolatedAsyncioTestCase):
 
     async def test_05_dual_protocol_handshake_race_free(self):
         """Verifies client sending both JSON AUTH and binary OP_AUTH does not trigger false auto-ban."""
+        self.gui_state.require_hmac_auth = False
+        self.gui_state.require_aead = False
+        self.daemon.require_hmac_auth = False
+        self.daemon.require_aead = False
         uri = f"ws://127.0.0.1:{self.port}"
         # Case A: JSON arrives first, then binary OP_AUTH
         async with websockets.connect(uri) as ws:

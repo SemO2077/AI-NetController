@@ -103,6 +103,7 @@ CyberColors = _LiveThemeProxy(get_liquid_palette("light", "violet"))
 try:
     from daemon_config import (
         build_pairing_uri,
+        get_app_version,
         load_config,
         regenerate_pin,
         rotate_token,
@@ -112,6 +113,7 @@ except (ImportError, ModuleNotFoundError):
     try:
         from agent.daemon_config import (
             build_pairing_uri,
+            get_app_version,
             load_config,
             regenerate_pin,
             rotate_token,
@@ -123,6 +125,7 @@ except (ImportError, ModuleNotFoundError):
         rotate_token = None
         regenerate_pin = None
         build_pairing_uri = None
+        get_app_version = lambda: "0.130.0"  # type: ignore[assignment]
 
 try:
     from icon_assets import apply_window_icon
@@ -154,7 +157,7 @@ except (ImportError, ModuleNotFoundError):
             show_uninstall_dialog,
         )
     except (ImportError, ModuleNotFoundError):
-        APP_VERSION = "0.120.0"
+        APP_VERSION = get_app_version()
         create_desktop_shortcut = None
         create_native_shortcut = None
         is_autostart_enabled = None
@@ -239,8 +242,8 @@ class HostDaemonState:
         self.ui_accent = raw_accent if raw_accent in LIQUID_ACCENT_PRESETS else "violet"
 
         # Hardened transport & auth policy flags
-        self.require_hmac_auth = bool(self.config.get("require_hmac_auth", False))
-        self.require_aead = bool(self.config.get("require_aead", False))
+        self.require_hmac_auth = bool(self.config.get("require_hmac_auth", True))
+        self.require_aead = bool(self.config.get("require_aead", True))
         self.require_tls = bool(self.config.get("require_tls", False))
         self.local_hitl_prompt = bool(self.config.get("local_hitl_prompt", True))
         self.tls_enabled = bool(self.require_tls)
@@ -1233,6 +1236,39 @@ class HostDaemonDesktopGUI:
             "_clip_clear_after_id",
         ):
             self._cancel_after_attr(attr)
+        self._release_tk_refs()
+
+    def _release_tk_refs(self) -> None:
+        """Drop Tkinter Variable/PhotoImage refs on the Tcl thread to avoid cross-thread Tcl_AsyncDelete."""
+        for ref_attr in (
+            "_backdrop_photo",
+            "_qr_photo",
+            "_root_icon_ref",
+            "_wizard_qr_photo",
+            "var_profile",
+            "var_view_only",
+            "var_hitl",
+            "var_clipboard",
+            "var_autolock",
+            "var_autoban",
+            "var_geofence",
+            "var_mdns",
+            "var_autostart",
+            "var_start_minimized",
+            "var_close_to_tray",
+            "var_file_transfer",
+            "var_audio_control",
+            "var_ollama_bridge",
+            "var_hmac_auth",
+            "var_aead",
+            "var_tls",
+        ):
+            if hasattr(self, ref_attr):
+                setattr(self, ref_attr, None)
+        if hasattr(self, "_orb_frames") and isinstance(self._orb_frames, list):
+            self._orb_frames.clear()
+        if hasattr(self, "_backdrop_cache") and isinstance(self._backdrop_cache, dict):
+            self._backdrop_cache.clear()
 
     def _sync_stage_scrollregion(self) -> None:
         self._scroll_sync_after_id = None
@@ -3615,6 +3651,7 @@ class HostDaemonDesktopGUI:
             "_clip_clear_after_id",
         ):
             self._cancel_after_attr(attr)
+        self._release_tk_refs()
         if callable(self.on_stop_daemon):
             try:
                 self.on_stop_daemon()
