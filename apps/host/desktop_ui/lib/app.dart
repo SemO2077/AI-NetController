@@ -1,0 +1,521 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import 'controller/host_controller.dart';
+import 'models/models.dart';
+import 'screens/pairing_screen.dart';
+import 'screens/security_screen.dart';
+import 'screens/settings_screen.dart';
+import 'screens/telemetry_screen.dart';
+import 'screens/updates_screen.dart';
+import 'theme/cyber_glass_theme.dart';
+import 'widgets/glass_card.dart';
+import 'widgets/hitl_approval_dialog.dart';
+
+/// Root Flutter widget for the AI NetController Windows control panel.
+class HostControlApp extends StatelessWidget {
+  const HostControlApp({
+    super.key,
+    required this.controller,
+    this.clock,
+  });
+
+  final HostController controller;
+  final DateTime Function()? clock;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (context, _) {
+        final palette = controller.palette;
+        return MaterialApp(
+          title: 'AI NetController Host',
+          debugShowCheckedModeBanner: false,
+          theme: buildCyberGlassTheme(palette),
+          home: HostShellScreen(controller: controller, clock: clock),
+        );
+      },
+    );
+  }
+}
+
+class HostShellScreen extends StatefulWidget {
+  const HostShellScreen({
+    super.key,
+    required this.controller,
+    this.clock,
+  });
+
+  final HostController controller;
+  final DateTime Function()? clock;
+
+  @override
+  State<HostShellScreen> createState() => _HostShellScreenState();
+}
+
+class _HostShellScreenState extends State<HostShellScreen> {
+  int _selectedIndex = 0;
+  bool _hitlModalOpen = false;
+  final Set<String> _promptedApprovalIds = <String>{};
+  String? _lastShownToast;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onControllerChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onControllerChanged());
+  }
+
+  @override
+  void didUpdateWidget(covariant HostShellScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    _maybePresentHitlDialog();
+    _maybeShowActionToast();
+  }
+
+  void _maybeShowActionToast() {
+    final msg = widget.controller.actionMessage;
+    if (msg == null || msg == _lastShownToast) return;
+    _lastShownToast = msg;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    final palette = CyberPalette.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(msg),
+        backgroundColor: widget.controller.actionIsError
+            ? palette.accent
+            : palette.surfaceElevated,
+      ),
+    );
+  }
+
+  void _maybePresentHitlDialog() {
+    if (_hitlModalOpen) return;
+    final pending = widget.controller.pendingApprovals;
+    if (pending.isEmpty) return;
+
+    PendingApproval? next;
+    for (final item in pending) {
+      if (!_promptedApprovalIds.contains(item.approvalId)) {
+        next = item;
+        break;
+      }
+    }
+    if (next == null) return;
+
+    _hitlModalOpen = true;
+    _promptedApprovalIds.add(next.approvalId);
+    final approval = next;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) {
+        _hitlModalOpen = false;
+        return;
+      }
+      try {
+        final approved = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => HitlApprovalDialog(
+            approval: approval,
+            clock: widget.clock,
+          ),
+        );
+        if (mounted) {
+          await widget.controller.resolveApproval(
+            approval.approvalId,
+            approved: approved == true,
+          );
+        }
+      } finally {
+        _hitlModalOpen = false;
+        if (mounted) {
+          _maybePresentHitlDialog();
+        }
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final palette = CyberPalette.of(context);
+    final pendingCount = controller.pendingApprovals.length;
+    final hasUpdate = controller.updateStatus?.updateAvailable ?? false;
+
+    final screens = <Widget>[
+      TelemetryScreen(controller: controller),
+      PairingScreen(controller: controller),
+      SecurityScreen(controller: controller),
+      UpdatesScreen(controller: controller),
+      SettingsScreen(controller: controller),
+    ];
+
+    return Scaffold(
+      body: DecoratedBox(
+        decoration: BoxDecoration(gradient: palette.backgroundGradient),
+        child: Row(
+          children: <Widget>[
+            _NavRailPanel(
+              selectedIndex: _selectedIndex,
+              pendingHitlCount: pendingCount,
+              hasUpdateBadge: hasUpdate || controller.showRollbackBanner,
+              connected: controller.connected,
+              onSelect: (index) => setState(() => _selectedIndex = index),
+            ),
+            VerticalDivider(width: 1, thickness: 1, color: palette.dividerColor),
+            Expanded(
+              child: Column(
+                children: <Widget>[
+                  _TopControlBar(
+                    controller: controller,
+                    screenTitle: const <String>[
+                      'Live Telemetry',
+                      'QR Pairing',
+                      'Security & HITL',
+                      'Updates',
+                      'Settings',
+                    ][_selectedIndex],
+                  ),
+                  if (controller.connectionError != null)
+                    _ConnectionErrorStrip(
+                      message: controller.connectionError!,
+                      onRetry: () => unawaited(controller.refreshAll()),
+                    ),
+                  Expanded(
+                    child: IndexedStack(
+                      index: _selectedIndex,
+                      children: screens,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _NavRailPanel extends StatelessWidget {
+  const _NavRailPanel({
+    required this.selectedIndex,
+    required this.pendingHitlCount,
+    required this.hasUpdateBadge,
+    required this.connected,
+    required this.onSelect,
+  });
+
+  final int selectedIndex;
+  final int pendingHitlCount;
+  final bool hasUpdateBadge;
+  final bool connected;
+  final ValueChanged<int> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CyberPalette.of(context);
+    return Container(
+      width: 184,
+      color: palette.surface.withValues(alpha: palette.isDaylight ? 0.82 : 0.72),
+      child: Column(
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 18, 16, 14),
+            child: Row(
+              children: <Widget>[
+                Container(
+                  width: 30,
+                  height: 30,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: <Color>[palette.primary, palette.secondary],
+                    ),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Icon(
+                    Icons.hub_outlined,
+                    size: 18,
+                    color: palette.onPrimary,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        'AI NetHost',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      Text(
+                        connected ? 'API Connected' : 'API Offline',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: connected ? palette.success : palette.accent,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: palette.dividerColor),
+          const SizedBox(height: 10),
+          _NavItem(
+            key: const Key('nav_telemetry'),
+            icon: Icons.speed,
+            label: 'Telemetry',
+            selected: selectedIndex == 0,
+            onTap: () => onSelect(0),
+          ),
+          _NavItem(
+            key: const Key('nav_pairing'),
+            icon: Icons.qr_code_2,
+            label: 'QR Pairing',
+            selected: selectedIndex == 1,
+            onTap: () => onSelect(1),
+          ),
+          _NavItem(
+            key: const Key('nav_security'),
+            icon: Icons.shield_outlined,
+            label: 'Security',
+            badgeCount: pendingHitlCount,
+            badgeColor: palette.accent,
+            selected: selectedIndex == 2,
+            onTap: () => onSelect(2),
+          ),
+          _NavItem(
+            key: const Key('nav_updates'),
+            icon: Icons.system_update_alt,
+            label: 'Updates',
+            showDot: hasUpdateBadge,
+            badgeColor: palette.warning,
+            selected: selectedIndex == 3,
+            onTap: () => onSelect(3),
+          ),
+          _NavItem(
+            key: const Key('nav_settings'),
+            icon: Icons.tune,
+            label: 'Settings',
+            selected: selectedIndex == 4,
+            onTap: () => onSelect(4),
+          ),
+          const Spacer(),
+          Padding(
+            padding: const EdgeInsets.all(14),
+            child: Text(
+              'Tray-Free Control Panel',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: palette.textTertiary,
+                    fontSize: 11,
+                  ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _NavItem extends StatelessWidget {
+  const _NavItem({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.badgeCount = 0,
+    this.showDot = false,
+    this.badgeColor,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  final int badgeCount;
+  final bool showDot;
+  final Color? badgeColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CyberPalette.of(context);
+    final fg = selected ? palette.primary : palette.textSecondary;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+      child: Material(
+        color: selected
+            ? palette.primary.withValues(alpha: 0.14)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(10),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: selected
+                    ? palette.primary.withValues(alpha: 0.45)
+                    : Colors.transparent,
+              ),
+            ),
+            child: Row(
+              children: <Widget>[
+                Icon(icon, size: 18, color: fg),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected ? palette.textPrimary : palette.textSecondary,
+                    ),
+                  ),
+                ),
+                if (badgeCount > 0)
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: badgeColor ?? palette.accent,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '$badgeCount',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: CyberPalette.contrastInkFor(
+                          badgeColor ?? palette.accent,
+                        ),
+                      ),
+                    ),
+                  )
+                else if (showDot)
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: badgeColor ?? palette.warning,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TopControlBar extends StatelessWidget {
+  const _TopControlBar({
+    required this.controller,
+    required this.screenTitle,
+  });
+
+  final HostController controller;
+  final String screenTitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CyberPalette.of(context);
+    final d = controller.daemon;
+
+    return Container(
+      height: 54,
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      decoration: BoxDecoration(
+        color: palette.surface.withValues(alpha: palette.isDaylight ? 0.78 : 0.65),
+        border: Border(bottom: BorderSide(color: palette.dividerColor)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Text(
+            screenTitle,
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          const Spacer(),
+          StatusPill(
+            label: d.securityProfile.label.toUpperCase(),
+            color: palette.primary,
+            icon: Icons.security,
+          ),
+          const SizedBox(width: 10),
+          IconButton(
+            tooltip: 'Refresh from daemon API',
+            onPressed: () => unawaited(controller.refreshAll()),
+            icon: Icon(Icons.refresh, size: 19, color: palette.textSecondary),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ConnectionErrorStrip extends StatelessWidget {
+  const _ConnectionErrorStrip({
+    required this.message,
+    required this.onRetry,
+  });
+
+  final String message;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CyberPalette.of(context);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+      color: palette.accent.withValues(alpha: 0.16),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.error_outline, size: 16, color: palette.accent),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: palette.textPrimary,
+                  ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          TextButton(
+            onPressed: onRetry,
+            child: const Text('Retry'),
+          ),
+        ],
+      ),
+    );
+  }
+}
