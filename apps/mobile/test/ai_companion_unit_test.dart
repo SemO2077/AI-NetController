@@ -78,7 +78,7 @@ void main() {
         updatedAtMs: 1700000000000,
       );
 
-      final roundTripped = HostAiMemory.fromMap(mem.toMap());
+      final roundTripped = HostAiMemory.fromJson(mem.toMap());
       expect(roundTripped.defaults['browser']?.id, equals('zen'));
       expect(roundTripped.defaults['browser']?.name, equals('Zen Browser'));
       expect(roundTripped.facts, contains('Primary workstation in studio'));

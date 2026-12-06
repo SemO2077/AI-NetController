@@ -1,73 +1,26 @@
 /// Immutable data models & built-in multi-provider catalog for the Flutter AI Companion.
+///
+/// Shared AI enums, descriptors, tool-call parser, [AppCandidate], and [HostAiMemory]
+/// are re-exported from `package:ainet_core/ai.dart`. Mobile-specific models
+/// ([AiModelOption] with host-relay fields, [AiChatMessage] with UI cards, routines,
+/// and groups) remain here.
 library;
 
-enum AiProviderId {
-  gemini,
-  openai,
-  anthropic,
-  openrouter,
-  groq,
-  huggingface,
-  deepseek,
-  ollama,
-  lmstudio,
-  llamacpp,
-  hostRelay,
-  custom,
-}
+import 'package:ainet_core/ai.dart';
 
-extension AiProviderIdExt on AiProviderId {
-  String get wireKey => switch (this) {
-        AiProviderId.gemini => 'gemini',
-        AiProviderId.openai => 'openai',
-        AiProviderId.anthropic => 'anthropic',
-        AiProviderId.openrouter => 'openrouter',
-        AiProviderId.groq => 'groq',
-        AiProviderId.huggingface => 'huggingface',
-        AiProviderId.deepseek => 'deepseek',
-        AiProviderId.ollama => 'ollama',
-        AiProviderId.lmstudio => 'lmstudio',
-        AiProviderId.llamacpp => 'llamacpp',
-        AiProviderId.hostRelay => 'host_relay',
-        AiProviderId.custom => 'custom',
-      };
-
-  bool get isSelfHosted =>
-      this == AiProviderId.ollama ||
-      this == AiProviderId.lmstudio ||
-      this == AiProviderId.llamacpp ||
-      this == AiProviderId.hostRelay;
-
-  bool get requiresApiKey => !isSelfHosted && this != AiProviderId.custom;
-
-  static AiProviderId fromKey(String raw) {
-    final k = raw.trim().toLowerCase();
-    for (final v in AiProviderId.values) {
-      if (v.wireKey == k) return v;
-    }
-    return AiProviderId.custom;
-  }
-}
+export 'package:ainet_core/ai.dart'
+    show
+        AiActionTag,
+        AiProviderDescriptor,
+        AiProviderId,
+        AiProviderIdExt,
+        AiToolCall,
+        AppCandidate,
+        AutonomyMode,
+        HostAiMemory,
+        ToolCallParser;
 
 enum TargetScopeMode { single, selected, all, group }
-
-enum AutonomyMode { askAlways, smartAuto, fullAuto }
-
-class AiProviderDescriptor {
-  final AiProviderId id;
-  final String name;
-  final String category; // cloud_byok | open_source_free | self_hosted
-  final String defaultEndpoint;
-  final String docsHint;
-
-  const AiProviderDescriptor({
-    required this.id,
-    required this.name,
-    required this.category,
-    required this.defaultEndpoint,
-    required this.docsHint,
-  });
-}
 
 class AiModelOption {
   final String id;
@@ -135,21 +88,8 @@ class AiModelOption {
   }
 }
 
-class AppCandidate {
-  final String id;
-  final String name;
-  final String category;
-  final String executable;
-  final String source;
-
-  const AppCandidate({
-    required this.id,
-    required this.name,
-    this.category = 'utility',
-    this.executable = '',
-    this.source = '',
-  });
-
+/// Hive-compatible serialization helpers matching legacy mobile storage keys.
+extension AppCandidateMobileExt on AppCandidate {
   Map<String, dynamic> toMap() => <String, dynamic>{
         'id': id,
         'name': name,
@@ -157,92 +97,17 @@ class AppCandidate {
         'executable': executable,
         if (source.isNotEmpty) 'source': source,
       };
-
-  factory AppCandidate.fromMap(Map<dynamic, dynamic> raw) {
-    return AppCandidate(
-      id: (raw['id'] ?? '').toString(),
-      name: (raw['name'] ?? raw['id'] ?? 'App').toString(),
-      category: (raw['category'] ?? 'utility').toString(),
-      executable: (raw['executable'] ?? '').toString(),
-      source: (raw['source'] ?? '').toString(),
-    );
-  }
 }
 
-class HostAiMemory {
-  final Map<String, AppCandidate> defaults;
-  final List<String> facts;
-  final List<String> session;
-  final List<AppCandidate> discoveredApps;
-  final int updatedAtMs;
-
-  const HostAiMemory({
-    this.defaults = const <String, AppCandidate>{},
-    this.facts = const <String>[],
-    this.session = const <String>[],
-    this.discoveredApps = const <AppCandidate>[],
-    this.updatedAtMs = 0,
-  });
-
-  HostAiMemory copyWith({
-    Map<String, AppCandidate>? defaults,
-    List<String>? facts,
-    List<String>? session,
-    List<AppCandidate>? discoveredApps,
-    int? updatedAtMs,
-  }) =>
-      HostAiMemory(
-        defaults: defaults ?? this.defaults,
-        facts: facts ?? this.facts,
-        session: session ?? this.session,
-        discoveredApps: discoveredApps ?? this.discoveredApps,
-        updatedAtMs: updatedAtMs ?? this.updatedAtMs,
-      );
-
+extension HostAiMemoryMobileExt on HostAiMemory {
   Map<String, dynamic> toMap() => <String, dynamic>{
         'defaults': defaults.map((k, v) => MapEntry(k, v.toMap())),
         'facts': facts,
         'session': session,
-        'discoveredApps': discoveredApps.map((a) => a.toMap()).toList(growable: false),
+        'discoveredApps':
+            discoveredApps.map((a) => a.toMap()).toList(growable: false),
         'updatedAtMs': updatedAtMs,
       };
-
-  factory HostAiMemory.fromMap(Map<dynamic, dynamic> raw) {
-    final Map<String, AppCandidate> defs = <String, AppCandidate>{};
-    if (raw['defaults'] is Map) {
-      for (final entry in (raw['defaults'] as Map).entries) {
-        if (entry.value is Map) {
-          defs[entry.key.toString().toLowerCase()] =
-              AppCandidate.fromMap(entry.value as Map);
-        }
-      }
-    }
-    final dynamic factsRaw = raw['facts'] ?? raw['persistent'];
-    final List<String> facts = factsRaw is List
-        ? factsRaw.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
-        : <String>[];
-    final List<String> sess = raw['session'] is List
-        ? (raw['session'] as List).map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
-        : <String>[];
-    final List<AppCandidate> apps = raw['discoveredApps'] is List
-        ? (raw['discoveredApps'] as List)
-            .whereType<Map>()
-            .map((m) => AppCandidate.fromMap(m))
-            .toList()
-        : <AppCandidate>[];
-    final int ts = raw['updatedAtMs'] is num
-        ? (raw['updatedAtMs'] as num).toInt()
-        : raw['updated_at'] is num
-            ? ((raw['updated_at'] as num).toInt() * 1000)
-            : 0;
-    return HostAiMemory(
-      defaults: defs,
-      facts: facts,
-      session: sess,
-      discoveredApps: apps,
-      updatedAtMs: ts,
-    );
-  }
 }
 
 class AiHostGroup {

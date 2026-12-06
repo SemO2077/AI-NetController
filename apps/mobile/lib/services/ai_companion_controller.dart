@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ainet_core/wol.dart' as core_wol;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:hive_flutter/hive_flutter.dart';
@@ -291,7 +292,7 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
       rawMem.forEach((k, v) {
         final hostId = k.toString();
         if (v is Map && !_dirtyMemoryHosts.contains(hostId)) {
-          memMap[hostId] = HostAiMemory.fromMap(v);
+          memMap[hostId] = HostAiMemory.fromJson(v);
         }
       });
     }
@@ -680,9 +681,9 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
         final rpc = await client.getHostMemory(includeApps: true);
         if (rpc['ok'] != true || rpc['memory'] is! Map) return false;
         final local = getMemoryFor(host.id);
-        final remote = HostAiMemory.fromMap(rpc['memory'] as Map);
+        final remote = HostAiMemory.fromJson(rpc['memory'] as Map);
         final List<AppCandidate> apps = rpc['apps'] is List
-            ? (rpc['apps'] as List).whereType<Map>().map(AppCandidate.fromMap).toList()
+            ? (rpc['apps'] as List).whereType<Map>().map(AppCandidate.fromJson).toList()
             : local.discoveredApps;
         final mergedDefaults = remote.updatedAtMs >= local.updatedAtMs
             ? {...local.defaults, ...remote.defaults}
@@ -718,7 +719,7 @@ class AiCompanionController extends StateNotifier<AiCompanionState> {
 
     if (op == 'set_default' && patch['category'] != null && patch['app'] is Map) {
       nextDefs[patch['category'].toString().toLowerCase()] =
-          AppCandidate.fromMap(patch['app'] as Map);
+          AppCandidate.fromJson(patch['app'] as Map);
     } else if (op == 'clear_default' && patch['category'] != null) {
       nextDefs.remove(patch['category'].toString().toLowerCase());
     } else if (op == 'add_fact' && (patch['fact'] ?? '').toString().trim().isNotEmpty) {
@@ -858,124 +859,12 @@ Tools:
     return buf.toString();
   }
 
-  List<({String tool, Map<String, dynamic> args})> _parseToolCalls(String text) {
-    final List<({String tool, Map<String, dynamic> args})> out = [];
-    const marker = '[TOOL:';
-    int pos = 0;
-    while (pos < text.length) {
-      final idx = text.indexOf(marker, pos);
-      if (idx < 0) break;
-      final jsonStart = text.indexOf('{', idx + marker.length);
-      if (jsonStart < 0) break;
-      int depth = 0;
-      bool inStr = false;
-      bool escaped = false;
-      int endIdx = -1;
-      for (int i = jsonStart; i < text.length; i++) {
-        final ch = text[i];
-        if (inStr) {
-          if (escaped) {
-            escaped = false;
-          } else if (ch == r'\') {
-            escaped = true;
-          } else if (ch == '"') {
-            inStr = false;
-          }
-        } else {
-          if (ch == '"') {
-            inStr = true;
-          } else if (ch == '{') {
-            depth++;
-          } else if (ch == '}') {
-            depth--;
-            if (depth == 0) {
-              endIdx = i;
-              break;
-            }
-          }
-        }
-      }
-      if (endIdx > jsonStart) {
-        try {
-          final parsed = jsonDecode(text.substring(jsonStart, endIdx + 1));
-          if (parsed is Map && parsed['tool'] is String) {
-            out.add((
-              tool: parsed['tool'].toString().trim().toLowerCase(),
-              args: parsed['args'] is Map
-                  ? Map<String, dynamic>.from(parsed['args'] as Map)
-                  : <String, dynamic>{},
-            ));
-          }
-        } catch (_) {}
-        pos = endIdx + 1;
-      } else {
-        break;
-      }
-    }
-    return out.take(8).toList();
-  }
+  List<AiToolCall> _parseToolCalls(String text) =>
+      ToolCallParser.parseToolCalls(text);
 
-  /// Strips balanced `[TOOL:{...}]` blocks (including nested JSON objects/brackets).
-  String _stripToolTags(String text) {
-    const marker = '[TOOL:';
-    final StringBuffer out = StringBuffer();
-    int pos = 0;
-    while (pos < text.length) {
-      final idx = text.indexOf(marker, pos);
-      if (idx < 0) {
-        out.write(text.substring(pos));
-        break;
-      }
-      final jsonStart = text.indexOf('{', idx + marker.length);
-      if (jsonStart < 0) {
-        out.write(text.substring(pos));
-        break;
-      }
-      int depth = 0;
-      bool inStr = false;
-      bool escaped = false;
-      int endIdx = -1;
-      for (int i = jsonStart; i < text.length; i++) {
-        final ch = text[i];
-        if (inStr) {
-          if (escaped) {
-            escaped = false;
-          } else if (ch == r'\') {
-            escaped = true;
-          } else if (ch == '"') {
-            inStr = false;
-          }
-        } else {
-          if (ch == '"') {
-            inStr = true;
-          } else if (ch == '{') {
-            depth++;
-          } else if (ch == '}') {
-            depth--;
-            if (depth == 0) {
-              endIdx = i;
-              break;
-            }
-          }
-        }
-      }
-      if (endIdx > jsonStart) {
-        out.write(text.substring(pos, idx));
-        int nextPos = endIdx + 1;
-        if (nextPos < text.length && text[nextPos] == ']') {
-          nextPos++;
-        }
-        pos = nextPos;
-      } else {
-        out.write(text.substring(pos));
-        break;
-      }
-    }
-    return out
-        .toString()
-        .replaceAll(RegExp(r'\n{3,}'), '\n\n')
-        .trim();
-  }
+  /// Strips balanced `[TOOL:{...}]` and `[ACTION:...]` directives from user-visible text.
+  String _stripToolTags(String text) =>
+      ToolCallParser.stripToolAndActionTags(text);
 
   /// Validates an optional `launch_app` URL so only `http://` and `https://`
   /// destinations with a non-empty host can ever be passed to a remote host PC.
@@ -996,12 +885,12 @@ Tools:
   // PARALLEL MULTI-PC TOOL EXECUTION & WOL
   // -------------------------------------------------------------------
   static Future<bool> sendWolMagicPacket(String mac) async {
-    final macBytes = NetworkValidators.parseMacBytes(mac);
-    if (macBytes == null) return false;
-    final List<int> pkt = <int>[
-      ...List<int>.filled(6, 0xFF),
-      for (int i = 0; i < 16; i++) ...macBytes,
-    ];
+    final Uint8List pkt;
+    try {
+      pkt = core_wol.buildWolMagicPacket(mac);
+    } on ArgumentError {
+      return false;
+    }
     RawDatagramSocket? sock;
     try {
       sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
@@ -1199,7 +1088,7 @@ Tools:
             }
             final apps = (rpc['apps'] as List? ?? const [])
                 .whereType<Map>()
-                .map(AppCandidate.fromMap)
+                .map(AppCandidate.fromJson)
                 .toList();
             final currMem = getMemoryFor(host.id);
             await _saveMemoryLocal(host.id, currMem.copyWith(discoveredApps: apps));
@@ -1250,7 +1139,7 @@ Tools:
             if (rpc['needs_choice'] == true && rpc['choices'] is List) {
               final choices = (rpc['choices'] as List)
                   .whereType<Map>()
-                  .map(AppCandidate.fromMap)
+                  .map(AppCandidate.fromJson)
                   .toList();
               disambigs.add(DisambiguationCardData(
                 id: _nextId('choice-${host.id}'),

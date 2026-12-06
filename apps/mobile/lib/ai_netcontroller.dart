@@ -4,11 +4,8 @@ library;
 
 export 'protocol/binary_protocol.dart';
 export 'protocol/fragmentation_engine.dart' hide kFlagEncrypted;
-export 'protocol/network_framer.dart' hide kMaxPayloadSize;
 
-export 'security/crypto_channel.dart';
-export 'security/crypto_engine.dart'
-    hide kKeySize, kNonceSize, kTagSize, ChaCha20Poly1305;
+export 'security/crypto_engine.dart';
 export 'security/biometric_security_gate.dart';
 export 'security/network_validators.dart';
 export 'security/secure_secret_store.dart';
@@ -42,7 +39,6 @@ export 'ui/touch_feedback_overlay.dart';
 export 'ui/viewport_stream_widget.dart';
 export 'ui/onboarding_sheet.dart';
 export 'ui/samsung_pill_nav_bar.dart';
-export 'ui/pip_stream_viewer.dart';
 export 'ui/wol_hub_panel.dart';
 
 export 'demo/demo_sandbox.dart';

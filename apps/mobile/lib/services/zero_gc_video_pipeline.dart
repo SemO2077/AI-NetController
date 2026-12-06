@@ -305,7 +305,7 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
     ui.Picture? picture;
     try {
       for (final tile in tiles) {
-        final ui.Image? tileImg = await _decodeStillImage(tile.data, env.codec);
+        final ui.Image? tileImg = await _decodeStillImage(tile.data, env.codecId);
         if (tileImg == null || _isDisposed || !mounted) {
           tileImg?.dispose();
           _requestKeyframeResync();

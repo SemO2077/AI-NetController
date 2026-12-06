@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ainet_core/wol.dart' as core_wol;
 import 'package:flutter/foundation.dart';
 
 import '../security/network_validators.dart';
@@ -147,32 +148,8 @@ class LanDiscoveryService {
   /// `/24` directed broadcast addresses derived from [localIpv4Addresses]).
   static List<String> deriveBroadcastTargets(
     Iterable<String> localIpv4Addresses,
-  ) {
-    final Set<String> targets = <String>{'255.255.255.255'};
-    for (final rawIp in localIpv4Addresses) {
-      final parts = rawIp.trim().split('.');
-      if (parts.length != 4) continue;
-      final octets = <int>[];
-      bool valid = true;
-      for (final p in parts) {
-        final v = int.tryParse(p);
-        if (v == null || v < 0 || v > 255) {
-          valid = false;
-          break;
-        }
-        octets.add(v);
-      }
-      if (!valid) continue;
-      // Skip loopback (127.x), unspecified (0.x), and APIPA link-local (169.254.x)
-      if (octets[0] == 127 ||
-          octets[0] == 0 ||
-          (octets[0] == 169 && octets[1] == 254)) {
-        continue;
-      }
-      targets.add('${octets[0]}.${octets[1]}.${octets[2]}.255');
-    }
-    return targets.toList(growable: false);
-  }
+  ) =>
+      core_wol.deriveBroadcastTargets(localIpv4Addresses);
 
   /// Broadcasts `CST_DISCOVER_V1` over UDP and collects unique LAN hosts
   /// replying before [timeout].

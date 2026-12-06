@@ -8,7 +8,6 @@ import 'package:hive_flutter/hive_flutter.dart';
 
 import 'package:ai_netcontroller/protocol/binary_protocol.dart';
 import 'package:ai_netcontroller/protocol/fragmentation_engine.dart';
-import 'package:ai_netcontroller/protocol/network_framer.dart';
 import 'package:ai_netcontroller/security/crypto_engine.dart' as ce;
 import 'package:ai_netcontroller/security/secure_secret_store.dart';
 
@@ -125,7 +124,7 @@ void main() {
       expect(done, isNotNull);
       expect(done!.payload.length, equals(100));
 
-      final List<WirePacket> framedDone = <WirePacket>[];
+      final List<ProtocolPacket> framedDone = <ProtocolPacket>[];
       final sub = framer.onPacket.listen(framedDone.add);
       framer.pushChunk(makeFrag(101, 0, 100, 60));
       framer.pushChunk(makeFrag(101, 1, 100, 60));
@@ -251,7 +250,7 @@ void main() {
 
     test('NetworkFramer isolates fragment sessions by (opcode, messageId) and hkdfExpand enforces RFC 5869 bounds', () async {
       final framer = NetworkFramer();
-      final List<WirePacket> received = <WirePacket>[];
+      final List<ProtocolPacket> received = <ProtocolPacket>[];
       final sub = framer.onPacket.listen(received.add);
 
       Uint8List makeFrag(int opcode, int msgId, int offset, int total, List<int> data) {
