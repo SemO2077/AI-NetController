@@ -12,7 +12,6 @@ import 'package:ai_netcontroller/services/thermal_governor.dart';
 import 'package:ai_netcontroller/services/zero_gc_video_pipeline.dart';
 import 'package:ai_netcontroller/theme/fluid_theme.dart';
 import 'package:ai_netcontroller/ui/fullscreen_stream_page.dart';
-import 'package:ai_netcontroller/ui/pip_stream_viewer.dart';
 import 'package:ai_netcontroller/ui/remote_keyboard_bar.dart';
 import 'package:ai_netcontroller/ui/touch_coordinate_mapper.dart';
 import 'package:ai_netcontroller/ui/touch_feedback_overlay.dart';
@@ -622,32 +621,33 @@ void main() {
     });
   });
 
-  group('PipStreamViewer & Service Hardening', () {
-    testWidgets('PipStreamViewer displays monitor resolution badge and respects reduced motion in Daylight & Dark themes', (tester) async {
-      final jpegBytes = base64Decode(_kTinyJpegBase64);
-      const monitors = [
-        MonitorDisplay(index: 1, width: 1920, height: 1080, label: 'Primary'),
-        MonitorDisplay(index: 2, width: 2560, height: 1440, label: 'Ultrawide'),
-      ];
-
+  group('ViewportStreamWidget & Service Hardening', () {
+    testWidgets('ViewportStreamWidget respects reduced motion and renders HUD cleanly in Daylight & Dark themes', (tester) async {
       for (final mode in [AppThemeMode.daylight, AppThemeMode.dark]) {
         await tester.pumpWidget(
           MaterialApp(
             theme: CyberTheme.fromPalette(
               CyberPalette.fromPreset(CyberAccentPreset.cobalt, themeMode: mode),
             ),
-            home: MediaQuery(
-              data: const MediaQueryData(disableAnimations: true),
-              child: PipStreamViewer(
-                frameData: jpegBytes,
-                monitors: monitors,
-                selectedMonitorIndex: 2,
+            home: const Scaffold(
+              body: MediaQuery(
+                data: MediaQueryData(disableAnimations: true),
+                child: SizedBox(
+                  width: 640,
+                  height: 360,
+                  child: ViewportStreamWidget(
+                    hostIp: '127.0.0.1',
+                    hostName: 'Display-2-Host',
+                    sharedSecret: '',
+                    targetFps: 30,
+                  ),
+                ),
               ),
             ),
           ),
         );
         await tester.pump();
-        expect(find.textContaining('Display 2 · 2560×1440'), findsOneWidget);
+        expect(find.text('Display-2-Host'), findsOneWidget);
         expect(tester.takeException(), isNull);
       }
     });

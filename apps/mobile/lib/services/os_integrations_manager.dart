@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:ainet_core/wol.dart' as core_wol;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:quick_actions/quick_actions.dart';
 import '../security/network_validators.dart';
+
+export 'package:ainet_core/wol.dart' show WolDispatchResult;
 
 /// Advanced OS Integrations & Wake-on-LAN Manager
 /// ---------------------------------------------------------------------
@@ -51,32 +54,7 @@ Future<void> widgetBackgroundCallback(Uri? uri) async {
   }
 }
 
-/// Detailed telemetry and target outcome for a Wake-on-LAN dispatch attempt.
-@immutable
-class WolDispatchResult {
-  final bool success;
-  final String mac;
-  final List<String> targets;
-  final int port;
-  final int burstCount;
-  final int latencyMs;
-  final String? error;
-
-  const WolDispatchResult({
-    required this.success,
-    required this.mac,
-    required this.targets,
-    required this.port,
-    required this.burstCount,
-    required this.latencyMs,
-    this.error,
-  });
-
-  @override
-  String toString() =>
-      'WolDispatchResult(success: $success, mac: $mac, targets: $targets, '
-      'port: $port, burstCount: $burstCount, latencyMs: $latencyMs, error: $error)';
-}
+/// Re-exported from `package:ainet_core/wol.dart` ([core_wol.WolDispatchResult]).
 
 class OsIntegrationsManager {
   static final OsIntegrationsManager instance = OsIntegrationsManager._internal();
@@ -219,42 +197,12 @@ class OsIntegrationsManager {
     required String targetMac,
     required String targetIp,
     required String routerIp,
-  }) {
-    final List<int>? macBytes = _parseMacAddress(targetMac);
-    final List<int>? ipBytes = _parseIpAddress(targetIp);
-    final List<int>? routerIpBytes = _parseIpAddress(routerIp);
-    if (macBytes == null || ipBytes == null || routerIpBytes == null) {
-      throw ArgumentError('Invalid MAC or IPv4 address for ARP construction.');
-    }
-
-    final Uint8List packet = Uint8List(28);
-    final ByteData bd = ByteData.sublistView(packet);
-
-    bd.setUint16(0, 0x0001, Endian.big); // Hardware type: Ethernet (1)
-    bd.setUint16(2, 0x0800, Endian.big); // Protocol type: IPv4 (0x0800)
-    bd.setUint8(4, 6); // Hardware address length (6)
-    bd.setUint8(5, 4); // Protocol address length (4)
-    bd.setUint16(6, 0x0002, Endian.big); // Opcode: ARP Reply (2)
-
-    // Sender Hardware Address (Target PC MAC)
-    for (int i = 0; i < 6; i++) {
-      packet[8 + i] = macBytes[i];
-    }
-    // Sender IP Address (Target PC IP)
-    for (int i = 0; i < 4; i++) {
-      packet[14 + i] = ipBytes[i];
-    }
-    // Target Hardware Address (Broadcast / Router)
-    for (int i = 0; i < 6; i++) {
-      packet[18 + i] = 0xFF;
-    }
-    // Target IP Address (Router IP or Target IP for gratuitous)
-    for (int i = 0; i < 4; i++) {
-      packet[24 + i] = routerIpBytes[i];
-    }
-
-    return packet;
-  }
+  }) =>
+      core_wol.buildGratuitousArpPacket(
+        targetMac: targetMac,
+        targetIp: targetIp,
+        routerIp: routerIp,
+      );
 
   /// Broadcasts a standard 102-byte Wake-on-LAN Magic Packet (`6x 0xFF + 16x MAC`)
   /// across global broadcast and directed subnet broadcast (or [customBroadcastIp]).
@@ -267,7 +215,7 @@ class OsIntegrationsManager {
     int burstCount = 1,
     bool sendBothPorts = true,
   }) async {
-    final WolDispatchResult result = await sendWakePacketDetailed(
+    final core_wol.WolDispatchResult result = await sendWakePacketDetailed(
       targetMac: targetMac,
       targetIp: targetIp,
       routerIp: routerIp,
@@ -283,7 +231,7 @@ class OsIntegrationsManager {
   /// honoring [customBroadcastIp] if it is a valid IPv4 address or falling back
   /// to `255.255.255.255` plus directed `/24` subnet broadcast, and returns a
   /// detailed [WolDispatchResult] with elapsed latency.
-  Future<WolDispatchResult> sendWakePacketDetailed({
+  Future<core_wol.WolDispatchResult> sendWakePacketDetailed({
     required String targetMac,
     String targetIp = '',
     String routerIp = '',
@@ -305,7 +253,7 @@ class OsIntegrationsManager {
           ? 'Invalid MAC address ($targetMac)'
           : 'Invalid UDP port ($port)';
       debugPrint('WoL aborted: $reason');
-      return WolDispatchResult(
+      return core_wol.WolDispatchResult(
         success: false,
         mac: normalizedMac,
         targets: const <String>[],
@@ -337,11 +285,7 @@ class OsIntegrationsManager {
     }
 
     // Generate standard 102-byte Magic Packet: 6x 0xFF + 16x MAC
-    final Uint8List magicPacket = Uint8List(102);
-    magicPacket.fillRange(0, 6, 0xFF);
-    for (int i = 0; i < 16; i++) {
-      magicPacket.setRange(6 + (i * 6), 12 + (i * 6), macBytes);
-    }
+    final Uint8List magicPacket = core_wol.buildWolMagicPacket(targetMac);
 
     final List<int> ports = (sendBothPorts && port != 7)
         ? <int>[port, 7]
@@ -403,7 +347,7 @@ class OsIntegrationsManager {
 
       stopwatch.stop();
       final bool ok = sentTargets.isNotEmpty;
-      return WolDispatchResult(
+      return core_wol.WolDispatchResult(
         success: ok,
         mac: normalizedMac,
         targets: List<String>.unmodifiable(sentTargets),
@@ -417,7 +361,7 @@ class OsIntegrationsManager {
     } catch (e) {
       stopwatch.stop();
       debugPrint('WoL packet broadcast error: $e');
-      return WolDispatchResult(
+      return core_wol.WolDispatchResult(
         success: false,
         mac: normalizedMac,
         targets: List<String>.unmodifiable(sentTargets),
@@ -430,16 +374,5 @@ class OsIntegrationsManager {
       await socketSub?.cancel();
       socket?.close();
     }
-  }
-
-  List<int>? _parseMacAddress(String mac) {
-    return NetworkValidators.parseMacBytes(mac);
-  }
-
-  List<int>? _parseIpAddress(String ip) {
-    if (!NetworkValidators.isValidIpv4(ip)) {
-      return null;
-    }
-    return ip.trim().split('.').map(int.parse).toList(growable: false);
   }
 }

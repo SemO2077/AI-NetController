@@ -15,8 +15,9 @@ dependencies:
   hive_flutter: ^1.1.0
   wakelock_plus: ^1.8.2
   crypto: ^3.0.6
+  ainet_core:
+    path: ../../packages/ainet_core
   local_auth: ^3.0.2
-  sensors_plus: ^7.1.1
   quick_actions: ^1.1.0
 
 dev_dependencies:

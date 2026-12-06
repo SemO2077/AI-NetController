@@ -9,7 +9,6 @@ import 'package:hive_flutter/hive_flutter.dart';
 
 import 'package:ai_netcontroller/protocol/binary_protocol.dart';
 import 'package:ai_netcontroller/protocol/fragmentation_engine.dart';
-import 'package:ai_netcontroller/protocol/network_framer.dart';
 import 'package:ai_netcontroller/security/crypto_engine.dart' as ce;
 import 'package:ai_netcontroller/security/network_validators.dart';
 import 'package:ai_netcontroller/security/secure_secret_store.dart';
@@ -390,7 +389,7 @@ void main() {
 
     test('NetworkFramer resyncs past garbage and recovers from oversized length header', () {
       final framer = NetworkFramer();
-      final List<WirePacket> packets = <WirePacket>[];
+      final List<ProtocolPacket> packets = <ProtocolPacket>[];
       final sub = framer.onPacket.listen(packets.add);
 
       final valid = packPacket(
@@ -401,13 +400,13 @@ void main() {
 
       // Corrupt prefix (including false 0xC5 sync byte + impossible 99MB length header)
       final corruptLengthHeader = Uint8List(kHeaderSize);
-      writeHeader(
-        corruptLengthHeader,
-        opcode: BinaryOpcode.frame,
-        flags: 0,
-        seq: 1,
-        payloadLength: 99 * 1024 * 1024,
-      );
+      final corruptBd = ByteData.sublistView(corruptLengthHeader);
+      corruptLengthHeader[0] = kMagicByte0;
+      corruptLengthHeader[1] = kMagicByte1;
+      corruptLengthHeader[2] = BinaryOpcode.frame;
+      corruptLengthHeader[3] = 0;
+      corruptBd.setUint32(4, 1, Endian.big);
+      corruptBd.setUint32(8, 99 * 1024 * 1024, Endian.big);
       final stream = Uint8List.fromList(<int>[
         0x00, 0xFF, 0xC5, 0x00, // noise + false magic byte
         ...corruptLengthHeader,

@@ -220,11 +220,11 @@ _DecryptFrameResult _decryptAndValidateWireFrame(
     );
   }
 
-  final int epoch = (rawWirePacket[kHeaderSize] << 24) |
-      (rawWirePacket[kHeaderSize + 1] << 16) |
-      (rawWirePacket[kHeaderSize + 2] << 8) |
-      rawWirePacket[kHeaderSize + 3];
-  if (epoch != 0) {
+  final Uint8List aad = Uint8List.sublistView(rawWirePacket, 0, kHeaderSize);
+  final Uint8List nonce =
+      Uint8List.sublistView(rawWirePacket, kHeaderSize, kHeaderSize + kNonceSize);
+  final parsedNonce = parseAndValidateNonceEpoch(nonce);
+  if (parsedNonce == null) {
     return (
       plaintext: null,
       errorKind: 'header',
@@ -234,18 +234,7 @@ _DecryptFrameResult _decryptAndValidateWireFrame(
       isFragmentPending: false,
     );
   }
-  final int nonceSeq = (rawWirePacket[kHeaderSize + 4] << 56) |
-      (rawWirePacket[kHeaderSize + 5] << 48) |
-      (rawWirePacket[kHeaderSize + 6] << 40) |
-      (rawWirePacket[kHeaderSize + 7] << 32) |
-      (rawWirePacket[kHeaderSize + 8] << 24) |
-      (rawWirePacket[kHeaderSize + 9] << 16) |
-      (rawWirePacket[kHeaderSize + 10] << 8) |
-      rawWirePacket[kHeaderSize + 11];
-
-  final Uint8List aad = Uint8List.sublistView(rawWirePacket, 0, kHeaderSize);
-  final Uint8List nonce =
-      Uint8List.sublistView(rawWirePacket, kHeaderSize, kHeaderSize + kNonceSize);
+  final int nonceSeq = parsedNonce.seq;
   final Uint8List ctAndTag =
       Uint8List.sublistView(rawWirePacket, kHeaderSize + kNonceSize);
 
@@ -761,11 +750,9 @@ class FrameDecryptIsolate {
       return;
     }
 
-    final int epoch = (rawWirePacket[kHeaderSize] << 24) |
-        (rawWirePacket[kHeaderSize + 1] << 16) |
-        (rawWirePacket[kHeaderSize + 2] << 8) |
-        rawWirePacket[kHeaderSize + 3];
-    if (epoch != 0) {
+    final Uint8List nonce =
+        Uint8List.sublistView(rawWirePacket, kHeaderSize, kHeaderSize + kNonceSize);
+    if (parseAndValidateNonceEpoch(nonce) == null) {
       _finishNativeJob(() {
         _emitError(seq: seq, nonceSeq: 0, reason: 'header');
       });
