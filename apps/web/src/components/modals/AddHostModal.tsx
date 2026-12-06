@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   X,
   Plus,
@@ -17,9 +16,8 @@ import {
   Link2,
 } from 'lucide-react';
 import { HostDevice, OSType } from '../../types';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { useTranslation } from '../../i18n/useTranslation';
-import { MODAL_BUBBLE_VARIANTS, SPRING_POP } from '../../utils/springPhysics';
+import { Presence } from '../ui/Presence';
 
 export interface AddHostModalProps {
   isOpen: boolean;
@@ -163,7 +161,6 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
       setErrors({});
       setPairLinkDraft('');
       setPairLinkStatus(isBg ? `✓ Попълнено за ${ipParam}` : `✓ Auto-filled IP, port & PIN for ${ipParam}`);
-      triggerHapticFeedback('medium');
     } catch {
       setPairLinkStatus(isBg ? 'Невалиден линк за сдвояване.' : 'Invalid pairing link format.');
     }
@@ -175,11 +172,9 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
     const formatted = clean.match(/.{1,2}/g)?.join(':') || clean;
     setMac(formatted);
     setErrors((prev) => ({ ...prev, mac: '' }));
-    triggerHapticFeedback('light');
   };
 
   const handleToggleQuickTag = (tag: string) => {
-    triggerHapticFeedback('light');
     const existing = tagsInput
       .split(',')
       .map((t) => t.trim())
@@ -230,11 +225,8 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!validate()) {
-      triggerHapticFeedback('heavy');
       return;
     }
-
-    triggerHapticFeedback('medium');
 
     const cleanMac = mac.trim().replace(/[:.-]/g, '').toUpperCase();
     const formattedMac = cleanMac ? cleanMac.match(/.{1,2}/g)?.join(':') || mac.toUpperCase() : '';
@@ -302,27 +294,26 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
   };
 
   return (
-    <AnimatePresence>
-      {isOpen && (
+    <Presence show={isOpen}>
+      {(isExiting) => (
         <div
           role="dialog"
           aria-modal="true"
           aria-label={editingHost ? (isBg ? 'Редактиране на устройство' : 'Edit Device') : isBg ? 'Добавяне на устройство' : 'Add Host Device'}
           onClick={(e) => {
             if (e.target === e.currentTarget) {
-              triggerHapticFeedback('light');
               onClose();
             }
           }}
           style={{ backgroundColor: 'var(--backdrop-scrim)' }}
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 backdrop-blur-md overflow-y-auto"
+          className={`fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 backdrop-blur-md overflow-y-auto ${
+            isExiting ? 'motion-fade-out' : 'motion-fade-in'
+          }`}
         >
-          <motion.div
-            variants={MODAL_BUBBLE_VARIANTS}
-            initial="initial"
-            animate="animate"
-            exit="exit"
-            className="relative w-full max-w-lg max-h-[92dvh] flex flex-col glass-liquid-modal rounded-[28px] overflow-hidden my-auto landscape-compact-modal"
+          <div
+            className={`relative w-full max-w-lg max-h-[92dvh] flex flex-col glass-liquid-modal rounded-[28px] overflow-hidden my-auto landscape-compact-modal ${
+              isExiting ? 'motion-modal-out' : 'motion-modal-in'
+            }`}
           >
             {/* Specular Accent Rim */}
             <div className="h-1 w-full bg-gradient-to-r from-[var(--theme-accent)] via-[var(--theme-secondary)] to-[var(--theme-tertiary)] shrink-0" />
@@ -361,10 +352,7 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  onClose();
-                }}
+                onClick={onClose}
                 className="min-w-[40px] min-h-[40px] w-10 h-10 rounded-full liquid-control-pill flex items-center justify-center ink-secondary hover:ink-primary transition cursor-pointer shrink-0"
                 aria-label={isBg ? 'Затвори' : 'Close'}
               >
@@ -675,16 +663,11 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
                     const Icon = item.icon;
                     const isSelected = deviceType === item.id;
                     return (
-                      <motion.button
+                      <button
                         key={item.id}
                         type="button"
-                        whileTap={{ scale: 0.96 }}
-                        transition={SPRING_POP}
-                        onClick={() => {
-                          triggerHapticFeedback('light');
-                          setDeviceType(item.id);
-                        }}
-                        className={`p-3 rounded-2xl border flex flex-col items-center gap-1.5 transition text-xs font-display cursor-pointer ${
+                        onClick={() => setDeviceType(item.id)}
+                        className={`motion-btn-sm p-3 rounded-2xl border flex flex-col items-center gap-1.5 transition text-xs font-display cursor-pointer ${
                           isSelected
                             ? 'bg-[var(--theme-accent)]/14 border-[var(--theme-accent)]/50 text-[var(--theme-accent)] font-bold shadow-sm'
                             : 'glass-liquid-subtle border-[var(--surface-border-subtle)] ink-secondary hover:ink-primary'
@@ -692,7 +675,7 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
                       >
                         <Icon className="w-4 h-4" />
                         <span className="text-[11px]">{item.label}</span>
-                      </motion.button>
+                      </button>
                     );
                   })}
                 </div>
@@ -707,10 +690,7 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
                   <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full glass-liquid-subtle border border-[var(--surface-border-subtle)]">
                     <button
                       type="button"
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        setOs('windows');
-                      }}
+                      onClick={() => setOs('windows')}
                       className={`py-2 px-3 rounded-full text-xs font-display font-semibold transition cursor-pointer ${
                         os === 'windows'
                           ? 'bg-sky-500/20 text-sky-600 dark:text-sky-300 border border-sky-500/40 shadow-sm'
@@ -721,10 +701,7 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        setOs('linux');
-                      }}
+                      onClick={() => setOs('linux')}
                       className={`py-2 px-3 rounded-full text-xs font-display font-semibold transition cursor-pointer ${
                         os === 'linux'
                           ? 'bg-violet-500/20 text-violet-600 dark:text-violet-300 border border-violet-500/40 shadow-sm'
@@ -743,10 +720,7 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
                   <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full glass-liquid-subtle border border-[var(--surface-border-subtle)]">
                     <button
                       type="button"
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        setInitialStatus('ready');
-                      }}
+                      onClick={() => setInitialStatus('ready')}
                       className={`py-2 px-3 rounded-full text-xs font-display font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer ${
                         initialStatus === 'ready'
                           ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 border border-emerald-500/40 shadow-sm'
@@ -758,10 +732,7 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        setInitialStatus('sleeping');
-                      }}
+                      onClick={() => setInitialStatus('sleeping')}
                       className={`py-2 px-3 rounded-full text-xs font-display font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer ${
                         initialStatus === 'sleeping'
                           ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/40 shadow-sm'
@@ -779,10 +750,7 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
               <div className="rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] overflow-hidden">
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    setShowAdvanced((v) => !v);
-                  }}
+                  onClick={() => setShowAdvanced((v) => !v)}
                   className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-display font-semibold ink-primary hover:bg-[var(--surface-pill-hover)] transition cursor-pointer"
                 >
                   <span className="flex items-center gap-2">
@@ -797,51 +765,44 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
                     <ChevronDown className="w-4 h-4 ink-muted" />
                   )}
                 </button>
-                <AnimatePresence initial={false}>
-                  {showAdvanced && (
-                    <motion.div
-                      initial={{ height: 0, opacity: 0 }}
-                      animate={{ height: 'auto', opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }}
-                      className="overflow-hidden border-t border-[var(--surface-border-subtle)]"
-                    >
-                      <div className="p-3.5 space-y-2.5">
-                        <div className="relative">
-                          <input
-                            type="text"
-                            value={tagsInput}
-                            onChange={(e) => setTagsInput(e.target.value)}
-                            placeholder="Lab, Production, Storage, AI"
-                            className="w-full px-3.5 py-2 pl-9 rounded-xl liquid-terminal-entry border border-[var(--surface-border-subtle)] focus:border-[var(--theme-accent)] ink-primary font-mono text-xs focus:outline-none transition"
-                          />
-                          <Tag className="w-3.5 h-3.5 ink-muted absolute left-3 top-2.5 pointer-events-none" />
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {QUICK_TAGS.map((tag) => {
-                            const active = tagsInput
-                              .split(',')
-                              .map((t) => t.trim().toLowerCase())
-                              .includes(tag.toLowerCase());
-                            return (
-                              <button
-                                key={tag}
-                                type="button"
-                                onClick={() => handleToggleQuickTag(tag)}
-                                className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition cursor-pointer border ${
-                                  active
-                                    ? 'bg-[var(--theme-accent)]/18 text-[var(--theme-accent)] border-[var(--theme-accent)]/40 font-semibold'
-                                    : 'liquid-control-pill ink-secondary hover:ink-primary'
-                                }`}
-                              >
-                                + {tag}
-                              </button>
-                            );
-                          })}
-                        </div>
+                {showAdvanced && (
+                  <div className="motion-fade-in overflow-hidden border-t border-[var(--surface-border-subtle)]">
+                    <div className="p-3.5 space-y-2.5">
+                      <div className="relative">
+                        <input
+                          type="text"
+                          value={tagsInput}
+                          onChange={(e) => setTagsInput(e.target.value)}
+                          placeholder="Lab, Production, Storage, AI"
+                          className="w-full px-3.5 py-2 pl-9 rounded-xl liquid-terminal-entry border border-[var(--surface-border-subtle)] focus:border-[var(--theme-accent)] ink-primary font-mono text-xs focus:outline-none transition"
+                        />
+                        <Tag className="w-3.5 h-3.5 ink-muted absolute left-3 top-2.5 pointer-events-none" />
                       </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                      <div className="flex flex-wrap gap-1.5">
+                        {QUICK_TAGS.map((tag) => {
+                          const active = tagsInput
+                            .split(',')
+                            .map((t) => t.trim().toLowerCase())
+                            .includes(tag.toLowerCase());
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() => handleToggleQuickTag(tag)}
+                              className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition cursor-pointer border ${
+                                active
+                                  ? 'bg-[var(--theme-accent)]/18 text-[var(--theme-accent)] border-[var(--theme-accent)]/40 font-semibold'
+                                  : 'liquid-control-pill ink-secondary hover:ink-primary'
+                              }`}
+                            >
+                              + {tag}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             </form>
 
@@ -849,21 +810,15 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
             <div className="px-5 sm:px-6 py-3.5 border-t border-[var(--surface-border-subtle)] glass-liquid-subtle flex items-center justify-end gap-2.5 shrink-0">
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  onClose();
-                }}
+                onClick={onClose}
                 className="min-h-[42px] px-4 py-2 rounded-full liquid-control-pill ink-secondary hover:ink-primary font-display text-xs font-semibold transition cursor-pointer"
               >
                 {isBg ? 'Отказ' : 'Cancel'}
               </button>
-              <motion.button
+              <button
                 type="submit"
                 form="add-host-form"
-                whileHover={{ scale: 1.02 }}
-                whileTap={{ scale: 0.96 }}
-                transition={SPRING_POP}
-                className="min-h-[42px] px-5 py-2 rounded-full liquid-hero-btn preserve-white font-display text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                className="motion-btn-sm min-h-[42px] px-5 py-2 rounded-full liquid-hero-btn preserve-white font-display text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 {editingHost ? (
                   <Save className="w-4 h-4" />
@@ -879,11 +834,11 @@ export const AddHostModal: React.FC<AddHostModalProps> = ({
                     ? 'Добави устройство'
                     : 'Add Device'}
                 </span>
-              </motion.button>
+              </button>
             </div>
-          </motion.div>
+          </div>
         </div>
       )}
-    </AnimatePresence>
+    </Presence>
   );
 };

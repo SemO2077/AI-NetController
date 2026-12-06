@@ -1,5 +1,4 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   RefreshCw,
   CheckCircle2,
@@ -20,9 +19,8 @@ import {
   ExternalLink,
   AlertTriangle,
 } from 'lucide-react';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { useTranslation } from '../../i18n/useTranslation';
-import { MODAL_BUBBLE_VARIANTS, SPRING_BUBBLY, SPRING_POP } from '../../utils/springPhysics';
+import { Presence } from '../ui/Presence';
 import { APP_VERSION_TAG, APP_VERSION_LABEL } from '../../constants/version';
 import { compareSemver } from '../../utils/semver';
 import {
@@ -185,7 +183,6 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
   }, [isOpen]);
 
   const handleRunAiAdvisor = async () => {
-    triggerHapticFeedback('medium');
     setIsRunningAiAdvisor(true);
     appendLog('[AI ADVISOR] Requesting release drift & compatibility analysis...');
     try {
@@ -321,7 +318,6 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
   };
 
   const handleCheckAllUpdates = async () => {
-    triggerHapticFeedback('medium');
     setIsCheckingAll(true);
     appendLog('[CHECK ALL] Querying GitHub/GitLab manifests (ETag), Ed25519 sig, and live Host Agent...');
     try {
@@ -335,12 +331,10 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
       appendLog(`[CHECK ERROR] ${err?.message || err}`);
     } finally {
       setIsCheckingAll(false);
-      triggerHapticFeedback('light');
     }
   };
 
   const handleCheckAiEngine = async () => {
-    triggerHapticFeedback('medium');
     setIsCheckingAiEngine(true);
     appendLog('[CHECK: AI ENGINE] Querying local Ollama runtime via /api/update/check...');
     try {
@@ -358,12 +352,10 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
       appendLog(`[AI CHECK ERROR] ${err?.message || err}`);
     } finally {
       setIsCheckingAiEngine(false);
-      triggerHapticFeedback('light');
     }
   };
 
   const handleCheckHostDaemon = async () => {
-    triggerHapticFeedback('medium');
     setIsCheckingHostDaemon(true);
     appendLog('[CHECK: HOST AGENT] Querying connected Host Agent RPC & RELEASE_MANIFEST...');
     try {
@@ -378,7 +370,6 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
       appendLog(`[DAEMON CHECK ERROR] ${err?.message || err}`);
     } finally {
       setIsCheckingHostDaemon(false);
-      triggerHapticFeedback('light');
     }
   };
 
@@ -386,7 +377,6 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
     const item = components.find((c) => c.id === componentId);
     if (!item) return;
 
-    triggerHapticFeedback('light');
     setCheckingComponentId(componentId);
     appendLog(`[COMPONENT AUDIT] Checking verified manifest for ${item.name}...`);
     try {
@@ -442,7 +432,6 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
   };
 
   const handleUpdateAll = async () => {
-    triggerHapticFeedback('heavy');
     setIsUpdatingAll(true);
 
     const pending = components.filter((c) => c.status === 'available');
@@ -468,7 +457,6 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
     }
 
     setIsUpdatingAll(false);
-    triggerHapticFeedback('medium');
     onNotify?.(
       failedCount === 0
         ? isBg
@@ -485,7 +473,6 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
     const item = components.find((c) => c.id === componentId);
     if (!item) return;
 
-    triggerHapticFeedback('medium');
     appendLog(`[UPDATE] Dispatching update for ${item.name}...`);
 
     setComponents((prev) =>
@@ -555,8 +542,8 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
   })();
 
   return (
-    <AnimatePresence>
-      {isOpen && (
+    <Presence show={isOpen}>
+      {(isExiting) => (
         <div
           id="system-update-modal-backdrop"
           role="dialog"
@@ -564,20 +551,19 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
           aria-label={isBg ? 'Център за системни и AI обновления' : 'System & AI Update Center'}
           onClick={(e) => {
             if (e.target === e.currentTarget && !isUpdatingAll && !isCheckingAll) {
-              triggerHapticFeedback('light');
               onClose();
             }
           }}
           style={{ backgroundColor: 'var(--backdrop-scrim)' }}
-          className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5 backdrop-blur-md select-none"
+          className={`fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5 backdrop-blur-md select-none ${
+            isExiting ? 'motion-fade-out' : 'motion-fade-in'
+          }`}
         >
-          <motion.div
+          <div
             id="system-update-modal"
-            variants={MODAL_BUBBLE_VARIANTS}
-            initial="initial"
-            animate="animate"
-            exit="exit"
-            className="w-full max-w-5xl glass-liquid-modal rounded-[28px] flex flex-col max-h-[92dvh] overflow-hidden"
+            className={`w-full max-w-5xl glass-liquid-modal rounded-[28px] flex flex-col max-h-[92dvh] overflow-hidden ${
+              isExiting ? 'motion-modal-out' : 'motion-modal-in'
+            }`}
           >
             <div className="h-1 w-full bg-gradient-to-r from-[var(--theme-accent)] via-[var(--theme-secondary)] to-[var(--theme-tertiary)] shrink-0" />
 
@@ -654,17 +640,14 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
                   </span>
                 </button>
 
-                <motion.button
+                <button
                   id="update-all-btn"
                   type="button"
-                  whileHover={availableCount > 0 ? { scale: 1.02 } : undefined}
-                  whileTap={availableCount > 0 ? { scale: 0.96 } : undefined}
-                  transition={SPRING_POP}
                   onClick={handleUpdateAll}
                   disabled={isUpdatingAll || isCheckingAll || availableCount === 0}
                   className={`min-h-[38px] w-full sm:w-auto sm:ml-auto flex items-center justify-center gap-2 px-4 py-1.5 rounded-full font-display text-xs font-bold transition-all ${
                     availableCount > 0
-                      ? 'liquid-hero-btn preserve-white cursor-pointer'
+                      ? 'motion-btn-sm liquid-hero-btn preserve-white cursor-pointer'
                       : 'liquid-control-pill ink-muted opacity-70 cursor-not-allowed'
                   }`}
                 >
@@ -683,7 +666,7 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
                       </span>
                     </>
                   )}
-                </motion.button>
+                </button>
               </div>
             </div>
 
@@ -715,34 +698,27 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
               )}
 
               {/* AI Drift & Compatibility Report Banner */}
-              <AnimatePresence>
-                {aiAdvisory && (
-                  <motion.div
-                    initial={{ opacity: 0, y: -8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -8 }}
-                    className="p-4 rounded-3xl glass-liquid-subtle border border-violet-500/35 flex items-start justify-between gap-3"
-                  >
-                    <div className="space-y-1.5 text-xs ink-primary leading-relaxed whitespace-pre-wrap break-words min-w-0 flex-1">
-                      <div className="flex items-center gap-2 flex-wrap font-display text-xs font-bold text-violet-700 dark:text-violet-300">
-                        <Brain className="w-4 h-4 shrink-0" />
-                        <span>{isBg ? 'AI Доклад' : 'AI Drift Report'} ({aiAdvisory.modelUsed})</span>
-                        <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-mono text-[10.5px]">
-                          {isBg ? `Сигурност: ${aiAdvisory.securityScore}/100` : `Score: ${aiAdvisory.securityScore}/100`}
-                        </span>
-                      </div>
-                      <div className="break-words ink-secondary">{aiAdvisory.analysis}</div>
+              {aiAdvisory && (
+                <div className="motion-fade-in p-4 rounded-3xl glass-liquid-subtle border border-violet-500/35 flex items-start justify-between gap-3">
+                  <div className="space-y-1.5 text-xs ink-primary leading-relaxed whitespace-pre-wrap break-words min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap font-display text-xs font-bold text-violet-700 dark:text-violet-300">
+                      <Brain className="w-4 h-4 shrink-0" />
+                      <span>{isBg ? 'AI Доклад' : 'AI Drift Report'} ({aiAdvisory.modelUsed})</span>
+                      <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-mono text-[10.5px]">
+                        {isBg ? `Сигурност: ${aiAdvisory.securityScore}/100` : `Score: ${aiAdvisory.securityScore}/100`}
+                      </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setAiAdvisory(null)}
-                      className="w-8 h-8 rounded-full liquid-control-pill flex items-center justify-center ink-secondary hover:ink-primary cursor-pointer shrink-0"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </motion.div>
-                )}
-              </AnimatePresence>
+                    <div className="break-words ink-secondary">{aiAdvisory.analysis}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAiAdvisory(null)}
+                    className="w-8 h-8 rounded-full liquid-control-pill flex items-center justify-center ink-secondary hover:ink-primary cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {/* 3 Hero KPI Summary Cards */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -870,20 +846,13 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
                     <button
                       key={cat.id}
                       type="button"
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        setFilterCategory(cat.id);
-                      }}
+                      onClick={() => setFilterCategory(cat.id)}
                       className={`relative px-3.5 py-1.5 rounded-full transition-colors whitespace-nowrap text-xs font-display font-semibold cursor-pointer shrink-0 z-10 ${
                         active ? 'preserve-white' : 'ink-secondary hover:ink-primary'
                       }`}
                     >
                       {active && (
-                        <motion.div
-                          layoutId="systemUpdateCategoryPill"
-                          transition={SPRING_BUBBLY}
-                          className="absolute inset-0 rounded-full liquid-hero-btn -z-10 transform-gpu"
-                        />
+                        <span className="absolute inset-0 rounded-full liquid-hero-btn -z-10 motion-pill-pop" />
                       )}
                       <span>{cat.label}</span>
                     </button>
@@ -994,69 +963,62 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
                         </div>
                       </div>
 
-                      <AnimatePresence initial={false}>
-                        {isExpanded && (
-                          <motion.div
-                            initial={{ height: 0, opacity: 0 }}
-                            animate={{ height: 'auto', opacity: 1 }}
-                            exit={{ height: 0, opacity: 0 }}
-                            className="overflow-hidden"
-                          >
-                            <div className="mt-3 pt-3 border-t border-[var(--surface-border-subtle)] space-y-2 text-[11px]">
-                              <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                      {isExpanded && (
+                        <div className="motion-fade-in overflow-hidden">
+                          <div className="mt-3 pt-3 border-t border-[var(--surface-border-subtle)] space-y-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                              <span className="px-2.5 py-0.5 rounded-full liquid-terminal-entry border border-[var(--surface-border-subtle)] ink-secondary">
+                                Current: <strong className="ink-primary">{comp.currentVersion}</strong>
+                              </span>
+                              <span className="px-2.5 py-0.5 rounded-full liquid-terminal-entry border border-[var(--surface-border-subtle)] ink-secondary">
+                                Latest: <strong className="text-[var(--theme-accent)]">{comp.latestVersion}</strong>
+                              </span>
+                              {comp.sha256 && (
                                 <span className="px-2.5 py-0.5 rounded-full liquid-terminal-entry border border-[var(--surface-border-subtle)] ink-secondary">
-                                  Current: <strong className="ink-primary">{comp.currentVersion}</strong>
+                                  SHA-256: <strong className="ink-primary">{comp.sha256.slice(0, 16)}…</strong>
                                 </span>
-                                <span className="px-2.5 py-0.5 rounded-full liquid-terminal-entry border border-[var(--surface-border-subtle)] ink-secondary">
-                                  Latest: <strong className="text-[var(--theme-accent)]">{comp.latestVersion}</strong>
-                                </span>
-                                {comp.sha256 && (
-                                  <span className="px-2.5 py-0.5 rounded-full liquid-terminal-entry border border-[var(--surface-border-subtle)] ink-secondary">
-                                    SHA-256: <strong className="ink-primary">{comp.sha256.slice(0, 16)}…</strong>
-                                  </span>
-                                )}
-                                {comp.ed25519Status && (
-                                  <span className="px-2.5 py-0.5 rounded-full liquid-terminal-entry border border-[var(--surface-border-subtle)] ink-secondary">
-                                    Sig: <strong className="ink-primary">{comp.ed25519Status}</strong>
-                                  </span>
-                                )}
-                              </div>
-                              <p className="ink-secondary">{comp.driftDescription} · {comp.compatibilityRequirement}</p>
-                              {comp.mirrors && (comp.mirrors.github || comp.mirrors.gitlab || comp.mirrors.local) && (
-                                <div className="flex flex-wrap items-center gap-2">
-                                  {comp.mirrors.github && (
-                                    <a
-                                      href={comp.mirrors.github}
-                                      target="_blank"
-                                      rel="noreferrer"
-                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full liquid-control-pill text-[10.5px] font-semibold text-[var(--theme-accent)] hover:underline"
-                                    >
-                                      <span>GitHub Release</span>
-                                      <ExternalLink className="w-3 h-3" />
-                                    </a>
-                                  )}
-                                  {comp.mirrors.gitlab && (
-                                    <a
-                                      href={comp.mirrors.gitlab}
-                                      target="_blank"
-                                      rel="noreferrer"
-                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full liquid-control-pill text-[10.5px] font-semibold text-[var(--theme-accent)] hover:underline"
-                                    >
-                                      <span>GitLab Mirror</span>
-                                      <ExternalLink className="w-3 h-3" />
-                                    </a>
-                                  )}
-                                </div>
                               )}
-                              {comp.releaseNotes && (
-                                <div className="p-2.5 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] ink-secondary leading-relaxed whitespace-pre-wrap max-h-40 overflow-y-auto bouncy-scroll">
-                                  {comp.releaseNotes}
-                                </div>
+                              {comp.ed25519Status && (
+                                <span className="px-2.5 py-0.5 rounded-full liquid-terminal-entry border border-[var(--surface-border-subtle)] ink-secondary">
+                                  Sig: <strong className="ink-primary">{comp.ed25519Status}</strong>
+                                </span>
                               )}
                             </div>
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
+                            <p className="ink-secondary">{comp.driftDescription} · {comp.compatibilityRequirement}</p>
+                            {comp.mirrors && (comp.mirrors.github || comp.mirrors.gitlab || comp.mirrors.local) && (
+                              <div className="flex flex-wrap items-center gap-2">
+                                {comp.mirrors.github && (
+                                  <a
+                                    href={comp.mirrors.github}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full liquid-control-pill text-[10.5px] font-semibold text-[var(--theme-accent)] hover:underline"
+                                  >
+                                    <span>GitHub Release</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
+                                {comp.mirrors.gitlab && (
+                                  <a
+                                    href={comp.mirrors.gitlab}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full liquid-control-pill text-[10.5px] font-semibold text-[var(--theme-accent)] hover:underline"
+                                  >
+                                    <span>GitLab Mirror</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
+                              </div>
+                            )}
+                            {comp.releaseNotes && (
+                              <div className="p-2.5 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] ink-secondary leading-relaxed whitespace-pre-wrap max-h-40 overflow-y-auto bouncy-scroll">
+                                {comp.releaseNotes}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
 
                       {isUpdating && (
                         <div className="mt-3 w-full bg-[var(--surface-border-subtle)] rounded-full h-2 overflow-hidden">
@@ -1075,10 +1037,7 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
               <div className="rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] overflow-hidden">
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    setShowAuditLog((v) => !v);
-                  }}
+                  onClick={() => setShowAuditLog((v) => !v)}
                   className="w-full px-4 py-3 flex items-center justify-between gap-2 text-xs font-display font-bold ink-primary hover:bg-[var(--surface-pill-hover)] transition cursor-pointer"
                 >
                   <span className="flex items-center gap-2">
@@ -1090,31 +1049,24 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
                   </span>
                   {showAuditLog ? <ChevronUp className="w-4 h-4 ink-muted shrink-0" /> : <ChevronDown className="w-4 h-4 ink-muted shrink-0" />}
                 </button>
-                <AnimatePresence initial={false}>
-                  {showAuditLog && (
-                    <motion.div
-                      initial={{ height: 0, opacity: 0 }}
-                      animate={{ height: 'auto', opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }}
-                      className="overflow-hidden border-t border-[var(--surface-border-subtle)]"
-                    >
-                      <div className="p-3">
-                        <div className="liquid-terminal-entry rounded-xl p-3 max-h-36 overflow-y-auto bouncy-scroll space-y-1 border border-[var(--surface-border-subtle)] ink-secondary font-mono text-[10.5px]">
-                          {updateLogs.slice(-16).map((entry) => (
-                            <div key={entry.id} className="leading-snug break-words">
-                              {entry.text}
-                            </div>
-                          ))}
-                        </div>
+                {showAuditLog && (
+                  <div className="motion-fade-in overflow-hidden border-t border-[var(--surface-border-subtle)]">
+                    <div className="p-3">
+                      <div className="liquid-terminal-entry rounded-xl p-3 max-h-36 overflow-y-auto bouncy-scroll space-y-1 border border-[var(--surface-border-subtle)] ink-secondary font-mono text-[10.5px]">
+                        {updateLogs.slice(-16).map((entry) => (
+                          <div key={entry.id} className="leading-snug break-words">
+                            {entry.text}
+                          </div>
+                        ))}
                       </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
-          </motion.div>
+          </div>
         </div>
       )}
-    </AnimatePresence>
+    </Presence>
   );
 };

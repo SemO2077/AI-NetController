@@ -35,8 +35,6 @@ import {
   LayoutGrid,
   X,
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { HostDevice, WolPacketPayload, WolPacketTriggerSource, WolSchedule } from '../../types';
 import { WolEnergyCalculator } from '../wol/WolEnergyCalculator';
 import { WolHistoryLogViewer } from '../wol/WolHistoryLogViewer';
@@ -44,6 +42,7 @@ import { AuditLogViewer, ExecutionAuditEntry } from './AuditLogViewer';
 import { useTranslation } from '../../i18n/useTranslation';
 import { LanguageToggle } from '../ui/LanguageToggle';
 import { ThemeQuickControls } from '../ui/ThemeQuickControls';
+import { Presence } from '../ui/Presence';
 import {
   useUIStore,
   ThemeMode,
@@ -52,13 +51,6 @@ import {
   GlassIntensityPreset,
   AmbientModePreset,
 } from '../../store/uiStore';
-import {
-  SPRING_POP,
-  SPRING_BUBBLY,
-  SPRING_JELLY,
-  POPOVER_BUBBLE_VARIANTS,
-  MODAL_BUBBLE_VARIANTS,
-} from '../../utils/springPhysics';
 import { APP_VERSION_TAG } from '../../constants/version';
 
 type SettingsHubTab = 'overview' | 'appearance' | 'wol' | 'audit' | 'ai_security';
@@ -82,17 +74,12 @@ const CyberToggle = React.memo(
     onChange: (v: boolean) => void;
     label?: string;
   }) => (
-    <motion.button
+    <button
       type="button"
       role="switch"
       aria-checked={checked}
-      whileTap={{ scale: 0.9 }}
-      transition={SPRING_POP}
-      onClick={() => {
-        triggerHapticFeedback('light');
-        onChange(!checked);
-      }}
-      className="p-1.5 min-w-[44px] min-h-[40px] flex items-center justify-center shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)] rounded-full"
+      onClick={() => onChange(!checked)}
+      className="motion-btn p-1.5 min-w-[44px] min-h-[40px] flex items-center justify-center shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)] rounded-full"
       aria-label={label}
     >
       <div
@@ -100,14 +87,13 @@ const CyberToggle = React.memo(
           checked ? 'liquid-hero-btn border-white/45' : 'liquid-control-pill'
         }`}
       >
-        <motion.div
-          initial={false}
-          animate={{ x: checked ? 20 : 0, scale: checked ? 1.04 : 0.96 }}
-          transition={SPRING_BUBBLY}
-          className="w-5.5 h-5.5 rounded-full bg-white shadow-[0_2px_8px_rgba(15,23,42,0.28)]"
+        <div
+          className={`w-5.5 h-5.5 rounded-full bg-white shadow-[0_2px_8px_rgba(15,23,42,0.28)] transition-transform duration-200 ${
+            checked ? 'translate-x-5 scale-[1.04]' : 'translate-x-0 scale-[0.96]'
+          }`}
         />
       </div>
-    </motion.button>
+    </button>
   )
 );
 CyberToggle.displayName = 'CyberToggle';
@@ -305,7 +291,6 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
   const handleDeleteCustomModel = async (modelId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (DEFAULT_BUILTIN_MODEL_IDS.has(modelId)) return;
-    triggerHapticFeedback('medium');
     setSettingsSyncError(null);
     try {
       const res = await fetch(`/api/ai/models/${encodeURIComponent(modelId)}`, {
@@ -494,7 +479,6 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
         setNewModelApiKey('');
         setAddModelError(null);
         setIsAddModelOpen(false);
-        triggerHapticFeedback('medium');
       } else {
         setAddModelError(
           data.error || (isBg ? `Грешка при запазване (HTTP ${res.status})` : `Failed to save model (HTTP ${res.status})`)
@@ -684,20 +668,13 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => {
-                  triggerHapticFeedback('selection');
-                  setActiveSettingsTab(tab.id);
-                }}
+                onClick={() => setActiveSettingsTab(tab.id)}
                 className={`relative h-9 px-2.5 sm:px-3.5 rounded-full text-xs font-display font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer ${
                   active ? 'preserve-white' : 'ink-secondary hover:ink-primary'
                 }`}
               >
                 {active && (
-                  <motion.div
-                    layoutId="settingsHubActiveTab"
-                    transition={SPRING_JELLY}
-                    className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none"
-                  />
+                  <span className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none motion-pill-pop" />
                 )}
                 <TabIcon className="w-3.5 h-3.5 relative z-10 shrink-0" />
                 <span className="relative z-10">{tab.label}</span>
@@ -728,7 +705,6 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
               } else if (e.key === 'Enter' && searchMatches.length > 0) {
                 e.preventDefault();
                 const first = searchMatches[0];
-                triggerHapticFeedback('light');
                 setActiveSettingsTab(first.tab);
                 if (first.action) first.action();
                 setSettingsSearch('');
@@ -751,61 +727,53 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
       </div>
 
       {/* Instant Live Search Jump Results */}
-      <AnimatePresence>
-        {settingsSearch.trim() && (
-          <motion.div
-            initial={{ opacity: 0, y: -6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            className="glass-liquid rounded-[24px] p-3.5 space-y-2"
-          >
-            <div className="flex items-center justify-between gap-2 px-1">
-              <div className="text-[11px] font-mono font-bold text-cyan-400">
-                {searchMatches.length > 0
-                  ? isBg
-                    ? `Намерени настройки (${searchMatches.length})`
-                    : `Matching settings (${searchMatches.length})`
-                  : isBg
-                  ? 'Няма намерени настройки за това търсене'
-                  : 'No settings match your search'}
-              </div>
-              {searchMatches.length > 0 && (
-                <span className="hidden sm:inline text-[10px] font-mono ink-muted">
-                  Enter ↵ · Esc
-                </span>
-              )}
+      {settingsSearch.trim() && (
+        <div className="glass-liquid rounded-[24px] p-3.5 space-y-2 motion-fade-in">
+          <div className="flex items-center justify-between gap-2 px-1">
+            <div className="text-[11px] font-mono font-bold text-cyan-400">
+              {searchMatches.length > 0
+                ? isBg
+                  ? `Намерени настройки (${searchMatches.length})`
+                  : `Matching settings (${searchMatches.length})`
+                : isBg
+                ? 'Няма намерени настройки за това търсене'
+                : 'No settings match your search'}
             </div>
             {searchMatches.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                {searchMatches.map((m) => {
-                  const tabMeta = settingsTabs.find((st) => st.id === m.tab);
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        setActiveSettingsTab(m.tab);
-                        if (m.action) m.action();
-                        setSettingsSearch('');
-                      }}
-                      className="px-3 py-1.5 rounded-full liquid-control-pill text-xs font-semibold ink-primary flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <span>{m.title}</span>
-                      {tabMeta && (
-                        <span className="px-1.5 py-0.5 rounded-full bg-cyan-500/12 text-[10px] font-mono ink-secondary">
-                          {tabMeta.label}
-                        </span>
-                      )}
-                      <ChevronRight className="w-3 h-3 text-cyan-400 shrink-0" />
-                    </button>
-                  );
-                })}
-              </div>
+              <span className="hidden sm:inline text-[10px] font-mono ink-muted">
+                Enter ↵ · Esc
+              </span>
             )}
-          </motion.div>
-        )}
-      </AnimatePresence>
+          </div>
+          {searchMatches.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {searchMatches.map((m) => {
+                const tabMeta = settingsTabs.find((st) => st.id === m.tab);
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveSettingsTab(m.tab);
+                      if (m.action) m.action();
+                      setSettingsSearch('');
+                    }}
+                    className="px-3 py-1.5 rounded-full liquid-control-pill text-xs font-semibold ink-primary flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span>{m.title}</span>
+                    {tabMeta && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-cyan-500/12 text-[10px] font-mono ink-secondary">
+                        {tabMeta.label}
+                      </span>
+                    )}
+                    <ChevronRight className="w-3 h-3 text-cyan-400 shrink-0" />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* =====================================================================
           TAB: APPEARANCE — APPLE LIQUID GLASS STUDIO
@@ -816,10 +784,7 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
           <div className="p-4 sm:px-5 flex items-center justify-between gap-3 flex-wrap">
             <button
               type="button"
-              onClick={() => {
-                triggerHapticFeedback('light');
-                toggleCustomizationOpen();
-              }}
+              onClick={toggleCustomizationOpen}
               className="flex items-center gap-3 min-w-0 flex-1 text-left"
             >
               <div className="w-10 h-10 squircle-badge squircle-violet flex items-center justify-center shrink-0">
@@ -865,16 +830,10 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
 
             <div className="flex items-center gap-2 shrink-0 ml-auto">
               {isCustomizationOpen && (
-                <motion.button
+                <button
                   type="button"
-                  whileHover={{ scale: 1.05 }}
-                  whileTap={{ scale: 0.91 }}
-                  transition={SPRING_POP}
-                  onClick={() => {
-                    triggerHapticFeedback('medium');
-                    resetAppearance();
-                  }}
-                  className="h-8.5 px-3 rounded-full liquid-control-pill text-[11px] font-mono font-semibold flex items-center gap-1.5 cursor-pointer"
+                  onClick={resetAppearance}
+                  className="motion-btn-sm h-8.5 px-3 rounded-full liquid-control-pill text-[11px] font-mono font-semibold flex items-center gap-1.5 cursor-pointer"
                   title={
                     language === 'bg'
                       ? 'Възстанови стандартния Daylight + Iridescent Violet облик'
@@ -883,19 +842,13 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                 >
                   <RotateCcw className="w-3 h-3" />
                   <span>{language === 'bg' ? 'Нулирай' : 'Reset'}</span>
-                </motion.button>
+                </button>
               )}
 
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.05 }}
-                whileTap={{ scale: 0.91 }}
-                transition={SPRING_POP}
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  toggleCustomizationOpen();
-                }}
-                className="h-8.5 px-3.5 rounded-full liquid-hero-btn text-[11px] font-mono font-bold flex items-center gap-1.5 cursor-pointer"
+                onClick={toggleCustomizationOpen}
+                className="motion-btn-sm h-8.5 px-3.5 rounded-full liquid-hero-btn text-[11px] font-mono font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 {isCustomizationOpen ? (
                   <>
@@ -913,19 +866,12 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                     isCustomizationOpen ? 'rotate-180' : ''
                   }`}
                 />
-              </motion.button>
+              </button>
             </div>
           </div>
 
-          <AnimatePresence initial={false}>
-            {isCustomizationOpen && (
-              <motion.div
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: 'auto', opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                transition={{ duration: 0.22 }}
-                className="border-t border-white/[0.08] divide-y divide-white/[0.08] overflow-hidden"
-              >
+          {isCustomizationOpen && (
+            <div className="motion-fade-in border-t border-white/[0.08] divide-y divide-white/[0.08] overflow-hidden">
                 {/* 0. Theme Polarity: Bright Daylight Glass vs Vibrant Dark */}
                 <div className="p-4 sm:px-5 space-y-3">
                   <div className="flex items-center justify-between">
@@ -973,17 +919,11 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                       const active = themeMode === mode.id;
                       const ModeIcon = mode.icon;
                       return (
-                        <motion.button
+                        <button
                           key={mode.id}
                           type="button"
-                          whileHover={{ scale: 1.02 }}
-                          whileTap={{ scale: 0.96 }}
-                          transition={SPRING_POP}
-                          onClick={() => {
-                            triggerHapticFeedback('selection');
-                            setThemeMode(mode.id);
-                          }}
-                          className={`p-3 rounded-2xl border flex items-center gap-3 text-left transition cursor-pointer ${
+                          onClick={() => setThemeMode(mode.id)}
+                          className={`motion-btn-sm p-3 rounded-2xl border flex items-center gap-3 text-left transition cursor-pointer ${
                             active
                               ? 'glass-liquid-elevated iridescent-active-rim'
                               : 'glass-liquid-subtle hover:border-cyan-400/40'
@@ -1005,7 +945,7 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                             </div>
                             <p className="text-[11px] ink-muted truncate mt-0.5">{mode.desc}</p>
                           </div>
-                        </motion.button>
+                        </button>
                       );
                     })}
                   </div>
@@ -1070,17 +1010,11 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                     ).map((item) => {
                       const isSelected = accentColor === item.id;
                       return (
-                        <motion.button
+                        <button
                           key={item.id}
                           type="button"
-                          whileHover={{ scale: 1.04, y: -1 }}
-                          whileTap={{ scale: 0.93 }}
-                          transition={SPRING_POP}
-                          onClick={() => {
-                            triggerHapticFeedback('selection');
-                            setAccentColor(item.id);
-                          }}
-                          className={`p-2.5 rounded-2xl border flex items-center gap-2.5 text-left transition cursor-pointer ${
+                          onClick={() => setAccentColor(item.id)}
+                          className={`motion-btn-sm p-2.5 rounded-2xl border flex items-center gap-2.5 text-left transition cursor-pointer ${
                             isSelected
                               ? 'glass-liquid-elevated iridescent-active-rim'
                               : 'glass-liquid-subtle hover:border-cyan-400/40'
@@ -1097,7 +1031,7 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                             </div>
                             <div className="text-[10px] ink-muted truncate">{item.desc}</div>
                           </div>
-                        </motion.button>
+                        </button>
                       );
                     })}
                   </div>
@@ -1146,17 +1080,11 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                       ).map((g) => {
                         const active = glassIntensity === g.id;
                         return (
-                          <motion.button
+                          <button
                             key={g.id}
                             type="button"
-                            whileHover={{ scale: 1.03 }}
-                            whileTap={{ scale: 0.94 }}
-                            transition={SPRING_POP}
-                            onClick={() => {
-                              triggerHapticFeedback('selection');
-                              setGlassIntensity(g.id);
-                            }}
-                            className={`p-2.5 rounded-2xl border text-left transition flex flex-col justify-between cursor-pointer ${
+                            onClick={() => setGlassIntensity(g.id)}
+                            className={`motion-btn-sm p-2.5 rounded-2xl border text-left transition flex flex-col justify-between cursor-pointer ${
                               active
                                 ? 'liquid-hero-btn preserve-white'
                                 : 'glass-liquid-subtle ink-primary'
@@ -1169,7 +1097,7 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                             <div className={`text-[10px] leading-snug mt-1 ${active ? 'opacity-90' : 'ink-muted'}`}>
                               {g.desc}
                             </div>
-                          </motion.button>
+                          </button>
                         );
                       })}
                     </div>
@@ -1212,17 +1140,11 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                       ).map((m) => {
                         const active = ambientMode === m.id;
                         return (
-                          <motion.button
+                          <button
                             key={m.id}
                             type="button"
-                            whileHover={{ scale: 1.03 }}
-                            whileTap={{ scale: 0.94 }}
-                            transition={SPRING_POP}
-                            onClick={() => {
-                              triggerHapticFeedback('selection');
-                              setAmbientMode(m.id);
-                            }}
-                            className={`p-2.5 rounded-2xl border text-left transition flex flex-col justify-between cursor-pointer ${
+                            onClick={() => setAmbientMode(m.id)}
+                            className={`motion-btn-sm p-2.5 rounded-2xl border text-left transition flex flex-col justify-between cursor-pointer ${
                               active
                                 ? 'liquid-hero-btn preserve-white'
                                 : 'glass-liquid-subtle ink-primary'
@@ -1235,7 +1157,7 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                             <div className={`text-[10px] leading-snug mt-1 ${active ? 'opacity-90' : 'ink-muted'}`}>
                               {m.desc}
                             </div>
-                          </motion.button>
+                          </button>
                         );
                       })}
                     </div>
@@ -1286,18 +1208,12 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                     ).map((f) => {
                       const isSelected = fontFamily === f.id;
                       return (
-                        <motion.button
+                        <button
                           key={f.id}
                           type="button"
-                          whileHover={{ scale: 1.03 }}
-                          whileTap={{ scale: 0.94 }}
-                          transition={SPRING_POP}
-                          onClick={() => {
-                            triggerHapticFeedback('selection');
-                            setFontFamily(f.id);
-                          }}
+                          onClick={() => setFontFamily(f.id)}
                           style={f.sampleStyle}
-                          className={`px-3 py-2.5 rounded-2xl border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
+                          className={`motion-btn-sm px-3 py-2.5 rounded-2xl border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
                             isSelected
                               ? 'liquid-hero-btn preserve-white'
                               : 'glass-liquid-subtle ink-primary'
@@ -1310,14 +1226,13 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                             </div>
                           </div>
                           <span className="text-sm font-extrabold shrink-0">Aa</span>
-                        </motion.button>
+                        </button>
                       );
                     })}
                   </div>
                 </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+            </div>
+          )}
         </div>
       </div>
       )}
@@ -1355,21 +1270,15 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                 </p>
               </div>
             </div>
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.04 }}
-              whileTap={{ scale: 0.93 }}
-              transition={SPRING_POP}
-              onClick={() => {
-                triggerHapticFeedback('light');
-                setActiveSettingsTab('appearance');
-              }}
-              className="h-9 px-4 rounded-full liquid-hero-btn text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 ml-auto"
+              onClick={() => setActiveSettingsTab('appearance')}
+              className="motion-btn-sm h-9 px-4 rounded-full liquid-hero-btn text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 ml-auto"
             >
               <Palette className="w-3.5 h-3.5" />
               <span>{isBg ? 'Отвори Студио' : 'Open Studio'}</span>
               <ChevronRight className="w-3.5 h-3.5" />
-            </motion.button>
+            </button>
           </div>
 
           {/* Quick-Launch Control Centers */}
@@ -1380,16 +1289,10 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
               {/* 1. Pair Phone & PC */}
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ y: -2, scale: 1.02 }}
-                whileTap={{ scale: 0.95 }}
-                transition={SPRING_POP}
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  useUIStore.getState().openModal('quickSetup');
-                }}
-                className="glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
+                onClick={() => useUIStore.getState().openModal('quickSetup')}
+                className="motion-btn-sm glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
               >
                 <div className="w-10 h-10 squircle-badge squircle-emerald flex items-center justify-center shrink-0">
                   <QrCode className="w-5 h-5 icon-bubbly" />
@@ -1402,19 +1305,13 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                     {isBg ? '1-клик QR код и 6-цифрен PIN' : '1-Tap QR & 6-Digit PIN Setup'}
                   </div>
                 </div>
-              </motion.button>
+              </button>
 
               {/* 2. PC Daemon Control Center */}
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ y: -2, scale: 1.02 }}
-                whileTap={{ scale: 0.95 }}
-                transition={SPRING_POP}
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  useUIStore.getState().openModal('pcDaemonGui');
-                }}
-                className="glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
+                onClick={() => useUIStore.getState().openModal('pcDaemonGui')}
+                className="motion-btn-sm glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
               >
                 <div className="w-10 h-10 squircle-badge squircle-hero flex items-center justify-center shrink-0">
                   <Monitor className="w-5 h-5 icon-bubbly" />
@@ -1428,19 +1325,15 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                     <span className="line-clamp-1">{isBg ? 'Защита и Сесии' : 'Safeguards & Peers'}</span>
                   </div>
                 </div>
-              </motion.button>
+              </button>
 
               {/* 3. System & AI Update Center */}
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ y: -2, scale: 1.02 }}
-                whileTap={{ scale: 0.95 }}
-                transition={SPRING_POP}
                 onClick={() => {
-                  triggerHapticFeedback('light');
                   if (onOpenUpdateCenter) onOpenUpdateCenter();
                 }}
-                className="glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
+                className="motion-btn-sm glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
               >
                 <div className="w-10 h-10 squircle-badge squircle-sky flex items-center justify-center shrink-0">
                   <RefreshCw className="w-5 h-5 icon-spin-bubbly" />
@@ -1453,19 +1346,13 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                     Beta {APP_VERSION_TAG} • AI-NET/3.0
                   </div>
                 </div>
-              </motion.button>
+              </button>
 
               {/* 4. WoL & Energy Hub Shortcut */}
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ y: -2, scale: 1.02 }}
-                whileTap={{ scale: 0.95 }}
-                transition={SPRING_POP}
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setActiveSettingsTab('wol');
-                }}
-                className="glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
+                onClick={() => setActiveSettingsTab('wol')}
+                className="motion-btn-sm glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
               >
                 <div className="w-10 h-10 squircle-badge squircle-amber flex items-center justify-center shrink-0">
                   <Zap className="w-5 h-5" />
@@ -1478,19 +1365,13 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                     {isBg ? 'Magic пакети, графици и CO₂' : 'Magic Packet Log & CO₂ savings'}
                   </div>
                 </div>
-              </motion.button>
+              </button>
 
               {/* 5. Security & Command Audit Log Shortcut */}
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ y: -2, scale: 1.02 }}
-                whileTap={{ scale: 0.95 }}
-                transition={SPRING_POP}
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setActiveSettingsTab('audit');
-                }}
-                className="glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
+                onClick={() => setActiveSettingsTab('audit')}
+                className="motion-btn-sm glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
               >
                 <div className="w-10 h-10 squircle-badge squircle-violet flex items-center justify-center shrink-0">
                   <Terminal className="w-5 h-5" />
@@ -1503,19 +1384,13 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                     {isBg ? 'Команди, HITL и Демон логове' : 'Commands, HITL & Daemon trail'}
                   </div>
                 </div>
-              </motion.button>
+              </button>
 
               {/* 6. Interactive App Guide */}
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ y: -2, scale: 1.02 }}
-                whileTap={{ scale: 0.95 }}
-                transition={SPRING_POP}
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  useUIStore.getState().openModal('onboarding');
-                }}
-                className="glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
+                onClick={() => useUIStore.getState().openModal('onboarding')}
+                className="motion-btn-sm glass-liquid p-3.5 rounded-[24px] text-left flex items-start gap-3 cursor-pointer"
               >
                 <div className="w-10 h-10 squircle-badge squircle-rose flex items-center justify-center shrink-0">
                   <Sparkles className="w-5 h-5 icon-sparkle-live" />
@@ -1528,7 +1403,7 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                     {isBg ? 'Обиколка на функциите и помощ' : 'Guided walkthrough & tips'}
                   </div>
                 </div>
-              </motion.button>
+              </button>
             </div>
           </div>
 
@@ -1542,10 +1417,7 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
               {/* WebSocket Endpoint Config */}
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  onOpenWsConfig();
-                }}
+                onClick={onOpenWsConfig}
                 className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.04] transition cursor-pointer"
               >
                 <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -1582,10 +1454,7 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    void persistSettingPatch({ isAutoDiscovery: !isAutoDiscovery });
-                  }}
+                  onClick={() => void persistSettingPatch({ isAutoDiscovery: !isAutoDiscovery })}
                   className={`px-3.5 py-1.5 h-8.5 rounded-full text-[10.5px] font-mono font-bold uppercase transition shrink-0 cursor-pointer ${
                     isAutoDiscovery
                       ? 'bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border border-emerald-500/45'
@@ -1652,35 +1521,27 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0 ml-auto flex-wrap">
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.04 }}
-                whileTap={{ scale: 0.92 }}
-                transition={SPRING_POP}
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  useUIStore.getState().openModal('wol', { device: hosts?.[0] || null, tab: 'direct' });
-                }}
-                className="h-9 px-3.5 rounded-full squircle-amber preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                onClick={() =>
+                  useUIStore.getState().openModal('wol', { device: hosts?.[0] || null, tab: 'direct' })
+                }
+                className="motion-btn-sm h-9 px-3.5 rounded-full squircle-amber preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 <Zap className="w-3.5 h-3.5" />
                 <span>{isBg ? 'Директен пакет' : 'Direct Wake'}</span>
-              </motion.button>
+              </button>
 
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.04 }}
-                whileTap={{ scale: 0.92 }}
-                transition={SPRING_POP}
                 onClick={() => {
-                  triggerHapticFeedback('light');
                   if (onOpenWolScheduler) onOpenWolScheduler();
                 }}
-                className="h-9 px-4 rounded-full liquid-hero-btn text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                className="motion-btn-sm h-9 px-4 rounded-full liquid-hero-btn text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 <Clock className="w-3.5 h-3.5" />
                 <span>{isBg ? 'Управлявай графици' : 'Manage Schedules'}</span>
-              </motion.button>
+              </button>
             </div>
           </div>
 
@@ -1769,21 +1630,19 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                 </div>
 
                 {/* High-Contrast Liquid Dropdown Menu */}
-                <AnimatePresence>
-                  {isModelDropdownOpen && (
+                <Presence show={isModelDropdownOpen} exitMs={120}>
+                  {(isExiting) => (
                     <div key="model-dropdown-layer">
                       <div
-                        className="fixed inset-0"
+                        className={`fixed inset-0 ${isExiting ? 'motion-fade-out' : 'motion-fade-in'}`}
                         style={{ zIndex: 90, backgroundColor: 'var(--backdrop-scrim)' }}
                         onClick={() => setIsModelDropdownOpen(false)}
                       />
-                      <motion.div
-                        variants={POPOVER_BUBBLE_VARIANTS}
-                        initial="initial"
-                        animate="animate"
-                        exit="exit"
+                      <div
                         style={{ zIndex: 95 }}
-                        className="absolute right-3 top-14 w-80 max-w-[calc(100vw-2rem)] rounded-[24px] dropdown-menu-surface p-2.5 space-y-1 max-h-80 overflow-y-auto bouncy-scroll"
+                        className={`absolute right-3 top-14 w-80 max-w-[calc(100vw-2rem)] rounded-[24px] dropdown-menu-surface p-2.5 space-y-1 max-h-80 overflow-y-auto bouncy-scroll ${
+                          isExiting ? 'motion-popover-out' : 'motion-popover-in'
+                        }`}
                       >
                         <div className="flex items-center justify-between px-2.5 py-1.5 text-[10px] font-mono ink-secondary uppercase tracking-wider border-b border-white/[0.10]">
                           <span>{isBg ? 'Налични AI Модели' : 'Available AI Models'}</span>
@@ -1812,7 +1671,6 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                triggerHapticFeedback('light');
                                 setSelectedModel(m.id);
                                 setTestResult(null);
                                 setIsModelDropdownOpen(false);
@@ -1844,16 +1702,18 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                             )}
                           </div>
                         ))}
-                      </motion.div>
+                      </div>
                     </div>
                   )}
-                </AnimatePresence>
+                </Presence>
 
                 {/* Add Custom AI Model Liquid Glass Modal */}
-                <AnimatePresence>
-                  {isAddModelOpen && (
+                <Presence show={isAddModelOpen}>
+                  {(isExiting) => (
                     <div
-                      className="fixed inset-0 z-[110] flex items-center justify-center p-4 backdrop-blur-md modal-backdrop-scrim"
+                      className={`fixed inset-0 z-[110] flex items-center justify-center p-4 backdrop-blur-md modal-backdrop-scrim ${
+                        isExiting ? 'motion-fade-out' : 'motion-fade-in'
+                      }`}
                       style={{ backgroundColor: 'var(--backdrop-scrim)' }}
                       onClick={(e) => {
                         if (e.target === e.currentTarget && !isSavingModel) {
@@ -1862,15 +1722,13 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                         }
                       }}
                     >
-                      <motion.div
+                      <div
                         role="dialog"
                         aria-modal="true"
                         aria-label={isBg ? 'Добави персонализиран AI модел' : 'Add Custom AI Model'}
-                        variants={MODAL_BUBBLE_VARIANTS}
-                        initial="initial"
-                        animate="animate"
-                        exit="exit"
-                        className="w-full max-w-md max-h-[90dvh] overflow-y-auto bouncy-scroll rounded-[28px] glass-liquid-modal p-5 space-y-4 ink-primary"
+                        className={`w-full max-w-md max-h-[90dvh] overflow-y-auto bouncy-scroll rounded-[28px] glass-liquid-modal p-5 space-y-4 ink-primary ${
+                          isExiting ? 'motion-modal-out' : 'motion-modal-in'
+                        }`}
                       >
                         <div className="flex items-center justify-between border-b border-white/[0.10] pb-3">
                           <h3 className="text-sm sm:text-base font-display font-extrabold text-cyan-400">
@@ -2043,19 +1901,16 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                             </button>
                           </div>
                         </form>
-                      </motion.div>
+                      </div>
                     </div>
                   )}
-                </AnimatePresence>
+                </Presence>
               </div>
 
               {/* Row 2: Persistent AI Memory / Instructions */}
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  onOpenPersistentInstructions();
-                }}
+                onClick={onOpenPersistentInstructions}
                 className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.04] transition cursor-pointer"
               >
                 <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -2077,10 +1932,7 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
               {/* Row 3: Release Binaries & Source Code */}
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  onOpenCodeViewer();
-                }}
+                onClick={onOpenCodeViewer}
                 className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.04] transition cursor-pointer"
               >
                 <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -2237,10 +2089,7 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
               {/* Dedicated Security Audit Log Shortcut */}
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setActiveSettingsTab('audit');
-                }}
+                onClick={() => setActiveSettingsTab('audit')}
                 className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.04] transition cursor-pointer"
               >
                 <div className="flex items-center gap-3 min-w-0 flex-1">

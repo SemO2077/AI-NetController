@@ -24,16 +24,14 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { HostDevice, WolPacketPayload } from '../../types';
-import { motion, AnimatePresence } from 'motion/react';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { useUIStore } from '../../store/uiStore';
 import { useWolHistory } from '../../store/wolHistoryStore';
 import { HostCard } from './HostCard';
 import { generateMagicPacket } from '../../services/wolService';
 import { useTranslation, Language } from '../../i18n/useTranslation';
-import { POPOVER_BUBBLE_VARIANTS, SPRING_JELLY, SPRING_POP } from '../../utils/springPhysics';
 import { ThemeQuickControls } from '../ui/ThemeQuickControls';
-import { getPersistentItem, setPersistentItem } from '../../utils/nativeStorage';
+import { readStorage, writeStorage } from '../../utils/storage';
+import { Presence } from '../ui/Presence';
 
 const LazyNetworkTopologyGraph = React.lazy(() =>
   import('../telemetry/NetworkTopologyGraph').then((module) => ({
@@ -246,7 +244,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   const [pinnedHostIds, setPinnedHostIds] = useState<string[]>(() => {
     try {
       const saved =
-        getPersistentItem('ai_pinned_hosts_v1') || getPersistentItem('cst_pinned_hosts_v1');
+        readStorage('ai_pinned_hosts_v1') || readStorage('cst_pinned_hosts_v1');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) return parsed.filter((id) => typeof id === 'string');
@@ -263,7 +261,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
       setPinnedHostIds((prev) => {
         const wasPinned = prev.includes(hostId);
         const next = wasPinned ? prev.filter((id) => id !== hostId) : [...prev, hostId];
-        setPersistentItem('ai_pinned_hosts_v1', JSON.stringify(next));
+        writeStorage('ai_pinned_hosts_v1', JSON.stringify(next));
         const hostName = hostsRef.current.find((h) => h.id === hostId)?.name || hostId;
         onToast?.(
           wasPinned
@@ -279,19 +277,18 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   const [viewMode, setViewMode] = useState<'grid' | 'topology'>(() => {
     try {
       const saved =
-        getPersistentItem('ai_net_fleet_view_mode') ||
-        getPersistentItem('cst_fleet_view_mode');
+        readStorage('ai_net_fleet_view_mode') ||
+        readStorage('cst_fleet_view_mode');
       if (saved === 'grid' || saved === 'topology') return saved;
     } catch {}
     return 'grid';
   });
 
   useEffect(() => {
-    setPersistentItem('ai_net_fleet_view_mode', viewMode);
+    writeStorage('ai_net_fleet_view_mode', viewMode);
   }, [viewMode]);
 
   const toggleHostExpansion = useCallback((hostId: string) => {
-    triggerHapticFeedback('light');
     setExpandedHostIds((prev) => ({
       ...prev,
       [hostId]: !prev[hostId],
@@ -303,40 +300,34 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   const [confirmWakeAll, setConfirmWakeAll] = useState(false);
 
   const [activeFilter, setActiveFilter] = useState<FleetFilterMode>(() => {
-    try {
-      const saved = getPersistentItem('ai_net_fleet_filter') as FleetFilterMode | null;
-      if (saved && VALID_FILTERS.includes(saved)) return saved;
-    } catch {}
+    const saved = readStorage('ai_net_fleet_filter') as FleetFilterMode | null;
+    if (saved && VALID_FILTERS.includes(saved)) return saved;
     return 'all';
   });
 
   useEffect(() => {
-    setPersistentItem('ai_net_fleet_filter', activeFilter);
+    writeStorage('ai_net_fleet_filter', activeFilter);
   }, [activeFilter]);
 
   const [isSortMenuOpen, setIsSortMenuOpen] = useState(false);
   const [sortMode, setSortMode] = useState<FleetSortMode>(() => {
-    try {
-      const saved = getPersistentItem('wakeflow_fleet_sort_mode');
-      if (saved === 'alphabetical' || saved === 'status' || saved === 'latency' || saved === 'load') {
-        return saved;
-      }
-    } catch {}
+    const saved = readStorage('wakeflow_fleet_sort_mode');
+    if (saved === 'alphabetical' || saved === 'status' || saved === 'latency' || saved === 'load') {
+      return saved;
+    }
     return 'alphabetical';
   });
   const [sortDirection, setSortDirection] = useState<FleetSortDirection>(() => {
-    try {
-      const saved = getPersistentItem('wakeflow_fleet_sort_direction');
-      if (saved === 'asc' || saved === 'desc') {
-        return saved;
-      }
-    } catch {}
+    const saved = readStorage('wakeflow_fleet_sort_direction');
+    if (saved === 'asc' || saved === 'desc') {
+      return saved;
+    }
     return 'asc';
   });
 
   useEffect(() => {
-    setPersistentItem('wakeflow_fleet_sort_mode', sortMode);
-    setPersistentItem('wakeflow_fleet_sort_direction', sortDirection);
+    writeStorage('wakeflow_fleet_sort_mode', sortMode);
+    writeStorage('wakeflow_fleet_sort_direction', sortDirection);
   }, [sortMode, sortDirection]);
 
   useEffect(() => {
@@ -349,7 +340,6 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   }, [isSortMenuOpen]);
 
   const handleSortToggle = useCallback((mode: FleetSortMode) => {
-    triggerHapticFeedback('selection');
     setSortMode((prevMode) => {
       if (prevMode === mode) {
         setSortDirection((prevDir) => (prevDir === 'asc' ? 'desc' : 'asc'));
@@ -430,7 +420,6 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
 
   const handleDiagnoseHost = useCallback(
     (host: HostDevice) => {
-      triggerHapticFeedback('medium');
       const prompt =
         language === 'bg'
           ? `Направи одит на здравето и диагностицирай натоварването на ${host.name} (${host.ip}, CPU: ${host.cpuUsage ?? 0}%, RAM: ${host.ramUsage ?? 0}%). Предложи конкретни действия.`
@@ -446,7 +435,6 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   );
 
   const handleAskAiHost = useCallback((host: HostDevice) => {
-    triggerHapticFeedback('light');
     useUIStore.getState().openAiCompanionWith({
       scope: 'single',
       targetHostIds: [host.id],
@@ -457,7 +445,6 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   const handleWakeClick = useCallback(
     (e: React.MouseEvent, host: HostDevice) => {
       e.stopPropagation();
-      triggerHapticFeedback('heavy');
       if (onSendWol) {
         onSendWol(host);
       } else {
@@ -468,7 +455,6 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   );
 
   const executeWakeAllOffline = useCallback(() => {
-    triggerHapticFeedback('heavy');
     setConfirmWakeAll(false);
     if (offlineHosts.length === 0) return;
 
@@ -489,7 +475,6 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   }, [offlineHosts, onWakeHost, onSendWol, onInspectWolPacket]);
 
   const handleWakeAllOffline = useCallback(() => {
-    triggerHapticFeedback('light');
     if (offlineHosts.length === 0) return;
 
     if (useUIStore.getState().isCommandConfirmations && !confirmWakeAll) {
@@ -645,7 +630,6 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   const CurrentSortIcon = currentSortOption.icon;
   const hasActiveNarrowing = Boolean(searchQuery.trim() || activeFilter !== 'all');
   const resetFilters = useCallback(() => {
-    triggerHapticFeedback('light');
     setSearchQuery('');
     setActiveFilter('all');
   }, []);
@@ -662,16 +646,13 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
               <span className="truncate font-medium">{t('conn_disconnected')}</span>
             </div>
             {onReconnectNetwork && (
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.04 }}
-                whileTap={{ scale: 0.92 }}
-                transition={SPRING_POP}
                 onClick={onReconnectNetwork}
-                className="px-3.5 py-1.5 rounded-full squircle-amber preserve-white text-xs font-bold transition shrink-0"
+                className="motion-btn px-3.5 py-1.5 rounded-full squircle-amber preserve-white text-xs font-bold transition shrink-0"
               >
                 {t('conn_reconnect')}
-              </motion.button>
+              </button>
             )}
           </div>
         )}
@@ -733,13 +714,10 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                   </button>
                 </div>
               ) : (
-                <motion.button
+                <button
                   type="button"
-                  whileHover={{ scale: 1.05, y: -1 }}
-                  whileTap={{ scale: 0.91 }}
-                  transition={SPRING_POP}
                   onClick={handleWakeAllOffline}
-                  className="h-9 px-3.5 rounded-full squircle-amber preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  className="motion-btn h-9 px-3.5 rounded-full squircle-amber preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                   title={
                     language === 'bg'
                       ? `Събуди всички спящи хостове (${offlineCount})`
@@ -750,19 +728,13 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                   <span className="hidden xs:inline">
                     {language === 'bg' ? 'Събуди' : 'Wake All'}
                   </span>
-                </motion.button>
+                </button>
               ))}
 
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.05, y: -1 }}
-              whileTap={{ scale: 0.91 }}
-              transition={SPRING_POP}
-              onClick={() => {
-                triggerHapticFeedback('light');
-                openModal('quickSetup');
-              }}
-              className="h-9 px-3 rounded-full liquid-control-pill text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              onClick={() => openModal('quickSetup')}
+              className="motion-btn h-9 px-3 rounded-full liquid-control-pill text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
               title={
                 language === 'bg'
                   ? 'Сдвояване на компютър и QR настройка'
@@ -773,18 +745,12 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
               <span className="hidden sm:inline">
                 {language === 'bg' ? 'Сдвои PC' : 'Pair PC'}
               </span>
-            </motion.button>
+            </button>
 
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.06, y: -1 }}
-              whileTap={{ scale: 0.9 }}
-              transition={SPRING_POP}
-              onClick={() => {
-                triggerHapticFeedback('selection');
-                setViewMode((prev) => (prev === 'grid' ? 'topology' : 'grid'));
-              }}
-              className="w-9 h-9 rounded-full liquid-control-pill flex items-center justify-center cursor-pointer"
+              onClick={() => setViewMode((prev) => (prev === 'grid' ? 'topology' : 'grid'))}
+              className="motion-btn w-9 h-9 rounded-full liquid-control-pill flex items-center justify-center cursor-pointer"
               title={
                 viewMode === 'grid'
                   ? t('fleet_view_topology')
@@ -797,18 +763,12 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
               ) : (
                 <LayoutGrid className="w-4 h-4 text-cyan-400" />
               )}
-            </motion.button>
+            </button>
 
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.05, y: -1 }}
-              whileTap={{ scale: 0.91 }}
-              transition={SPRING_POP}
-              onClick={() => {
-                triggerHapticFeedback('light');
-                addHostHandler();
-              }}
-              className="h-9 px-3.5 rounded-full liquid-hero-btn font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+              onClick={addHostHandler}
+              className="motion-btn h-9 px-3.5 rounded-full liquid-hero-btn font-bold text-xs flex items-center gap-1.5 cursor-pointer"
               title={t('fleet_add_host_tooltip')}
               aria-label={t('fleet_add_host_aria')}
             >
@@ -816,7 +776,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
               <span className="hidden xs:inline">
                 {language === 'bg' ? 'Добави' : 'Add PC'}
               </span>
-            </motion.button>
+            </button>
           </div>
         </header>
 
@@ -845,10 +805,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
             <div className="flex items-center gap-1.5 flex-wrap shrink-0">
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  openModal('onboarding');
-                }}
+                onClick={() => openModal('onboarding')}
                 className="h-8 px-3 rounded-full liquid-hero-btn preserve-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
@@ -856,10 +813,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setActiveTab('chat');
-                }}
+                onClick={() => setActiveTab('chat')}
                 className="h-8 px-3 rounded-full liquid-control-pill text-[11px] font-bold ink-primary flex items-center gap-1.5 cursor-pointer"
               >
                 <Bot className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
@@ -867,10 +821,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setCompletedOnboarding();
-                }}
+                onClick={() => setCompletedOnboarding()}
                 className="w-8 h-8 rounded-full liquid-control-pill flex items-center justify-center ink-muted hover:ink-primary cursor-pointer"
                 aria-label={language === 'bg' ? 'Скрий' : 'Dismiss checklist'}
               >
@@ -915,10 +866,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  toggleOmnibar();
-                }}
+                onClick={toggleOmnibar}
                 className="hidden lg:inline-flex items-center justify-center h-8 min-w-[44px] px-3 rounded-full liquid-control-pill text-[11px] font-mono font-bold ink-secondary hover:ink-primary"
                 title={t('fleet_spotlight_tooltip')}
               >
@@ -927,36 +875,24 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
             )}
           </div>
 
-          <motion.button
+          <button
             type="button"
-            whileHover={{ scale: 1.05, y: -1 }}
-            whileTap={{ scale: 0.91 }}
-            transition={SPRING_POP}
-            onClick={() => {
-              triggerHapticFeedback('medium');
-              rescanHandler();
-            }}
+            onClick={rescanHandler}
             disabled={isScanning}
-            className="h-11 w-11 sm:w-auto sm:px-4 rounded-full liquid-control-pill text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-45 shrink-0 cursor-pointer"
+            className="motion-btn h-11 w-11 sm:w-auto sm:px-4 rounded-full liquid-control-pill text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-45 shrink-0 cursor-pointer"
             title={t('fleet_rescan_tooltip')}
             aria-label={t('fleet_rescan_aria')}
           >
             <RefreshCw className={`w-4 h-4 text-cyan-400 ${isScanning ? 'animate-spin' : ''}`} />
             <span className="hidden sm:inline">{language === 'bg' ? 'Сканирай' : 'Scan'}</span>
-          </motion.button>
+          </button>
 
           {/* Compact Sort Pill Dropdown */}
           <div className="relative shrink-0">
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.05, y: -1 }}
-              whileTap={{ scale: 0.91 }}
-              transition={SPRING_POP}
-              onClick={() => {
-                triggerHapticFeedback('light');
-                setIsSortMenuOpen((prev) => !prev);
-              }}
-              className="h-11 px-3 sm:px-3.5 rounded-full liquid-control-pill flex items-center gap-1.5 text-xs font-semibold shrink-0 cursor-pointer"
+              onClick={() => setIsSortMenuOpen((prev) => !prev)}
+              className="motion-btn h-11 px-3 sm:px-3.5 rounded-full liquid-control-pill flex items-center gap-1.5 text-xs font-semibold shrink-0 cursor-pointer"
               title={`${t('sort_label')} ${currentSortOption.label}`}
               aria-label={`${t('sort_label')} ${currentSortOption.label}`}
               aria-haspopup="menu"
@@ -969,21 +905,19 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                   isSortMenuOpen ? 'rotate-180' : ''
                 }`}
               />
-            </motion.button>
+            </button>
 
-            <AnimatePresence>
-              {isSortMenuOpen && (
+            <Presence show={isSortMenuOpen} exitMs={120}>
+              {(isExiting) => (
                 <div key="fleet-sort-menu-layer">
                   <div
                     className="fixed inset-0 z-[90]"
                     onClick={() => setIsSortMenuOpen(false)}
                   />
-                  <motion.div
-                    variants={POPOVER_BUBBLE_VARIANTS}
-                    initial="initial"
-                    animate="animate"
-                    exit="exit"
-                    className="absolute right-0 top-12 z-[100] w-52 rounded-3xl dropdown-menu-surface p-2 space-y-1"
+                  <div
+                    className={`absolute right-0 top-12 z-[100] w-52 rounded-3xl dropdown-menu-surface p-2 space-y-1 ${
+                      isExiting ? 'motion-popover-out' : 'motion-popover-in'
+                    }`}
                   >
                     {sortOptions.map((opt) => {
                       const isActive = sortMode === opt.id;
@@ -1012,10 +946,10 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                         </button>
                       );
                     })}
-                  </motion.div>
+                  </div>
                 </div>
               )}
-            </AnimatePresence>
+            </Presence>
           </div>
         </div>
 
@@ -1050,26 +984,16 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
             ].map((chip) => {
               const isActive = activeFilter === chip.id;
               return (
-                <motion.button
+                <button
                   key={chip.id}
                   type="button"
-                  whileHover={{ scale: 1.05 }}
-                  whileTap={{ scale: 0.91 }}
-                  transition={SPRING_POP}
-                  onClick={() => {
-                    triggerHapticFeedback('selection');
-                    setActiveFilter(chip.id);
-                  }}
-                  className={`relative h-8.5 px-3.5 rounded-full text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 shrink-0 cursor-pointer ${
+                  onClick={() => setActiveFilter(chip.id)}
+                  className={`motion-btn relative h-8.5 px-3.5 rounded-full text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 shrink-0 cursor-pointer ${
                     isActive ? 'preserve-white' : 'liquid-control-pill'
                   }`}
                 >
                   {isActive && (
-                    <motion.span
-                      layoutId="fleetActiveFilterPill"
-                      transition={SPRING_JELLY}
-                      className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none"
-                    />
+                    <span className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none motion-pill-pop" />
                   )}
                   {chip.isPinnedChip && (
                     <Star
@@ -1090,22 +1014,16 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                       {chip.count}
                     </span>
                   )}
-                </motion.button>
+                </button>
               );
             })}
           </div>
 
           {onPanicKill && hosts.length > 0 && (
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.05 }}
-              whileTap={{ scale: 0.9 }}
-              transition={SPRING_POP}
-              onClick={() => {
-                triggerHapticFeedback('heavy');
-                onPanicKill();
-              }}
-              className="h-8.5 px-3 rounded-full bg-rose-500/14 border border-rose-500/35 hover:bg-rose-500/22 text-rose-400 text-[11px] font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+              onClick={onPanicKill}
+              className="motion-btn h-8.5 px-3 rounded-full bg-rose-500/14 border border-rose-500/35 hover:bg-rose-500/22 text-rose-400 text-[11px] font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
               title={t('fleet_panic_tooltip')}
               aria-label={t('fleet_panic_aria')}
             >
@@ -1113,7 +1031,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
               <span className="hidden sm:inline">
                 {language === 'bg' ? 'Авариен Стоп' : 'Kill Switch'}
               </span>
-            </motion.button>
+            </button>
           )}
         </div>
 
@@ -1215,10 +1133,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
               <>
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    openModal('onboarding');
-                  }}
+                  onClick={() => openModal('onboarding')}
                   className="h-10 px-4 rounded-full liquid-hero-btn preserve-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                 >
                   <Sparkles className="w-4 h-4" />
@@ -1226,10 +1141,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    openModal('quickSetup');
-                  }}
+                  onClick={() => openModal('quickSetup')}
                   className="h-10 px-4 rounded-full squircle-emerald preserve-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                 >
                   <QrCode className="w-4 h-4" />

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { getPersistentItem, setPersistentItem, syncSystemThemeToAndroid } from '../utils/nativeStorage';
+import { readStorage, writeStorage } from '../utils/storage';
 import { NavTab } from '../components/layout/FloatingPillNav';
 import { Language } from '../i18n/translations';
 
@@ -99,22 +99,6 @@ export interface UIState {
 
 const VALID_THEMES: ThemeMode[] = ['light', 'dark'];
 const VALID_ACCENTS: AccentColorPreset[] = ['violet', 'cyan', 'emerald', 'rose', 'amber', 'cobalt'];
-const ACCENT_HEX_MAP: Record<AccentColorPreset, string> = {
-  violet: '#7c3aed',
-  cyan: '#06b6d4',
-  emerald: '#10b981',
-  rose: '#f43f5e',
-  amber: '#f59e0b',
-  cobalt: '#2563eb',
-};
-const ACCENT_HEX_DARK_MAP: Record<AccentColorPreset, string> = {
-  violet: '#c084fc',
-  cyan: '#22d3ee',
-  emerald: '#34d399',
-  rose: '#fb7185',
-  amber: '#fbbf24',
-  cobalt: '#60a5fa',
-};
 const VALID_FONTS: FontFamilyPreset[] = ['geometric', 'jakarta', 'system', 'mono'];
 const VALID_GLASS: GlassIntensityPreset[] = ['clear', 'balanced', 'frosted'];
 const VALID_AMBIENT: AmbientModePreset[] = ['fluid', 'aurora', 'cyber', 'minimal'];
@@ -135,102 +119,76 @@ export const applyAppearanceToDocument = (prefs: {
   root.setAttribute('data-ambient', prefs.ambientMode);
 
   const canvasHex = prefs.themeMode === 'dark' ? '#090b1c' : '#f1f4ff';
-  const accentHex =
-    prefs.themeMode === 'dark'
-      ? ACCENT_HEX_DARK_MAP[prefs.accentColor] || '#c084fc'
-      : ACCENT_HEX_MAP[prefs.accentColor] || '#7c3aed';
-
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
     metaTheme.setAttribute('content', canvasHex);
   }
-  syncSystemThemeToAndroid(accentHex, canvasHex);
 };
 
 const getInitialOnboardingStatus = (): boolean => {
-  try {
-    return (
-      getPersistentItem('ai_netcontroller_onboarding_completed') === 'true' ||
-      getPersistentItem('cst_onboarding_completed') === 'true'
-    );
-  } catch {
-    return false;
-  }
+  return (
+    readStorage('ai_netcontroller_onboarding_completed') === 'true' ||
+    readStorage('cst_onboarding_completed') === 'true'
+  );
 };
 
 const getInitialLanguage = (): Language => {
-  try {
-    const saved = getPersistentItem('wakeflow_language');
-    if (saved === 'bg' || saved === 'en') return saved;
-    if (typeof navigator !== 'undefined' && navigator.language?.toLowerCase().startsWith('bg')) {
-      return 'bg';
-    }
-  } catch {}
+  const saved = readStorage('wakeflow_language');
+  if (saved === 'bg' || saved === 'en') return saved;
+  if (typeof navigator !== 'undefined' && navigator.language?.toLowerCase().startsWith('bg')) {
+    return 'bg';
+  }
   return 'en';
 };
 
 const getInitialModel = (): string => {
-  try {
-    const saved = getPersistentItem('wakeflow_selected_model');
-    if (saved) {
-      if (/^gemini-(?:1\.[05]|3\.\d)/i.test(saved)) {
-        return 'gemini-2.5-flash';
-      }
-      return saved;
+  const saved = readStorage('wakeflow_selected_model');
+  if (saved) {
+    if (/^gemini-(?:1\.[05]|3\.\d)/i.test(saved)) {
+      return 'gemini-2.5-flash';
     }
-  } catch {}
+    return saved;
+  }
   return 'gemini-2.5-flash';
 };
 
 const getInitialThemeMode = (): ThemeMode => {
-  try {
-    const saved = getPersistentItem('ai_netcontroller_theme_mode') as ThemeMode;
-    if (saved && VALID_THEMES.includes(saved)) return saved;
-  } catch {}
+  const saved = readStorage('ai_netcontroller_theme_mode') as ThemeMode | null;
+  if (saved && VALID_THEMES.includes(saved)) return saved;
   return 'light';
 };
 
 const getInitialAccent = (): AccentColorPreset => {
-  try {
-    const saved = getPersistentItem('ai_netcontroller_accent') as AccentColorPreset;
-    if (saved && VALID_ACCENTS.includes(saved)) return saved;
-  } catch {}
+  const saved = readStorage('ai_netcontroller_accent') as AccentColorPreset | null;
+  if (saved && VALID_ACCENTS.includes(saved)) return saved;
   return 'violet';
 };
 
 const getInitialFont = (): FontFamilyPreset => {
-  try {
-    const saved = getPersistentItem('ai_netcontroller_font') as FontFamilyPreset;
-    if (saved && VALID_FONTS.includes(saved)) return saved;
-  } catch {}
+  const saved = readStorage('ai_netcontroller_font') as FontFamilyPreset | null;
+  if (saved && VALID_FONTS.includes(saved)) return saved;
   return 'geometric';
 };
 
 const getInitialGlass = (): GlassIntensityPreset => {
-  try {
-    const saved = getPersistentItem('ai_netcontroller_glass') as GlassIntensityPreset;
-    if (saved && VALID_GLASS.includes(saved)) return saved;
-  } catch {}
+  const saved = readStorage('ai_netcontroller_glass') as GlassIntensityPreset | null;
+  if (saved && VALID_GLASS.includes(saved)) return saved;
   return 'balanced';
 };
 
 const getInitialAmbient = (): AmbientModePreset => {
-  try {
-    const saved = getPersistentItem('ai_netcontroller_ambient');
-    if (saved === 'vibrant') return 'fluid';
-    if (saved === 'subtle') return 'aurora';
-    if (saved && VALID_AMBIENT.includes(saved as AmbientModePreset)) {
-      return saved as AmbientModePreset;
-    }
-  } catch {}
+  const saved = readStorage('ai_netcontroller_ambient');
+  if (saved === 'vibrant') return 'fluid';
+  if (saved === 'subtle') return 'aurora';
+  if (saved && VALID_AMBIENT.includes(saved as AmbientModePreset)) {
+    return saved as AmbientModePreset;
+  }
   return 'aurora';
 };
 
 const getInitialCustomizationOpen = (): boolean => {
-  try {
-    const saved = getPersistentItem('ai_netcontroller_customization_open');
-    if (saved !== null) return saved === 'true';
-  } catch {}
+  const saved = readStorage('ai_netcontroller_customization_open');
+  if (saved !== null) return saved === 'true';
   return true;
 };
 
@@ -254,7 +212,7 @@ type SecuritySettingsKey = keyof typeof INITIAL_SECURITY_SETTINGS;
 
 const getInitialSecuritySettings = () => {
   try {
-    const raw = getPersistentItem('ai_net_ui_settings_v1');
+    const raw = readStorage('ai_net_ui_settings_v1');
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
@@ -291,7 +249,7 @@ const initialSecuritySettings = getInitialSecuritySettings();
 const persistSecuritySetting = (patch: Partial<Record<SecuritySettingsKey, boolean>>) => {
   try {
     const current = getInitialSecuritySettings();
-    setPersistentItem('ai_net_ui_settings_v1', JSON.stringify({ ...current, ...patch }));
+    writeStorage('ai_net_ui_settings_v1', JSON.stringify({ ...current, ...patch }));
   } catch {}
 };
 
@@ -327,32 +285,24 @@ export const useUIStore = create<UIState>((set, get) => ({
   toggleOmnibar: () => set((state) => ({ isOmnibarOpen: !state.isOmnibarOpen })),
   setOmnibarOpen: (isOpen) => set({ isOmnibarOpen: isOpen }),
   setCompletedOnboarding: () => {
-    try {
-      setPersistentItem('ai_netcontroller_onboarding_completed', 'true');
-      setPersistentItem('cst_onboarding_completed', 'true');
-      setPersistentItem('ai_netcontroller_onboarding_banner_dismissed', 'true');
-      setPersistentItem('cst_onboarding_banner_dismissed', 'true');
-    } catch {}
+    writeStorage('ai_netcontroller_onboarding_completed', 'true');
+    writeStorage('cst_onboarding_completed', 'true');
+    writeStorage('ai_netcontroller_onboarding_banner_dismissed', 'true');
+    writeStorage('cst_onboarding_banner_dismissed', 'true');
     set({ hasCompletedOnboarding: true });
   },
   setLanguage: (lang) => {
-    try {
-      setPersistentItem('wakeflow_language', lang);
-    } catch {}
+    writeStorage('wakeflow_language', lang);
     set({ language: lang });
   },
   toggleLanguage: () =>
     set((state) => {
       const nextLang: Language = state.language === 'bg' ? 'en' : 'bg';
-      try {
-        setPersistentItem('wakeflow_language', nextLang);
-      } catch {}
+      writeStorage('wakeflow_language', nextLang);
       return { language: nextLang };
     }),
   setSelectedModel: (model) => {
-    try {
-      setPersistentItem('wakeflow_selected_model', model);
-    } catch {}
+    writeStorage('wakeflow_selected_model', model);
     set({ selectedModel: model });
   },
   setPendingChatPrompt: (prompt) => set({ pendingChatPrompt: prompt }),
@@ -360,9 +310,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   openAiCompanionWith: (ctx) => set({ activeTab: 'chat', pendingAiContext: ctx }),
 
   setThemeMode: (themeMode) => {
-    try {
-      setPersistentItem('ai_netcontroller_theme_mode', themeMode);
-    } catch {}
+    writeStorage('ai_netcontroller_theme_mode', themeMode);
     const s = get();
     applyAppearanceToDocument({
       themeMode,
@@ -380,9 +328,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   },
 
   setAccentColor: (accentColor) => {
-    try {
-      setPersistentItem('ai_netcontroller_accent', accentColor);
-    } catch {}
+    writeStorage('ai_netcontroller_accent', accentColor);
     const s = get();
     applyAppearanceToDocument({
       themeMode: s.themeMode,
@@ -395,9 +341,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   },
 
   setFontFamily: (fontFamily) => {
-    try {
-      setPersistentItem('ai_netcontroller_font', fontFamily);
-    } catch {}
+    writeStorage('ai_netcontroller_font', fontFamily);
     const s = get();
     applyAppearanceToDocument({
       themeMode: s.themeMode,
@@ -410,9 +354,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   },
 
   setGlassIntensity: (glassIntensity) => {
-    try {
-      setPersistentItem('ai_netcontroller_glass', glassIntensity);
-    } catch {}
+    writeStorage('ai_netcontroller_glass', glassIntensity);
     const s = get();
     applyAppearanceToDocument({
       themeMode: s.themeMode,
@@ -425,9 +367,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   },
 
   setAmbientMode: (ambientMode) => {
-    try {
-      setPersistentItem('ai_netcontroller_ambient', ambientMode);
-    } catch {}
+    writeStorage('ai_netcontroller_ambient', ambientMode);
     const s = get();
     applyAppearanceToDocument({
       themeMode: s.themeMode,
@@ -440,18 +380,14 @@ export const useUIStore = create<UIState>((set, get) => ({
   },
 
   setCustomizationOpen: (open) => {
-    try {
-      setPersistentItem('ai_netcontroller_customization_open', String(open));
-    } catch {}
+    writeStorage('ai_netcontroller_customization_open', String(open));
     set({ isCustomizationOpen: open });
   },
 
   toggleCustomizationOpen: () =>
     set((state) => {
       const next = !state.isCustomizationOpen;
-      try {
-        setPersistentItem('ai_netcontroller_customization_open', String(next));
-      } catch {}
+      writeStorage('ai_netcontroller_customization_open', String(next));
       return { isCustomizationOpen: next };
     }),
 
@@ -463,13 +399,11 @@ export const useUIStore = create<UIState>((set, get) => ({
       glassIntensity: 'balanced' as GlassIntensityPreset,
       ambientMode: 'aurora' as AmbientModePreset,
     };
-    try {
-      setPersistentItem('ai_netcontroller_theme_mode', defaults.themeMode);
-      setPersistentItem('ai_netcontroller_accent', defaults.accentColor);
-      setPersistentItem('ai_netcontroller_font', defaults.fontFamily);
-      setPersistentItem('ai_netcontroller_glass', defaults.glassIntensity);
-      setPersistentItem('ai_netcontroller_ambient', defaults.ambientMode);
-    } catch {}
+    writeStorage('ai_netcontroller_theme_mode', defaults.themeMode);
+    writeStorage('ai_netcontroller_accent', defaults.accentColor);
+    writeStorage('ai_netcontroller_font', defaults.fontFamily);
+    writeStorage('ai_netcontroller_glass', defaults.glassIntensity);
+    writeStorage('ai_netcontroller_ambient', defaults.ambientMode);
     applyAppearanceToDocument(defaults);
     set(defaults);
   },

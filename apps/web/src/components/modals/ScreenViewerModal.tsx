@@ -35,7 +35,6 @@ import {
   ChevronRight,
   EyeOff,
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   HostDevice,
   StreamFpsOption,
@@ -60,7 +59,7 @@ import {
   ScreenTilesPayload,
 } from '../../store/screenStore';
 import { useUIStore } from '../../store/uiStore';
-import { triggerHapticFeedback } from '../../services/hapticService';
+import { usePresence } from '../ui/Presence';
 import { buildHostWsUri, getStoredAuthToken, pairHostWithPin } from '../../services/securityService';
 import { copyToClipboard } from '../../utils/clipboard';
 import { useTranslation } from '../../i18n/useTranslation';
@@ -446,7 +445,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       if (tok) {
         setInlinePin('');
         onConnectWs?.(targetWs);
-        triggerHapticFeedback('heavy');
         showFeedback(isBg ? '✓ Успешно сдвоен! Свързване...' : '✓ Paired! Connecting stream...');
       } else {
         setInlinePairError(
@@ -511,7 +509,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
     const promptText = (customPrompt ?? aiPrompt).trim();
     if (!promptText || !device || isAiBusy) return;
 
-    triggerHapticFeedback('medium');
     if (!customPrompt) setAiPrompt('');
     setIsAiBusy(true);
     setContextMenu(null);
@@ -576,7 +573,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
             ? 'ИИ обработи заявката'
             : 'AI processed instruction'
       );
-      triggerHapticFeedback('medium');
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
       const msg = err instanceof Error ? err.message : 'Request failed';
@@ -598,7 +594,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
   const handleSendKeyboardText = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!keyboardText.trim() || !device) return;
-    triggerHapticFeedback('light');
     const textToSend = keyboardText;
     setKeyboardText('');
     dispatchPcAction(
@@ -676,7 +671,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       const { width: natW, height: natH } = getNativeScreenDimensions();
       const pxX = Math.round((xPct / 100) * natW);
       const pxY = Math.round((yPct / 100) * natH);
-      triggerHapticFeedback('light');
       updateCursorDom(xPct, yPct);
       setContextMenu(null);
       addRipple(
@@ -703,7 +697,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       const { width: natW, height: natH } = getNativeScreenDimensions();
       const pxX = Math.round((xPct / 100) * natW);
       const pxY = Math.round((yPct / 100) * natH);
-      triggerHapticFeedback('heavy');
       updateCursorDom(xPct, yPct);
       addRipple(
         xPct,
@@ -786,7 +779,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
     const { width: natW, height: natH } = getNativeScreenDimensions();
     const pxX = Math.round((xPct / 100) * natW);
     const pxY = Math.round((yPct / 100) * natH);
-    triggerHapticFeedback('medium');
     updateCursorDom(xPct, yPct);
     addRipple(xPct, yPct, 'double', isBg ? `Двоен клик (${pxX}, ${pxY})` : `Double Click (${pxX}, ${pxY})`);
     dispatchPcAction(
@@ -1544,7 +1536,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
     if (!device || !hasFrame || !canvas || canvas.width <= 0 || canvas.height <= 0) return;
     const safeName = (device.name || device.id || 'host').replace(/\s+/g, '_');
     const filename = `capture_${safeName}_${Date.now()}.jpg`;
-    triggerHapticFeedback('medium');
     setLocalCapturing(true);
 
     try {
@@ -1580,12 +1571,10 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
 
     scheduleTimer(() => {
       setLocalCapturing(false);
-      triggerHapticFeedback('medium');
     }, 220);
   };
 
   const toggleFullscreen = () => {
-    triggerHapticFeedback('light');
     setIsFullscreen(!isFullscreen);
   };
 
@@ -1599,7 +1588,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: Activity,
       color: 'text-emerald-700 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/12 hover:bg-emerald-500/20',
       onClick: () => {
-        triggerHapticFeedback('medium');
         setContextMenu(null);
         dispatchPcAction(
           {
@@ -1620,7 +1608,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: Layers,
       color: 'text-sky-700 dark:text-sky-300 border-sky-500/30 bg-sky-500/12 hover:bg-sky-500/20',
       onClick: () => {
-        triggerHapticFeedback('light');
         setContextMenu(null);
         dispatchPcAction(
           { type: 'key_combo', keys: 'win,d' },
@@ -1635,7 +1622,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: AppWindow,
       color: 'text-indigo-700 dark:text-indigo-300 border-indigo-500/30 bg-indigo-500/12 hover:bg-indigo-500/20',
       onClick: () => {
-        triggerHapticFeedback('light');
         setContextMenu(null);
         dispatchPcAction(
           { type: 'key_combo', keys: 'alt,tab' },
@@ -1650,7 +1636,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: FolderOpen,
       color: 'text-amber-700 dark:text-amber-300 border-amber-500/30 bg-amber-500/12 hover:bg-amber-500/20',
       onClick: () => {
-        triggerHapticFeedback('light');
         setContextMenu(null);
         dispatchPcAction(
           { type: 'key_combo', keys: 'win,e' },
@@ -1665,7 +1650,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: Globe,
       color: 'text-sky-700 dark:text-sky-300 border-sky-500/30 bg-sky-500/12 hover:bg-sky-500/20',
       onClick: () => {
-        triggerHapticFeedback('light');
         setContextMenu(null);
         dispatchPcAction(
           {
@@ -1686,7 +1670,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: XCircle,
       color: 'text-rose-700 dark:text-rose-300 border-rose-500/30 bg-rose-500/12 hover:bg-rose-500/20',
       onClick: () => {
-        triggerHapticFeedback('medium');
         setContextMenu(null);
         dispatchPcAction(
           { type: 'key_combo', keys: 'alt,f4' },
@@ -1701,7 +1684,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: ArrowUp,
       color: 'liquid-control-pill ink-primary',
       onClick: () => {
-        triggerHapticFeedback('light');
         dispatchPcAction(
           { type: 'mouse_scroll', dy: 300 },
           isBg ? 'Скрол нагоре' : 'Scrolled Up'
@@ -1715,7 +1697,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: ArrowDown,
       color: 'liquid-control-pill ink-primary',
       onClick: () => {
-        triggerHapticFeedback('light');
         dispatchPcAction(
           { type: 'mouse_scroll', dy: -300 },
           isBg ? 'Скрол надолу' : 'Scrolled Down'
@@ -1729,7 +1710,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: Play,
       color: 'text-violet-700 dark:text-violet-300 border-violet-500/30 bg-violet-500/12 hover:bg-violet-500/20',
       onClick: () => {
-        triggerHapticFeedback('light');
         dispatchPcAction(
           { type: 'media_control', command: 'play_pause' },
           isBg ? 'Медия: Пусни / Пауза' : 'Media: Play / Pause'
@@ -1743,7 +1723,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: VolumeX,
       color: 'liquid-control-pill ink-primary',
       onClick: () => {
-        triggerHapticFeedback('light');
         dispatchPcAction(
           { type: 'media_control', command: 'mute' },
           isBg ? 'Звукът е превключен (Mute)' : 'Toggled System Mute'
@@ -1757,7 +1736,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: Volume2,
       color: 'liquid-control-pill ink-primary',
       onClick: () => {
-        triggerHapticFeedback('light');
         dispatchPcAction(
           { type: 'media_control', command: 'volume_up' },
           isBg ? 'Звукът е увеличен' : 'Volume Increased'
@@ -1771,7 +1749,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       icon: Lock,
       color: 'text-amber-700 dark:text-amber-300 border-amber-500/30 bg-amber-500/12 hover:bg-amber-500/20',
       onClick: () => {
-        triggerHapticFeedback('heavy');
         dispatchPcAction(
           { type: 'lock_pc' },
           isBg ? 'Работната станция е заключена' : 'Workstation Locked'
@@ -1798,13 +1775,11 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
         'Right click center'
       ];
 
+  const { mounted, isExiting } = usePresence(Boolean(isOpen && device));
+  if (!mounted || !device) return null;
+
   return (
-    <AnimatePresence>
-      {isOpen && device ? (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
+        <div
           style={{ backgroundColor: 'var(--backdrop-scrim)' }}
           onClick={(e) => {
             if (e.target === e.currentTarget && !isFullscreen) {
@@ -1813,19 +1788,15 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
           }}
           className={`fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 modal-backdrop-scrim ${
             isFullscreen ? '' : 'backdrop-blur-md'
-          }`}
+          } ${isExiting ? 'motion-fade-out' : 'motion-fade-in'}`}
         >
-        <motion.div
+        <div
           role="dialog"
           aria-modal="true"
           aria-label={isBg ? `Дистанционен екран: ${device.name}` : `Remote Screen: ${device.name}`}
-          initial={{ scale: 0.94, y: 18 }}
-          animate={{ scale: 1, y: 0 }}
-          exit={{ scale: 0.95, y: 16 }}
-          transition={{ type: 'spring', stiffness: 380, damping: 22 }}
           className={`glass-liquid-modal overflow-hidden flex flex-col shadow-2xl transition-all duration-300 ${
             isFullscreen ? 'w-full h-full rounded-none' : 'w-full max-w-6xl max-h-[96dvh] rounded-[28px]'
-          }`}
+          } ${isExiting ? 'motion-modal-out' : 'motion-modal-in'}`}
         >
           {/* Row 1: Primary Header (Identity, Live Telemetry Badges & Core Controls) */}
           <div className="flex items-center justify-between gap-2 px-3.5 sm:px-4 py-2.5 glass-liquid-subtle border-b border-[var(--surface-border-subtle)] shrink-0">
@@ -1890,7 +1861,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  triggerHapticFeedback('light');
                   const nextPaused = !isPaused;
                   setIsPaused(nextPaused);
                   if (!nextPaused) {
@@ -1929,7 +1899,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  triggerHapticFeedback('light');
                   setStreamTimedOut(false);
                   onRefreshFrame?.(undefined, true);
                   showFeedback(isBg ? 'Заявен нов видео кадър' : 'Requested fresh keyframe');
@@ -1995,7 +1964,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                   key={q.id}
                   type="button"
                   onClick={() => {
-                    triggerHapticFeedback('selection');
                     setQuality(q.id);
                     if (isDeviceOnline) {
                       showFeedback(
@@ -2036,7 +2004,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                   key={m.id}
                   type="button"
                   onClick={() => {
-                    triggerHapticFeedback('selection');
                     setQualityMode(m.id);
                     if (isDeviceOnline) {
                       showFeedback(
@@ -2065,7 +2032,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                   key={fpsOpt}
                   type="button"
                   onClick={() => {
-                    triggerHapticFeedback('selection');
                     setTargetFps(fpsOpt);
                     if (isDeviceOnline) {
                       showFeedback(
@@ -2108,10 +2074,7 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                 <button
                   key={z}
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('selection');
-                    setZoomFactor(z);
-                  }}
+                  onClick={() => setZoomFactor(z)}
                   className={`px-2 py-0.5 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
                     zoomFactor === z
                       ? 'liquid-hero-btn preserve-white'
@@ -2133,7 +2096,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                       key={dispIdx}
                       type="button"
                       onClick={() => {
-                        triggerHapticFeedback('light');
                         onSendInputOpcode(0x0d, { monitor: dispIdx });
                         showFeedback(
                           isBg ? `Монитор ${dispIdx}` : `Switched to Display ${dispIdx}`
@@ -2158,7 +2120,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                 <button
                   type="button"
                   onClick={async () => {
-                    triggerHapticFeedback('light');
                     let textToPush = '';
                     try {
                       if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
@@ -2419,85 +2380,66 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                 )}
 
                 {/* Live Action Feedback Toast */}
-                <AnimatePresence>
-                  {lastActionFeedback && (
-                    <motion.div
-                      initial={{ opacity: 0, y: -12 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -12 }}
-                      className="absolute top-3 right-3 px-3 py-1.5 rounded-xl bg-[#090d1a]/90 border border-[#22d3ee]/45 text-[#a5f3fc] text-xs font-mono shadow-xl pointer-events-none z-30 flex items-center gap-2 max-w-[80%]"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#34d399] shrink-0" />
-                      <span className="truncate">{lastActionFeedback}</span>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                {lastActionFeedback && (
+                  <div className="motion-toast-in absolute top-3 right-3 px-3 py-1.5 rounded-xl bg-[#090d1a]/90 border border-[#22d3ee]/45 text-[#a5f3fc] text-xs font-mono shadow-xl pointer-events-none z-30 flex items-center gap-2 max-w-[80%]">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#34d399] shrink-0" />
+                    <span className="truncate">{lastActionFeedback}</span>
+                  </div>
+                )}
 
                 {/* Hold-to-Right-Click 1s Progress Ring */}
-                <AnimatePresence>
-                  {holdIndicator && (
-                    <motion.div
-                      initial={{ opacity: 0, scale: 0.6 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      exit={{ opacity: 0, scale: 0.5 }}
-                      style={{
-                        left: `${holdIndicator.xPct}%`,
-                        top: `${holdIndicator.yPct}%`
-                      }}
-                      className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none z-30 flex flex-col items-center"
-                    >
-                      <svg className="w-16 h-16 -rotate-90">
-                        <circle
-                          cx="32"
-                          cy="32"
-                          r="26"
-                          stroke="rgba(168, 85, 247, 0.25)"
-                          strokeWidth="4"
-                          fill="rgba(15, 23, 42, 0.45)"
-                        />
-                        <motion.circle
-                          cx="32"
-                          cy="32"
-                          r="26"
-                          stroke="#a855f7"
-                          strokeWidth="4"
-                          strokeLinecap="round"
-                          fill="transparent"
-                          strokeDasharray={164}
-                          initial={{ strokeDashoffset: 164 }}
-                          animate={{ strokeDashoffset: 0 }}
-                          transition={{ duration: 1.0, ease: 'linear' }}
-                        />
-                      </svg>
-                      <span className="mt-1 px-2 py-0.5 rounded bg-[#3b0764]/95 border border-[#a855f7]/50 text-[10px] font-bold text-[#f3e8ff] whitespace-nowrap shadow">
-                        {isBg ? 'Задръж за Десен клик...' : 'Hold for Right Click...'}
-                      </span>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                {holdIndicator && (
+                  <div
+                    style={{
+                      left: `${holdIndicator.xPct}%`,
+                      top: `${holdIndicator.yPct}%`
+                    }}
+                    className="motion-fade-in absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none z-30 flex flex-col items-center"
+                  >
+                    <svg className="w-16 h-16 -rotate-90">
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r="26"
+                        stroke="rgba(168, 85, 247, 0.25)"
+                        strokeWidth="4"
+                        fill="rgba(15, 23, 42, 0.45)"
+                      />
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r="26"
+                        stroke="#a855f7"
+                        strokeWidth="4"
+                        strokeLinecap="round"
+                        fill="transparent"
+                        strokeDasharray={164}
+                        strokeDashoffset={164}
+                        className="screen-hold-ring"
+                      />
+                    </svg>
+                    <span className="mt-1 px-2 py-0.5 rounded bg-[#3b0764]/95 border border-[#a855f7]/50 text-[10px] font-bold text-[#f3e8ff] whitespace-nowrap shadow">
+                      {isBg ? 'Задръж за Десен клик...' : 'Hold for Right Click...'}
+                    </span>
+                  </div>
+                )}
 
                 {/* Visual Click Ripples (Left Click = Cyan, Right Click = Purple) */}
-                <AnimatePresence>
-                  {ripples.map((r) => (
-                    <motion.div
-                      key={r.id}
-                      initial={{ opacity: 0.95, scale: 0.4 }}
-                      animate={{ opacity: 0, scale: 2.1 }}
-                      exit={{ opacity: 0 }}
-                      transition={{ duration: 0.75, ease: 'easeOut' }}
-                      style={{ left: `${r.xPct}%`, top: `${r.yPct}%` }}
-                      className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none z-20"
-                    >
-                      <div
-                        className={`w-12 h-12 rounded-full border-2 ${
-                          r.button === 'right'
-                            ? 'border-[#c084fc] bg-[#a855f7]/25 shadow-[0_0_25px_rgba(168,85,247,0.7)]'
-                            : 'border-[#22d3ee] bg-[#06b6d4]/25 shadow-[0_0_25px_rgba(34,211,238,0.7)]'
-                        }`}
-                      />
-                    </motion.div>
-                  ))}
-                </AnimatePresence>
+                {ripples.map((r) => (
+                  <div
+                    key={r.id}
+                    style={{ left: `${r.xPct}%`, top: `${r.yPct}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none z-20"
+                  >
+                    <div
+                      className={`screen-ripple w-12 h-12 rounded-full border-2 ${
+                        r.button === 'right'
+                          ? 'border-[#c084fc] bg-[#a855f7]/25 shadow-[0_0_25px_rgba(168,85,247,0.7)]'
+                          : 'border-[#22d3ee] bg-[#06b6d4]/25 shadow-[0_0_25px_rgba(34,211,238,0.7)]'
+                      }`}
+                    />
+                  </div>
+                ))}
 
                 {/* Zero-Re-Render Remote Cursor Indicator (Hidden until Live Frame is Active) */}
                 <div
@@ -2520,20 +2462,16 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                 </div>
 
                 {/* Interactive Remote Right-Click Context Menu */}
-                <AnimatePresence>
-                  {contextMenu && (
-                    <motion.div
-                      data-context-menu="true"
-                      onPointerDown={(e) => e.stopPropagation()}
-                      initial={{ opacity: 0, scale: 0.92 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      exit={{ opacity: 0, scale: 0.92 }}
-                      style={{
-                        left: `${Math.min(72, Math.max(6, contextMenu.xPct))}%`,
-                        top: `${Math.min(62, Math.max(8, contextMenu.yPct))}%`
-                      }}
-                      className="absolute z-40 w-56 rounded-xl bg-[#111827]/95 backdrop-blur-xl border border-[#a855f7]/45 shadow-2xl p-1.5 text-xs text-[#f1f5f9]"
-                    >
+                {contextMenu && (
+                  <div
+                    data-context-menu="true"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    style={{
+                      left: `${Math.min(72, Math.max(6, contextMenu.xPct))}%`,
+                      top: `${Math.min(62, Math.max(8, contextMenu.yPct))}%`
+                    }}
+                    className="motion-popover-in absolute z-40 w-56 rounded-xl bg-[#111827]/95 backdrop-blur-xl border border-[#a855f7]/45 shadow-2xl p-1.5 text-xs text-[#f1f5f9]"
+                  >
                       <div className="px-2.5 py-1.5 border-b border-[#ffffff]/10 flex items-center justify-between text-[10px] font-mono text-[#d8b4fe]">
                         <span>
                           {isBg ? 'ДЕСЕН КЛИК МЕНЮ' : 'RIGHT-CLICK MENU'} ({contextMenu.pxX}, {contextMenu.pxY})
@@ -2632,9 +2570,8 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                           <span className="text-[10px] text-[#94a3b8] font-mono">F5</span>
                         </button>
                       </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                  </div>
+                )}
 
                 {isPaused && (
                   <div
@@ -2672,14 +2609,8 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
           </div>
 
           {/* Common PC Quick Actions Strip (With Scroll Arrows & Quick Macro Keys) */}
-          <AnimatePresence>
-            {showQuickActions && isDeviceOnline && (
-              <motion.div
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: 'auto', opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                className="glass-liquid-subtle border-t border-[var(--surface-border-subtle)] px-3.5 py-2.5 shrink-0 overflow-hidden"
-              >
+          {showQuickActions && isDeviceOnline && (
+            <div className="motion-fade-in glass-liquid-subtle border-t border-[var(--surface-border-subtle)] px-3.5 py-2.5 shrink-0 overflow-hidden">
                 <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
                   <span className="text-[11px] font-display font-bold ink-secondary flex items-center gap-1.5">
                     <Cpu className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
@@ -2757,22 +2688,15 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                     <ChevronRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+            </div>
+          )}
 
           {/* Built-in AI PC Command Text Box & Direct Keyboard Bar */}
           {isDeviceOnline && (
             <div className="glass-liquid-subtle border-t border-[var(--surface-border-subtle)] px-3 sm:px-4 py-3 shrink-0 space-y-2">
               {/* AI Status Reply Banner + Explicit 1-Tap Approval for Proposed Actions */}
-              <AnimatePresence>
-                {(aiStatusReply || pendingAiActions.length > 0) && (
-                  <motion.div
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 6 }}
-                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 rounded-2xl bg-[var(--theme-accent)]/12 border border-[var(--theme-accent)]/30 text-xs ink-primary"
-                  >
+              {(aiStatusReply || pendingAiActions.length > 0) && (
+                <div className="motion-fade-in flex flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 rounded-2xl bg-[var(--theme-accent)]/12 border border-[var(--theme-accent)]/30 text-xs ink-primary">
                     <div className="flex items-center gap-2 min-w-0 flex-1">
                       <Sparkles className="w-3.5 h-3.5 text-[var(--theme-accent)] shrink-0" />
                       <span className="truncate">{aiStatusReply}</span>
@@ -2813,9 +2737,8 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                         <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
+                </div>
+              )}
 
               {/* Mode Switcher + Input Form */}
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
@@ -2884,7 +2807,6 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        triggerHapticFeedback('medium');
                         let rawFrame = getLatestScreenFrame();
                         if ((!rawFrame || rawFrame.byteLength === 0) && usingOffscreenRef.current && onCaptureOffscreenSnapshotRef.current) {
                           rawFrame = await onCaptureOffscreenSnapshotRef.current(0.85);
@@ -3040,9 +2962,7 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
               <span>{device.ip}:{device.port || 8765}</span>
             </div>
           </div>
-        </motion.div>
-      </motion.div>
-      ) : null}
-    </AnimatePresence>
+        </div>
+      </div>
   );
 };

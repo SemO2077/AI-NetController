@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   Search,
   Monitor,
@@ -20,8 +19,8 @@ import {
 import { useUIStore } from '../../store/uiStore';
 import { ClientCommandMessage, HostDevice } from '../../types';
 import { QUICK_ACTIONS, getLocalizedPreset } from '../../constants/commandPresets';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { useTranslation } from '../../i18n/useTranslation';
+import { Presence } from '../ui/Presence';
 
 interface CommandOmnibarProps {
   hosts: HostDevice[];
@@ -77,7 +76,6 @@ export const CommandOmnibar: React.FC<CommandOmnibarProps> = ({
   const rawQuery = q.replace(/^[>@/]\s*/, '');
 
   const setModePrefix = useCallback((prefix: '>' | '@' | '/' | '') => {
-    triggerHapticFeedback('selection');
     setQuery((prev) => {
       const stripped = prev.replace(/^[>@/]\s*/, '');
       if (!prefix) return stripped;
@@ -89,7 +87,6 @@ export const CommandOmnibar: React.FC<CommandOmnibarProps> = ({
 
   const executeAction = useCallback(
     (action: () => void) => {
-      triggerHapticFeedback('medium');
       action();
       setOmnibarOpen(false);
     },
@@ -404,8 +401,8 @@ export const CommandOmnibar: React.FC<CommandOmnibarProps> = ({
   }, [isOpen]);
 
   return (
-    <AnimatePresence>
-      {isOpen && (
+    <Presence show={isOpen} exitMs={130}>
+      {(isExiting) => (
         <div
           role="dialog"
           aria-modal="true"
@@ -413,29 +410,24 @@ export const CommandOmnibar: React.FC<CommandOmnibarProps> = ({
           className="fixed inset-0 z-[100] flex flex-col justify-start select-none sm:px-4"
         >
           {/* Adaptive Dimming Backdrop */}
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
+          <div
             onClick={() => setOmnibarOpen(false)}
             style={{ backgroundColor: 'var(--backdrop-scrim)' }}
-            className="fixed inset-0 backdrop-blur-md transform-gpu modal-backdrop-scrim"
+            className={`fixed inset-0 backdrop-blur-md transform-gpu modal-backdrop-scrim ${
+              isExiting ? 'motion-fade-out' : 'motion-fade-in'
+            }`}
           />
 
           {/* Apple Liquid Glass Spotlight Surface (optically centered on desktop) */}
-          <motion.div
-            initial={{ opacity: 0, y: -24, scale: 0.94 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -16, scale: 0.96, transition: { duration: 0.13 } }}
-            transition={{ type: 'spring', stiffness: 460, damping: 24, mass: 0.7 }}
-            className="
+          <div
+            className={`
               relative z-10 w-full max-w-2xl mx-auto
               glass-liquid-modal
               transform-gpu
               flex flex-col pt-[calc(env(safe-area-inset-top,12px)+0.5rem)]
               sm:mt-[10vh] sm:rounded-[2rem] overflow-hidden
-            "
+              ${isExiting ? 'motion-popover-out' : 'motion-popover-in'}
+            `}
           >
             {/* Top Drag Indicator */}
             <div className="w-full flex justify-center pb-1 sm:hidden">
@@ -614,9 +606,9 @@ export const CommandOmnibar: React.FC<CommandOmnibarProps> = ({
                 })
               )}
             </div>
-          </motion.div>
+          </div>
         </div>
       )}
-    </AnimatePresence>
+    </Presence>
   );
 };

@@ -1,22 +1,5 @@
 import React, { useEffect, useId, useRef, useState, useMemo, useCallback } from 'react';
 import {
-  select,
-  zoom,
-  zoomIdentity,
-  forceSimulation,
-  forceLink,
-  forceManyBody,
-  forceCenter,
-  forceCollide,
-  drag,
-  timer,
-  transition as d3Transition,
-  type Simulation,
-  type SimulationNodeDatum,
-  type SimulationLinkDatum,
-  type ZoomBehavior,
-} from 'd3';
-import {
   Activity,
   Maximize2,
   Minimize2,
@@ -33,16 +16,12 @@ import {
   Check,
 } from 'lucide-react';
 import { HostDevice } from '../../types';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { copyToClipboard } from '../../utils/clipboard';
 import { useTranslation } from '../../i18n/useTranslation';
 import { computeViewportMetrics } from '../../utils/viewportScale';
 import { useUIStore } from '../../store/uiStore';
 
-// Ensure d3-transition registers Selection.prototype.transition cleanly under tree-shaking
-void d3Transition;
-
-export interface TopologyNode extends SimulationNodeDatum {
+export interface TopologyNode {
   id: string;
   name: string;
   ip: string;
@@ -57,9 +36,15 @@ export interface TopologyNode extends SimulationNodeDatum {
   isController?: boolean;
   isQuarantined?: boolean;
   isCircuitTripped?: boolean;
+  x?: number;
+  y?: number;
+  vx?: number;
+  vy?: number;
+  fx?: number | null;
+  fy?: number | null;
 }
 
-export interface TopologyLink extends SimulationLinkDatum<TopologyNode> {
+export interface TopologyLink {
   source: string | TopologyNode;
   target: string | TopologyNode;
   latency: number;
@@ -77,6 +62,22 @@ interface NetworkTopologyGraphProps {
   onSendWol?: (device: HostDevice) => void;
   onViewScreen?: (device: HostDevice) => void;
   className?: string;
+}
+
+interface NodePos {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  fx: number | null;
+  fy: number | null;
+}
+
+interface ResolvedLink {
+  sourceId: string;
+  targetId: string;
+  health: TopologyLink['health'];
+  linkType: TopologyLink['linkType'];
 }
 
 export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
@@ -98,56 +99,73 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
   const gradSleepingId = `${svgIdPrefix}-grad-sleeping`;
   const themeMode = useUIStore((s) => s.themeMode);
   const isLight = themeMode === 'light';
+
   const containerRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
-  const simulationRef = useRef<Simulation<TopologyNode, TopologyLink> | null>(null);
 
   const [activeNode, setActiveNode] = useState<TopologyNode | null>(null);
   const [isPaused, setIsPaused] = useState(false);
   const [filterMode, setFilterMode] = useState<'all' | 'online' | 'servers'>('all');
   const [isFullScreen, setIsFullScreen] = useState(false);
   const [copiedIp, setCopiedIp] = useState(false);
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 800, h: 450 });
+  const [transform, setTransform] = useState<{ x: number; y: number; k: number }>({ x: 0, y: 0, k: 1 });
+  const [isResetAnimating, setIsResetAnimating] = useState(false);
+  const [positions, setPositions] = useState<Record<string, { x: number; y: number }>>({});
+
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const zoomBehaviorRef = useRef<ZoomBehavior<SVGSVGElement, unknown> | null>(null);
-  const onSelectHostRef = useRef(onSelectHost);
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const simNodesRef = useRef<Map<string, NodePos>>(new Map());
+  const simLinksRef = useRef<ResolvedLink[]>([]);
+  const alphaRef = useRef(0);
+  const rafRef = useRef<number | null>(null);
   const isPausedRef = useRef(isPaused);
+  const dragStateRef = useRef<{
+    kind: 'node' | 'pan';
+    nodeId?: string;
+    startClientX: number;
+    startClientY: number;
+    startTx: number;
+    startTy: number;
+    moved: boolean;
+  } | null>(null);
+  const transformRef = useRef(transform);
+  transformRef.current = transform;
+  isPausedRef.current = isPaused;
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
   }, []);
 
-  useEffect(() => {
-    onSelectHostRef.current = onSelectHost;
-  }, [onSelectHost]);
+  const visibleHosts = useMemo(
+    () =>
+      hosts.filter((h) => {
+        if (filterMode === 'online') return h.isOnline;
+        if (filterMode === 'servers') return h.deviceType === 'server' || h.id.includes('SRV');
+        return true;
+      }),
+    [hosts, filterMode]
+  );
 
-  useEffect(() => {
-    isPausedRef.current = isPaused;
-  }, [isPaused]);
-
-  // Topology Signature - Changes ONLY when structural/identity updates occur (not selection clicks)
-  const topologySignature = useMemo(() => {
-    return (
-      hosts
+  const topologySignature = useMemo(
+    () =>
+      visibleHosts
         .map(
           (h) =>
             `${h.id}-${h.name}-${h.ip}-${h.mac}-${h.isOnline}-${h.deviceType}-${quarantinedHosts.includes(
               h.id
             )}-${circuitTrippedHosts.includes(h.id)}`
         )
-        .join('|') + `_${filterMode}`
-    );
-  }, [hosts, filterMode, quarantinedHosts, circuitTrippedHosts]);
+        .join('|') + `_${filterMode}`,
+    [visibleHosts, filterMode, quarantinedHosts, circuitTrippedHosts]
+  );
 
-  // Construct Topology Graph Data (Real Managed Hosts & Subnet Links Only)
   const graphData = useMemo(() => {
-    const visibleHosts = hosts.filter((h) => {
-      if (filterMode === 'online') return h.isOnline;
-      if (filterMode === 'servers') return h.deviceType === 'server' || h.id.includes('SRV');
-      return true;
-    });
-
     const hostNodes: TopologyNode[] = visibleHosts.map((h) => ({
       id: h.id,
       name: h.name,
@@ -165,7 +183,7 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
       isCircuitTripped: circuitTrippedHosts.includes(h.id),
     }));
 
-    const links: TopologyLink[] = [];
+    const links: ResolvedLink[] = [];
     const subnetOf = (ip?: string) => (ip ? ip.split('.').slice(0, 3).join('.') : '');
 
     for (let i = 0; i < hostNodes.length; i++) {
@@ -183,52 +201,20 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
             ? 'healthy'
             : 'warning';
           links.push({
-            source: a.id,
-            target: b.id,
-            latency: anyOffline ? 999 : Math.max(1, Math.round(((a.ping ?? 1) + (b.ping ?? 1)) / 2)),
+            sourceId: a.id,
+            targetId: b.id,
             health,
             linkType: sharedTag ? 'lab_mesh' : 'peer',
-            throughputMbps: anyOffline ? 0 : 1000,
           });
         }
       }
     }
 
     return { nodes: hostNodes, links };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [topologySignature]);
 
-  // Update telemetry & selection highlight live without D3 teardown
-  useEffect(() => {
-    if (!svgRef.current) return;
-
-    const svg = select(svgRef.current);
-
-    svg.selectAll<SVGTextElement, TopologyNode>('.node-latency-badge').text((d) => {
-      if (d.isController) return `${d.ping ?? 0}ms • ${d.ip}`;
-      const host = hosts.find((h) => h.id === d.id);
-      if (!host || !host.isOnline) return `OFFLINE • ${d.ip}`;
-      return typeof host.ping === 'number' ? `${host.ping}ms • ${d.ip}` : `ONLINE • ${d.ip}`;
-    });
-
-    svg
-      .selectAll<SVGCircleElement, TopologyNode>('.node-outer-ring')
-      .attr('stroke-width', (d) => (d.id === selectedHostId ? 3.5 : 1.75))
-      .attr('stroke', (d) => {
-        if (d.isController) return '#38bdf8';
-        const host = hosts.find((h) => h.id === d.id);
-        if (quarantinedHosts.includes(d.id) || circuitTrippedHosts.includes(d.id)) return '#f43f5e';
-        if (!host || !host.isOnline) return isLight ? 'rgba(99,102,241,0.28)' : 'rgba(255,255,255,0.20)';
-        return (host.ping ?? 10) <= 25 ? (isLight ? '#7c3aed' : '#22d3ee') : '#f59e0b';
-      });
-  }, [hosts, quarantinedHosts, circuitTrippedHosts, selectedHostId, isLight]);
-
-  // Aggregate Topology Metrics
   const metrics = useMemo(() => {
-    const visibleHosts = hosts.filter((h) => {
-      if (filterMode === 'online') return h.isOnline;
-      if (filterMode === 'servers') return h.deviceType === 'server' || h.id.includes('SRV');
-      return true;
-    });
     const total = visibleHosts.length;
     const online = visibleHosts.filter((h) => h.isOnline).length;
     const pings = visibleHosts
@@ -237,370 +223,314 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
     const avgPing =
       pings.length > 0 ? (pings.reduce((a, b) => a + b, 0) / pings.length).toFixed(1) : null;
     return { total, online, sleeping: total - online, avgPing };
-  }, [hosts, filterMode]);
+  }, [visibleHosts]);
 
-  // Reset / Re-center View
-  const handleResetZoom = useCallback(() => {
-    triggerHapticFeedback('light');
-    if (!svgRef.current || !zoomBehaviorRef.current) return;
-    select(svgRef.current)
-      .transition()
-      .duration(500)
-      .call(zoomBehaviorRef.current.transform, zoomIdentity);
+  // Bounded spring simulation loop: runs ONLY while alpha > 0.004 or actively dragging
+  const stepSimulation = useCallback(() => {
+    rafRef.current = null;
+    if (isPausedRef.current || (typeof document !== 'undefined' && document.hidden)) {
+      return;
+    }
+
+    const alpha = alphaRef.current;
+    const isDraggingNode = dragStateRef.current?.kind === 'node';
+    if (alpha <= 0.004 && !isDraggingNode) {
+      alphaRef.current = 0;
+      return;
+    }
+
+    const nodes = simNodesRef.current;
+    const ids = Array.from(nodes.keys());
+    const { w, h } = viewportSize;
+    const cx = w / 2;
+    const cy = h / 2;
+    const cfg = computeViewportMetrics(w, h).topologyForceConfig;
+    const effAlpha = Math.max(alpha, isDraggingNode ? 0.14 : 0);
+
+    // Pairwise Coulomb repulsion + collision separation
+    const minDist = cfg.nodeRadius * 1.45;
+    for (let i = 0; i < ids.length; i++) {
+      const a = nodes.get(ids[i])!;
+      for (let j = i + 1; j < ids.length; j++) {
+        const b = nodes.get(ids[j])!;
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let distSq = dx * dx + dy * dy;
+        if (distSq < 1) {
+          dx = (Math.random() - 0.5) * 2;
+          dy = (Math.random() - 0.5) * 2;
+          distSq = dx * dx + dy * dy;
+        }
+        const dist = Math.sqrt(distSq);
+        const repulse = (cfg.chargeStrength * effAlpha) / distSq;
+        const fx = (dx / dist) * repulse;
+        const fy = (dy / dist) * repulse;
+        a.vx += fx;
+        a.vy += fy;
+        b.vx -= fx;
+        b.vy -= fy;
+
+        if (dist < minDist) {
+          const push = ((minDist - dist) / dist) * 0.35;
+          a.vx -= dx * push;
+          a.vy -= dy * push;
+          b.vx += dx * push;
+          b.vy += dy * push;
+        }
+      }
+    }
+
+    // Hooke's law link springs
+    for (const link of simLinksRef.current) {
+      const a = nodes.get(link.sourceId);
+      const b = nodes.get(link.targetId);
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+      const targetDist = link.linkType === 'uplink' ? cfg.uplinkDistance : cfg.meshDistance;
+      const k = ((dist - targetDist) / dist) * 0.14 * effAlpha;
+      a.vx += dx * k;
+      a.vy += dy * k;
+      b.vx -= dx * k;
+      b.vy -= dy * k;
+    }
+
+    // Gentle centering force + velocity damping
+    const nextPositions: Record<string, { x: number; y: number }> = {};
+    for (const id of ids) {
+      const n = nodes.get(id)!;
+      if (n.fx !== null && n.fy !== null) {
+        n.x = n.fx;
+        n.y = n.fy;
+        n.vx = 0;
+        n.vy = 0;
+      } else {
+        n.vx = (n.vx + (cx - n.x) * 0.018 * effAlpha) * 0.62;
+        n.vy = (n.vy + (cy - n.y) * 0.018 * effAlpha) * 0.62;
+        n.x += n.vx;
+        n.y += n.vy;
+      }
+      nextPositions[id] = { x: n.x, y: n.y };
+    }
+
+    alphaRef.current = alpha * 0.94;
+    setPositions(nextPositions);
+
+    if (alphaRef.current > 0.004 || isDraggingNode) {
+      rafRef.current = requestAnimationFrame(stepSimulation);
+    } else {
+      alphaRef.current = 0;
+    }
+  }, [viewportSize]);
+
+  const wakeSimulation = useCallback(
+    (targetAlpha = 0.75) => {
+      alphaRef.current = Math.max(alphaRef.current, targetAlpha);
+      if (!isPausedRef.current && rafRef.current === null) {
+        rafRef.current = requestAnimationFrame(stepSimulation);
+      }
+    },
+    [stepSimulation]
+  );
+
+  // Sync nodes/links & seed initial positions on structural changes
+  useEffect(() => {
+    const { w, h } = viewportSize;
+    const cx = w / 2;
+    const cy = h / 2;
+    const existing = simNodesRef.current;
+    const nextMap = new Map<string, NodePos>();
+    const count = Math.max(1, graphData.nodes.length);
+    const radius = Math.min(w, h) * 0.28;
+
+    graphData.nodes.forEach((n, idx) => {
+      const prev = existing.get(n.id);
+      if (prev) {
+        nextMap.set(n.id, prev);
+      } else {
+        const angle = (idx / count) * Math.PI * 2;
+        nextMap.set(n.id, {
+          x: cx + Math.cos(angle) * radius,
+          y: cy + Math.sin(angle) * radius,
+          vx: 0,
+          vy: 0,
+          fx: null,
+          fy: null,
+        });
+      }
+    });
+
+    simNodesRef.current = nextMap;
+    simLinksRef.current = graphData.links;
+
+    const snap: Record<string, { x: number; y: number }> = {};
+    nextMap.forEach((v, k) => {
+      snap[k] = { x: v.x, y: v.y };
+    });
+    setPositions(snap);
+
+    if (graphData.nodes.length > 0 && !isPausedRef.current) {
+      wakeSimulation(0.85);
+    }
+  }, [graphData, viewportSize, wakeSimulation]);
+
+  // Container resize observer
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => {
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        setViewportSize({ w: el.clientWidth, h: el.clientHeight });
+      }
+    };
+    update();
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const { width, height } = entry.contentRect;
+        if (width > 0 && height > 0) {
+          setViewportSize({ w: width, h: height });
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
   }, []);
 
-  // Main D3 Force Simulation Setup
+  // Pause when document becomes hidden
   useEffect(() => {
-    if (!svgRef.current || !containerRef.current) return;
-
-    const container = containerRef.current;
-    const width = container.clientWidth || 800;
-    const height = container.clientHeight || 450;
-
-    const svg = select(svgRef.current);
-    svg.selectAll('*').remove();
-
-    // Definitions for gradients & glowing drop-shadow filters
-    const defs = svg.append('defs');
-
-    // Glow filter for healthy nodes
-    const glowFilter = defs.append('filter')
-      .attr('id', glowFilterId)
-      .attr('x', '-50%')
-      .attr('y', '-50%')
-      .attr('width', '200%')
-      .attr('height', '200%');
-    glowFilter.append('feGaussianBlur')
-      .attr('stdDeviation', '4')
-      .attr('result', 'coloredBlur');
-    const feMerge = glowFilter.append('feMerge');
-    feMerge.append('feMergeNode').attr('in', 'coloredBlur');
-    feMerge.append('feMergeNode').attr('in', 'SourceGraphic');
-
-    // Gateway node gradient
-    const gatewayGrad = defs.append('radialGradient')
-      .attr('id', gradGatewayId);
-    gatewayGrad.append('stop').attr('offset', '0%').attr('stop-color', '#38bdf8');
-    gatewayGrad.append('stop').attr('offset', '100%').attr('stop-color', '#0284c7');
-
-    // Online node gradient
-    const onlineGrad = defs.append('radialGradient')
-      .attr('id', gradOnlineId);
-    onlineGrad.append('stop').attr('offset', '0%').attr('stop-color', isLight ? '#a855f7' : '#38bdf8');
-    onlineGrad.append('stop').attr('offset', '100%').attr('stop-color', isLight ? '#6366f1' : '#0891b2');
-
-    // Warning node gradient
-    const warningGrad = defs.append('radialGradient')
-      .attr('id', gradWarningId);
-    warningGrad.append('stop').attr('offset', '0%').attr('stop-color', '#fbbf24');
-    warningGrad.append('stop').attr('offset', '100%').attr('stop-color', '#d97706');
-
-    // Sleeping node gradient
-    const sleepingGrad = defs.append('radialGradient')
-      .attr('id', gradSleepingId);
-    sleepingGrad.append('stop').attr('offset', '0%').attr('stop-color', isLight ? '#cbd5e1' : '#475569');
-    sleepingGrad.append('stop').attr('offset', '100%').attr('stop-color', isLight ? '#94a3b8' : '#1e293b');
-
-    // Zoom container root group
-    const g = svg.append('g').attr('class', 'topology-zoom-group');
-
-    // Zoom Behavior with smooth clamping
-    const zoomBehavior = zoom<SVGSVGElement, unknown>()
-      .scaleExtent([0.4, 3.5])
-      .on('zoom', (event) => {
-        g.attr('transform', event.transform);
-      });
-
-    zoomBehaviorRef.current = zoomBehavior;
-    svg.call(zoomBehavior);
-
-    // Deep copy nodes and links so D3 doesn't mutate React state directly
-    const nodesCopy: TopologyNode[] = graphData.nodes.map((d) => ({ ...d }));
-    const linksCopy: TopologyLink[] = graphData.links.map((d) => ({
-      ...d,
-      source: typeof d.source === 'object' && d.source !== null ? d.source.id : d.source,
-      target: typeof d.target === 'object' && d.target !== null ? d.target.id : d.target,
-    }));
-
-    // Create Aspect-Ratio Adaptive D3 Force Simulation
-    const vpMetrics = computeViewportMetrics(width, height);
-    const forceCfg = vpMetrics.topologyForceConfig;
-
-    const simulation = forceSimulation<TopologyNode, TopologyLink>(nodesCopy)
-      .force(
-        'link',
-        forceLink<TopologyNode, TopologyLink>(linksCopy)
-          .id((d) => d.id)
-          .distance((d) => (d.linkType === 'uplink' ? forceCfg.uplinkDistance : forceCfg.meshDistance))
-          .strength(0.65)
-      )
-      .force('charge', forceManyBody<TopologyNode>().strength((d) => (d.isController ? forceCfg.chargeStrength * 1.7 : forceCfg.chargeStrength)))
-      .force('center', forceCenter(width / 2, height / 2))
-      .force('collision', forceCollide<TopologyNode>().radius((d) => (d.isController ? forceCfg.gatewayRadius : forceCfg.nodeRadius)))
-      .alphaDecay(0.028);
-
-    simulationRef.current = simulation;
-
-    // Draw Links (Lines)
-    const linkGroup = g.append('g').attr('class', 'links');
-    const link = linkGroup
-      .selectAll<SVGLineElement, TopologyLink>('line')
-      .data(linksCopy)
-      .join('line')
-      .attr('stroke', (d) => {
-        if (d.health === 'offline') return isLight ? 'rgba(99, 102, 241, 0.20)' : 'rgba(255, 255, 255, 0.14)';
-        if (d.health === 'warning') return 'rgba(245, 158, 11, 0.65)';
-        return d.linkType === 'lab_mesh'
-          ? isLight
-            ? 'rgba(124, 58, 237, 0.42)'
-            : 'rgba(192, 132, 252, 0.45)'
-          : isLight
-          ? 'rgba(14, 165, 233, 0.58)'
-          : 'rgba(34, 211, 238, 0.68)';
-      })
-      .attr('stroke-width', (d) => (d.linkType === 'uplink' ? 2.2 : 1.5))
-      .attr('stroke-dasharray', (d) => (d.health === 'offline' ? '4,4' : 'none'))
-      .attr('stroke-opacity', 0.85);
-
-    // Animated packet pulses for healthy links
-    const pulseGroup = g.append('g').attr('class', 'packet-pulses');
-    const pulses = pulseGroup
-      .selectAll<SVGCircleElement, TopologyLink>('circle')
-      .data(linksCopy.filter((l) => l.health === 'healthy'))
-      .join('circle')
-      .attr('r', 3)
-      .attr('fill', isLight ? '#7c3aed' : '#38bdf8')
-      .attr('filter', `url(#${glowFilterId})`);
-
-    const pulseNodes = pulses.nodes();
-    const pulseData = pulses.data();
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const pulseTimer =
-      prefersReducedMotion || pulseNodes.length === 0
-        ? null
-        : timer((elapsed) => {
-            if (isPausedRef.current || (typeof document !== 'undefined' && document.hidden)) {
-              return;
-            }
-            // 144Hz Framerate-Independent animation with zero per-frame D3 selection allocation
-            const pulseProgress = (elapsed * 0.00048) % 1;
-            for (let i = 0; i < pulseNodes.length; i++) {
-              const d = pulseData[i];
-              const src = typeof d?.source === 'object' ? d.source : null;
-              const tgt = typeof d?.target === 'object' ? d.target : null;
-              if (src && tgt && src.x !== undefined && src.y !== undefined && tgt.x !== undefined && tgt.y !== undefined) {
-                const el = pulseNodes[i];
-                el.setAttribute('cx', String(src.x + (tgt.x - src.x) * pulseProgress));
-                el.setAttribute('cy', String(src.y + (tgt.y - src.y) * pulseProgress));
-              }
-            }
-          });
-
-    // Draw Nodes (Groups)
-    const nodeGroup = g.append('g').attr('class', 'nodes');
-    const node = nodeGroup
-      .selectAll<SVGGElement, TopologyNode>('g')
-      .data(nodesCopy)
-      .join('g')
-      .attr('class', 'topology-node cursor-pointer')
-      .call(
-        drag<SVGGElement, TopologyNode>()
-          .on('start', (event, d) => {
-            triggerHapticFeedback('selection');
-            if (!event.active) simulation.alphaTarget(0.3).restart();
-            d.fx = d.x;
-            d.fy = d.y;
-          })
-          .on('drag', (event, d) => {
-            d.fx = event.x;
-            d.fy = event.y;
-          })
-          .on('end', (event, d) => {
-            if (!event.active) simulation.alphaTarget(0);
-            // keep fixed in place or release smoothly
-            d.fx = null;
-            d.fy = null;
-          })
-      );
-
-    // Outer Aura Ring for Nodes
-    node
-      .append('circle')
-      .attr('class', 'node-outer-ring')
-      .attr('r', (d) => (d.isController ? 28 : 22))
-      .attr('fill', 'none')
-      .attr('stroke', (d) => {
-        if (d.isQuarantined || d.isCircuitTripped) return '#f43f5e';
-        if (d.isController) return '#38bdf8';
-        if (!d.isOnline) return isLight ? 'rgba(99,102,241,0.28)' : 'rgba(255,255,255,0.20)';
-        return (d.ping ?? 10) <= 25 ? (isLight ? '#7c3aed' : '#22d3ee') : '#f59e0b';
-      })
-      .attr('stroke-width', (d) => (d.id === selectedHostId ? 3.5 : 1.75))
-      .attr('stroke-dasharray', (d) => (!d.isOnline ? '3,3' : 'none'))
-      .attr('filter', (d) => (d.isOnline ? `url(#${glowFilterId})` : 'none'))
-      .attr('opacity', 0.92);
-
-    // Core Solid Circle
-    node
-      .append('circle')
-      .attr('r', (d) => (d.isController ? 20 : 15))
-      .attr('fill', (d) => {
-        if (d.isController) return `url(#${gradGatewayId})`;
-        if (!d.isOnline) return `url(#${gradSleepingId})`;
-        return (d.ping ?? 10) <= 25 ? `url(#${gradOnlineId})` : `url(#${gradWarningId})`;
-      })
-      .attr('stroke', '#ffffff')
-      .attr('stroke-width', 1.75)
-      .attr('stroke-opacity', isLight ? 0.9 : 0.45);
-
-    // Node Type Icon / Glyph in Center
-    node.each(function (d) {
-      const gNode = select(this);
-
-      // Icon text glyph for crisp vector look
-      let glyph = '💻';
-      if (d.isController) glyph = '🌐';
-      else if (d.deviceType === 'server') glyph = '🖳';
-      else if (d.deviceType === 'laptop') glyph = '💻';
-      else if (!d.isOnline) glyph = '💤';
-
-      gNode
-        .append('text')
-        .attr('text-anchor', 'middle')
-        .attr('dominant-baseline', 'central')
-        .attr('font-size', d.isController ? '14px' : '11px')
-        .attr('pointer-events', 'none')
-        .text(glyph);
-    });
-
-    // Node Hostname Label Below (Adaptive Daylight/Dark Halo)
-    const labelHalo = isLight ? 'rgba(255, 255, 255, 0.92)' : '#090b1d';
-    node
-      .append('text')
-      .attr('dy', (d) => (d.isController ? 38 : 30))
-      .attr('text-anchor', 'middle')
-      .attr('fill', isLight ? '#141530' : '#f7f9ff')
-      .attr('font-size', '11px')
-      .attr('font-weight', '700')
-      .attr('font-family', 'ui-monospace, monospace')
-      .attr('paint-order', 'stroke')
-      .attr('stroke', labelHalo)
-      .attr('stroke-width', 3.5)
-      .attr('stroke-linejoin', 'round')
-      .text((d) => (d.name.length > 16 ? d.name.slice(0, 14) + '…' : d.name));
-
-    // Latency Badge / IP Sub-Label
-    node
-      .append('text')
-      .attr('class', 'node-latency-badge')
-      .attr('dy', (d) => (d.isController ? 50 : 42))
-      .attr('text-anchor', 'middle')
-      .attr('fill', (d) => {
-        if (!d.isOnline) return isLight ? '#64748b' : '#94a3b8';
-        return (d.ping ?? 10) <= 25 ? (isLight ? '#6d28d9' : '#38bdf8') : (isLight ? '#b45309' : '#fbbf24');
-      })
-      .attr('font-size', '9.5px')
-      .attr('font-weight', '600')
-      .attr('font-family', 'ui-monospace, monospace')
-      .attr('paint-order', 'stroke')
-      .attr('stroke', labelHalo)
-      .attr('stroke-width', 2.8)
-      .text((d) => (d.isOnline ? `${d.ping ?? 0}ms • ${d.ip}` : `OFFLINE • ${d.ip}`));
-
-    // Node Interaction Events
-    node
-      .on('mouseenter', function () {
-        select(this).select('circle').transition().duration(150).attr('transform', 'scale(1.15)');
-      })
-      .on('mouseleave', function () {
-        select(this).select('circle').transition().duration(150).attr('transform', 'scale(1)');
-      })
-      .on('click', (_event, d) => {
-        triggerHapticFeedback('light');
-        setActiveNode(d);
-        if (!d.isController && onSelectHostRef.current) {
-          onSelectHostRef.current(d.id);
-        }
-      });
-
-    // Simulation Tick Updates
-    simulation.on('tick', () => {
-      link
-        .attr('x1', (d) => (typeof d.source === 'object' ? d.source.x ?? 0 : 0))
-        .attr('y1', (d) => (typeof d.source === 'object' ? d.source.y ?? 0 : 0))
-        .attr('x2', (d) => (typeof d.target === 'object' ? d.target.x ?? 0 : 0))
-        .attr('y2', (d) => (typeof d.target === 'object' ? d.target.y ?? 0 : 0));
-
-      node.attr('transform', (d) => `translate(${d.x || 0},${d.y || 0})`);
-    });
-
-    // Handle tab visibility to sleep simulation and save CPU/battery
-    const handleVisibilityChange = () => {
+    const onVis = () => {
       if (document.hidden) {
-        simulation.stop();
-      } else if (!isPausedRef.current) {
-        simulation.alpha(0.2).restart();
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    // Handle dynamic container resize
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = entry.contentRect.width;
-        const h = entry.contentRect.height;
-        if (w > 0 && h > 0 && simulationRef.current) {
-          simulationRef.current.force('center', forceCenter(w / 2, h / 2));
-          simulationRef.current.alpha(0.15).restart();
+        if (rafRef.current !== null) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
         }
+      } else if (!isPausedRef.current && alphaRef.current > 0.004) {
+        wakeSimulation(alphaRef.current);
       }
-    });
-    resizeObserver.observe(container);
-
-    return () => {
-      simulation.stop();
-      pulseTimer?.stop();
-      svg.on('.zoom', null);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      resizeObserver.disconnect();
     };
-  }, [graphData, isLight, glowFilterId, gradGatewayId, gradOnlineId, gradWarningId, gradSleepingId]);
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [wakeSimulation]);
 
-  // Pause / Resume Physics
-  const togglePauseSimulation = () => {
-    triggerHapticFeedback('light');
-    if (simulationRef.current) {
-      if (isPaused) {
-        simulationRef.current.alpha(0.3).restart();
-        setIsPaused(false);
-      } else {
-        simulationRef.current.stop();
-        setIsPaused(true);
-      }
-    }
-  };
-
-  // Reheat / Rebalance layout
-  const handleReheat = () => {
-    triggerHapticFeedback('medium');
-    if (simulationRef.current) {
-      simulationRef.current.alpha(0.8).restart();
-    }
-  };
-
+  // Escape closes fullscreen
   useEffect(() => {
     if (!isFullScreen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setIsFullScreen(false);
-      }
+      if (e.key === 'Escape') setIsFullScreen(false);
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isFullScreen]);
+
+  // Global pointer move/up handlers for node dragging & canvas panning
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const ds = dragStateRef.current;
+      if (!ds) return;
+      const dx = e.clientX - ds.startClientX;
+      const dy = e.clientY - ds.startClientY;
+      if (Math.hypot(dx, dy) > 3) ds.moved = true;
+
+      if (ds.kind === 'pan') {
+        setTransform((prev) => ({ ...prev, x: ds.startTx + dx, y: ds.startTy + dy }));
+      } else if (ds.kind === 'node' && ds.nodeId && svgRef.current) {
+        const rect = svgRef.current.getBoundingClientRect();
+        const t = transformRef.current;
+        const wx = (e.clientX - rect.left - t.x) / t.k;
+        const wy = (e.clientY - rect.top - t.y) / t.k;
+        const node = simNodesRef.current.get(ds.nodeId);
+        if (node) {
+          node.fx = wx;
+          node.fy = wy;
+          node.x = wx;
+          node.y = wy;
+          setPositions((prev) => ({ ...prev, [ds.nodeId!]: { x: wx, y: wy } }));
+          wakeSimulation(0.25);
+        }
+      }
+    };
+
+    const onPointerUp = () => {
+      const ds = dragStateRef.current;
+      if (!ds) return;
+      if (ds.kind === 'node' && ds.nodeId) {
+        const node = simNodesRef.current.get(ds.nodeId);
+        if (node) {
+          node.fx = null;
+          node.fy = null;
+        }
+        if (!ds.moved) {
+          const clicked = graphData.nodes.find((n) => n.id === ds.nodeId) || null;
+          if (clicked) {
+            setActiveNode(clicked);
+            if (!clicked.isController && onSelectHost) {
+              onSelectHost(clicked.id);
+            }
+          }
+        }
+      }
+      dragStateRef.current = null;
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [graphData.nodes, onSelectHost, wakeSimulation]);
+
+  const handleWheel = useCallback((e: React.WheelEvent<SVGSVGElement>) => {
+    e.preventDefault();
+    const svg = svgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    setTransform((prev) => {
+      const nextK = Math.min(3.5, Math.max(0.4, prev.k * factor));
+      const ratio = nextK / prev.k;
+      return {
+        k: nextK,
+        x: px - (px - prev.x) * ratio,
+        y: py - (py - prev.y) * ratio,
+      };
+    });
+  }, []);
+
+  const handleResetZoom = useCallback(() => {
+    setIsResetAnimating(true);
+    setTransform({ x: 0, y: 0, k: 1 });
+    if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
+    resetTimerRef.current = setTimeout(() => setIsResetAnimating(false), 380);
+  }, []);
+
+  const togglePauseSimulation = () => {
+    if (isPaused) {
+      isPausedRef.current = false;
+      setIsPaused(false);
+      wakeSimulation(0.35);
+    } else {
+      isPausedRef.current = true;
+      setIsPaused(true);
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    }
+  };
+
+  const handleReheat = () => {
+    if (isPaused) {
+      isPausedRef.current = false;
+      setIsPaused(false);
+    }
+    wakeSimulation(0.95);
+  };
 
   const liveActiveNode = useMemo(() => {
     if (!activeNode) return null;
@@ -622,7 +552,6 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
 
   const handleCopyNodeIp = useCallback(async (ip: string) => {
     if (!ip) return;
-    triggerHapticFeedback('light');
     const ok = await copyToClipboard(ip);
     if (ok) {
       setCopiedIp(true);
@@ -630,6 +559,14 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
       copyTimerRef.current = setTimeout(() => setCopiedIp(false), 1600);
     }
   }, []);
+
+  const liveHostById = useMemo(() => {
+    const map = new Map<string, HostDevice>();
+    hosts.forEach((h) => map.set(h.id, h));
+    return map;
+  }, [hosts]);
+
+  const labelHalo = isLight ? 'rgba(255, 255, 255, 0.92)' : '#090b1d';
 
   return (
     <div
@@ -642,7 +579,6 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
     >
       {/* Top Floating Liquid Glass HUD Bar */}
       <div className="absolute top-3 inset-x-3 z-20 px-3.5 py-2.5 rounded-[22px] glass-liquid-elevated flex items-center justify-between gap-2 flex-wrap pointer-events-auto">
-        {/* Title & Live Status */}
         <div className="flex items-center space-x-2.5 min-w-0">
           <div className="w-8 h-8 squircle-badge squircle-hero flex items-center justify-center shrink-0">
             <Activity className="w-4 h-4 animate-pulse" />
@@ -670,7 +606,6 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
           </div>
         </div>
 
-        {/* Action Controls (Visible across Desktop & Mobile) */}
         <div className="flex items-center gap-1.5 flex-wrap w-full sm:w-auto justify-between sm:justify-end">
           <div className="flex items-center glass-liquid-subtle rounded-full p-0.5 text-[11px]">
             {(
@@ -683,10 +618,7 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setFilterMode(opt.id);
-                }}
+                onClick={() => setFilterMode(opt.id)}
                 className={`px-2.5 py-1 rounded-full transition cursor-pointer font-semibold ${
                   filterMode === opt.id
                     ? 'liquid-hero-btn preserve-white'
@@ -739,10 +671,7 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                triggerHapticFeedback('medium');
-                setIsFullScreen(!isFullScreen);
-              }}
+              onClick={() => setIsFullScreen(!isFullScreen)}
               className="w-8 h-8 rounded-full liquid-control-pill flex items-center justify-center cursor-pointer"
               title={
                 isFullScreen
@@ -764,13 +693,254 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
       {/* Main Adaptive Daylight / Vibrant Dark Interactive SVG Canvas */}
       <svg
         ref={svgRef}
+        onWheel={handleWheel}
+        onPointerDown={(e) => {
+          if ((e.target as HTMLElement).closest('.topology-node')) return;
+          dragStateRef.current = {
+            kind: 'pan',
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            startTx: transform.x,
+            startTy: transform.y,
+            moved: false,
+          };
+        }}
         style={{
+          touchAction: 'none',
           background: isLight
             ? 'radial-gradient(circle at 50% 48%, rgba(255,255,255,0.68) 0%, rgba(238,242,255,0.45) 100%)'
             : 'radial-gradient(circle at 50% 48%, rgba(20,24,58,0.82) 0%, rgba(9,11,29,0.92) 100%)',
         }}
         className="w-full h-full cursor-grab active:cursor-grabbing select-none"
-      />
+      >
+        <defs>
+          <filter id={glowFilterId} x="-50%" y="-50%" width="200%" height="200%">
+            <feGaussianBlur stdDeviation="4" result="coloredBlur" />
+            <feMerge>
+              <feMergeNode in="coloredBlur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+          <radialGradient id={gradGatewayId}>
+            <stop offset="0%" stopColor="#38bdf8" />
+            <stop offset="100%" stopColor="#0284c7" />
+          </radialGradient>
+          <radialGradient id={gradOnlineId}>
+            <stop offset="0%" stopColor={isLight ? '#a855f7' : '#38bdf8'} />
+            <stop offset="100%" stopColor={isLight ? '#6366f1' : '#0891b2'} />
+          </radialGradient>
+          <radialGradient id={gradWarningId}>
+            <stop offset="0%" stopColor="#fbbf24" />
+            <stop offset="100%" stopColor="#d97706" />
+          </radialGradient>
+          <radialGradient id={gradSleepingId}>
+            <stop offset="0%" stopColor={isLight ? '#cbd5e1' : '#475569'} />
+            <stop offset="100%" stopColor={isLight ? '#94a3b8' : '#1e293b'} />
+          </radialGradient>
+        </defs>
+
+        <g
+          transform={`translate(${transform.x},${transform.y}) scale(${transform.k})`}
+          style={isResetAnimating ? { transition: 'transform 360ms cubic-bezier(0.16, 1, 0.3, 1)' } : undefined}
+        >
+          {/* Links */}
+          <g className="links">
+            {graphData.links.map((link) => {
+              const p1 = positions[link.sourceId];
+              const p2 = positions[link.targetId];
+              if (!p1 || !p2) return null;
+              const stroke =
+                link.health === 'offline'
+                  ? isLight
+                    ? 'rgba(99, 102, 241, 0.20)'
+                    : 'rgba(255, 255, 255, 0.14)'
+                  : link.health === 'warning'
+                  ? 'rgba(245, 158, 11, 0.65)'
+                  : link.linkType === 'lab_mesh'
+                  ? isLight
+                    ? 'rgba(124, 58, 237, 0.42)'
+                    : 'rgba(192, 132, 252, 0.45)'
+                  : isLight
+                  ? 'rgba(14, 165, 233, 0.58)'
+                  : 'rgba(34, 211, 238, 0.68)';
+
+              return (
+                <g key={`${link.sourceId}->${link.targetId}`}>
+                  <line
+                    x1={p1.x}
+                    y1={p1.y}
+                    x2={p2.x}
+                    y2={p2.y}
+                    stroke={stroke}
+                    strokeWidth={link.linkType === 'uplink' ? 2.2 : 1.5}
+                    strokeDasharray={link.health === 'offline' ? '4,4' : undefined}
+                    strokeOpacity={0.85}
+                  />
+                  {link.health === 'healthy' && !isPaused && (
+                    <line
+                      x1={p1.x}
+                      y1={p1.y}
+                      x2={p2.x}
+                      y2={p2.y}
+                      stroke={isLight ? '#7c3aed' : '#38bdf8'}
+                      strokeWidth={2.4}
+                      strokeLinecap="round"
+                      strokeDasharray="4 20"
+                      className="topology-pulse-line"
+                      opacity={0.75}
+                    />
+                  )}
+                </g>
+              );
+            })}
+          </g>
+
+          {/* Nodes */}
+          <g className="nodes">
+            {graphData.nodes.map((d) => {
+              const pos = positions[d.id];
+              if (!pos) return null;
+              const live = liveHostById.get(d.id);
+              const isOnline = d.isController ? true : (live?.isOnline ?? d.isOnline);
+              const ping = live?.ping ?? d.ping;
+              const isQuar = quarantinedHosts.includes(d.id);
+              const isTripped = circuitTrippedHosts.includes(d.id);
+              const isSelected = d.id === selectedHostId;
+              const isHovered = d.id === hoveredNodeId;
+
+              const outerStroke = isQuar || isTripped
+                ? '#f43f5e'
+                : d.isController
+                ? '#38bdf8'
+                : !isOnline
+                ? isLight
+                  ? 'rgba(99,102,241,0.28)'
+                  : 'rgba(255,255,255,0.20)'
+                : (ping ?? 10) <= 25
+                ? isLight
+                  ? '#7c3aed'
+                  : '#22d3ee'
+                : '#f59e0b';
+
+              const coreFill = d.isController
+                ? `url(#${gradGatewayId})`
+                : !isOnline
+                ? `url(#${gradSleepingId})`
+                : (ping ?? 10) <= 25
+                ? `url(#${gradOnlineId})`
+                : `url(#${gradWarningId})`;
+
+              const glyph = d.isController
+                ? '🌐'
+                : d.deviceType === 'server'
+                ? '🖳'
+                : !isOnline
+                ? '💤'
+                : '💻';
+
+              const badgeText = d.isController
+                ? `${ping ?? 0}ms • ${d.ip}`
+                : !isOnline
+                ? `OFFLINE • ${d.ip}`
+                : typeof ping === 'number'
+                ? `${ping}ms • ${d.ip}`
+                : `ONLINE • ${d.ip}`;
+
+              const badgeFill = !isOnline
+                ? isLight
+                  ? '#64748b'
+                  : '#94a3b8'
+                : (ping ?? 10) <= 25
+                ? isLight
+                  ? '#6d28d9'
+                  : '#38bdf8'
+                : isLight
+                ? '#b45309'
+                : '#fbbf24';
+
+              return (
+                <g
+                  key={d.id}
+                  transform={`translate(${pos.x},${pos.y})`}
+                  className="topology-node cursor-pointer"
+                  onMouseEnter={() => setHoveredNodeId(d.id)}
+                  onMouseLeave={() => setHoveredNodeId((prev) => (prev === d.id ? null : prev))}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    dragStateRef.current = {
+                      kind: 'node',
+                      nodeId: d.id,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      startTx: transform.x,
+                      startTy: transform.y,
+                      moved: false,
+                    };
+                  }}
+                >
+                  <circle
+                    className="node-outer-ring"
+                    r={d.isController ? 28 : 22}
+                    fill="none"
+                    stroke={outerStroke}
+                    strokeWidth={isSelected ? 3.5 : 1.75}
+                    strokeDasharray={!isOnline ? '3,3' : undefined}
+                    filter={isOnline ? `url(#${glowFilterId})` : undefined}
+                    opacity={0.92}
+                    style={{
+                      transform: isHovered ? 'scale(1.15)' : 'scale(1)',
+                      transition: 'transform 150ms ease',
+                    }}
+                  />
+                  <circle
+                    r={d.isController ? 20 : 15}
+                    fill={coreFill}
+                    stroke="#ffffff"
+                    strokeWidth={1.75}
+                    strokeOpacity={isLight ? 0.9 : 0.45}
+                  />
+                  <text
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fontSize={d.isController ? '14px' : '11px'}
+                    pointerEvents="none"
+                  >
+                    {glyph}
+                  </text>
+                  <text
+                    dy={d.isController ? 38 : 30}
+                    textAnchor="middle"
+                    fill={isLight ? '#141530' : '#f7f9ff'}
+                    fontSize="11px"
+                    fontWeight="700"
+                    fontFamily="ui-monospace, monospace"
+                    paintOrder="stroke"
+                    stroke={labelHalo}
+                    strokeWidth={3.5}
+                    strokeLinejoin="round"
+                  >
+                    {d.name.length > 16 ? d.name.slice(0, 14) + '…' : d.name}
+                  </text>
+                  <text
+                    className="node-latency-badge"
+                    dy={d.isController ? 50 : 42}
+                    textAnchor="middle"
+                    fill={badgeFill}
+                    fontSize="9.5px"
+                    fontWeight="600"
+                    fontFamily="ui-monospace, monospace"
+                    paintOrder="stroke"
+                    stroke={labelHalo}
+                    strokeWidth={2.8}
+                  >
+                    {badgeText}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        </g>
+      </svg>
 
       {/* Empty State Overlay when no nodes match or fleet is empty */}
       {graphData.nodes.length === 0 && (
@@ -896,7 +1066,6 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        triggerHapticFeedback('heavy');
                         const targetHost = hosts.find((h) => h.id === liveActiveNode.id);
                         if (targetHost) onSendWol(targetHost);
                       }}
@@ -911,7 +1080,6 @@ export const NetworkTopologyGraph: React.FC<NetworkTopologyGraphProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        triggerHapticFeedback('medium');
                         const targetHost = hosts.find((h) => h.id === liveActiveNode.id);
                         if (targetHost) onViewScreen(targetHost);
                       }}

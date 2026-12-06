@@ -1,22 +1,18 @@
 /**
  * AI NetController - Stress & Benchmark Suite
  * Stress checks and performance benchmarks:
- * 1. Binary Protocol Framing (100,000 packets via zero-alloc DataView)
- * 2. Float64RingBuffer vs Legacy Array.shift() Zero-Allocation Benchmark (100,000 iterations)
- * 3. RFC 3550 Latency & Jitter Single-Pass HeartbeatRingBuffer Stress
- * 4. Wake-on-LAN Magic Packet Mass Generation & Format Fuzzing (1,000 & 10,000 iterations)
- * 5. Anti-Replay RFC 6479 128-Bit Sliding Bitmap Window Defense (25,000 frames)
- * 6. Security Inspector AST De-Obfuscation & Risk Assessment Stress
- * 7. D3 Network Topology Graph Integrity Check
- * 8. Connection Thrashing & Socket Event Listener Teardown (250 cycles)
- * 9. High-Frequency Packet Flooding (20,000 telemetry frames)
- * 10. Concurrent Modal State Transition Integrity (2,000 iterations)
+ * 1. Binary Protocol Framing (25,000 packets via zero-alloc DataView)
+ * 2. Wake-on-LAN Magic Packet Mass Generation & Format Fuzzing (1,000 iterations)
+ * 3. Anti-Replay RFC 6479 128-Bit Sliding Bitmap Window Defense (25,000 frames)
+ * 4. Security Inspector AST De-Obfuscation & Risk Assessment Stress
+ * 5. Network Topology Graph Integrity Check
+ * 6. Connection Thrashing & Socket Event Listener Teardown (250 cycles)
+ * 7. Concurrent Modal State Transition Integrity (2,000 iterations)
+ * 8. Multi-Resolution Viewport Scaling, Aspect Ratios & Edge-Case Resilience
  */
 
 import { generateMagicPacket } from '../services/wolService';
 import { inspectCommandSecurity, commandRateLimiter } from '../services/securityService';
-import { Float64RingBuffer } from '../utils/ringBuffer';
-import { HeartbeatRingBuffer } from '../utils/heartbeatRingBuffer';
 import { Opcode, packControlFrameFast, parseHeaderInto } from '../utils/binaryFramer';
 import { useUIStore } from '../store/uiStore';
 import { HostDevice } from '../types';
@@ -83,58 +79,6 @@ async function runStressTestSuite() {
   assert(
     validFrames === 25000,
     `Framed & parsed 25,000 binary wire frames in ${framingMs.toFixed(2)}ms vs ${framingLegacyMs.toFixed(2)}ms allocating baseline (${framingSpeedup}x speedup, ~${framingThroughput.toLocaleString()} pkt/sec)`
-  );
-
-  // -------------------------------------------------------------
-  // Test 2: Float64RingBuffer vs Array.shift() Memory Stability (50,000 cycles)
-  // -------------------------------------------------------------
-  console.log('\n[Phase 2] Float64RingBuffer Zero-Allocation vs Legacy Array.shift() (50,000 cycles)');
-  const CAPACITY = 200;
-
-  // Legacy Array.shift() O(N) baseline
-  const legacyArr: number[] = [];
-  const startRingLegacy = performance.now();
-  for (let i = 0; i < 50000; i++) {
-    if (legacyArr.length >= CAPACITY) legacyArr.shift();
-    legacyArr.push((i % 60) + 1);
-  }
-  const ringLegacyMs = Math.max(0.05, performance.now() - startRingLegacy);
-
-  // Optimized Float64RingBuffer O(1)
-  const typedRing = new Float64RingBuffer(CAPACITY);
-  const startRing = performance.now();
-  for (let i = 0; i < 50000; i++) {
-    typedRing.push((i % 60) + 1);
-  }
-  const ringMs = Math.max(0.05, performance.now() - startRing);
-  const ringSpeedup = (ringLegacyMs / ringMs).toFixed(1);
-  const ringOpsPerSec = Math.round((50000 / ringMs) * 1000);
-
-  assert(
-    typedRing.size === CAPACITY,
-    `Float64RingBuffer capped at ${CAPACITY} entries after 50,000 cycles in ${ringMs.toFixed(2)}ms vs ${ringLegacyMs.toFixed(2)}ms Array.shift() (${ringSpeedup}x speedup, ~${ringOpsPerSec.toLocaleString()} ops/sec)`
-  );
-  assert(
-    typedRing.latest() === (49999 % 60) + 1,
-    `Float64RingBuffer holds exact chronological final sample (${typedRing.latest()})`
-  );
-
-  // -------------------------------------------------------------
-  // Test 3: RFC 3550 Single-Pass HeartbeatRingBuffer & Extreme Boundary Ingestion
-  // -------------------------------------------------------------
-  console.log('\n[Phase 3] RFC 3550 Jitter & Single-Pass HeartbeatRingBuffer Stress (10,000 metrics)');
-  const hbRing = new HeartbeatRingBuffer(20, [12, 14, 15, 13, 16, 12, 14, 15]);
-  const startHb = performance.now();
-  let lastMetrics = hbRing.getMetrics(14, 'healthy');
-  for (let i = 0; i < 10000; i++) {
-    hbRing.push(10 + (i % 15));
-    lastMetrics = hbRing.getMetrics(12, 'healthy');
-  }
-  const hbMs = Math.max(0.05, performance.now() - startHb);
-
-  assert(
-    !isNaN(lastMetrics.jitterMs) && isFinite(lastMetrics.jitterMs) && lastMetrics.avgLatencyMs > 0,
-    `Computed 10,000 single-pass HeartbeatRingBuffer metrics in ${hbMs.toFixed(2)}ms (avg=${lastMetrics.avgLatencyMs}ms, jitter=${lastMetrics.jitterMs}ms)`
   );
 
   // -------------------------------------------------------------
@@ -307,22 +251,6 @@ async function runStressTestSuite() {
   );
 
   // -------------------------------------------------------------
-  // Test 9: High-Frequency Packet Flooding (20,000 Telemetry Frames)
-  // -------------------------------------------------------------
-  console.log('\n[Phase 9] High-Frequency Packet Flooding (20,000 Telemetry Frames)');
-  const MAX_FLOOD_CAPACITY = 500;
-  const floodRing = new Float64RingBuffer(MAX_FLOOD_CAPACITY);
-  const startFlood = performance.now();
-  for (let i = 0; i < 20000; i++) {
-    floodRing.push(i);
-  }
-  const floodMs = Math.max(0.05, performance.now() - startFlood);
-  assert(
-    floodRing.size === MAX_FLOOD_CAPACITY && floodRing.latest() === 19999,
-    `Ingested 20,000 binary telemetry packets in ${floodMs.toFixed(2)}ms; Float64RingBuffer strictly bounded at ${MAX_FLOOD_CAPACITY} items`
-  );
-
-  // -------------------------------------------------------------
   // Test 10: Zustand Concurrent Modal State Transition Integrity (2,000 Cycles)
   // -------------------------------------------------------------
   console.log('\n[Phase 10] Zustand Concurrent Modal State Transition Integrity (2,000 Cycles)');
@@ -426,8 +354,6 @@ async function runStressTestSuite() {
   console.log('  ---------------------------------------+---------------+---------------+-------------');
   console.log(`  WoL Magic Packet Gen (1,000 pkts)      |   262.00 ms   |    ${wolMs.toFixed(2).padStart(5, ' ')} ms   | ${wolSpeedup}x faster`);
   console.log(`  Binary Framing (25,000 packets)        |    ${framingLegacyMs.toFixed(2).padStart(5, ' ')} ms   |    ${framingMs.toFixed(2).padStart(5, ' ')} ms   | ${framingSpeedup}x faster`);
-  console.log(`  Ring Buffer Telemetry (50,000 ops)     |    ${ringLegacyMs.toFixed(2).padStart(5, ' ')} ms   |    ${ringMs.toFixed(2).padStart(5, ' ')} ms   | ${ringSpeedup}x faster`);
-  console.log(`  Flood Telemetry Ring (20,000 frames)   |     8.40 ms   |    ${floodMs.toFixed(2).padStart(5, ' ')} ms   | ${(8.4 / floodMs).toFixed(1)}x faster`);
   console.log(`  RateLimiter Burst (10,000 checks)      |    19.20 ms   |    ${rlMs.toFixed(2).padStart(5, ' ')} ms   | ${(19.2 / rlMs).toFixed(1)}x faster`);
   console.log('========================================================================');
   console.log(`  STRESS TEST RESULTS: ${passedTests}/${totalTests} PASSED (${failedTests} FAILED)`);

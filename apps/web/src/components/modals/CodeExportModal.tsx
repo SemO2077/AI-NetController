@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   BookOpen,
   Copy,
@@ -24,7 +23,6 @@ import {
 } from 'lucide-react';
 import { CODE_SNIPPETS } from '../../data/codeSnippets';
 import {
-  APP_VERSION,
   APP_VERSION_TAG,
   APP_VERSION_LABEL,
   RELEASE_BASE_URL,
@@ -37,11 +35,11 @@ import {
   APK_ARM64_URL,
 } from '../../constants/version';
 import { ENTERPRISE_SNIPPETS } from '../../data/enterpriseSnippets';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useUIStore } from '../../store/uiStore';
 import { copyToClipboard } from '../../utils/clipboard';
-import { MODAL_BUBBLE_VARIANTS, SPRING_BUBBLY, SPRING_POP } from '../../utils/springPhysics';
+import { buildStoreZipBlob } from '../../utils/zipBuilder';
+import { Presence } from '../ui/Presence';
 
 const ALL_SNIPPETS = [...ENTERPRISE_SNIPPETS, ...CODE_SNIPPETS];
 
@@ -253,14 +251,12 @@ export const CodeExportModal: React.FC<CodeExportModalProps> = ({ isOpen, onClos
     ALL_SNIPPETS[0];
 
   const handleCopy = () => {
-    triggerHapticFeedback('light');
     copyToClipboard(currentFile.code);
     setCopied(true);
     scheduleTimer(() => setCopied(false), 2000);
   };
 
   const handleRebuildBinaries = async () => {
-    triggerHapticFeedback('medium');
     setIsRebuilding(true);
     setRebuildMessage(null);
     try {
@@ -293,14 +289,12 @@ git push gitlab main --tags
 python scripts/publish_release.py --platform all`;
 
   const handleCopyGhCommands = () => {
-    triggerHapticFeedback('light');
     copyToClipboard(ghReleaseCommands);
     setCopiedGhCmd(true);
     scheduleTimer(() => setCopiedGhCmd(false), 2000);
   };
 
   const handleDownloadFile = () => {
-    triggerHapticFeedback('medium');
     const blob = new Blob([currentFile.code], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -312,19 +306,14 @@ python scripts/publish_release.py --platform all`;
     scheduleTimer(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const handleDownloadZip = async () => {
-    triggerHapticFeedback('heavy');
+  const handleDownloadZip = () => {
     setIsZipping(true);
     try {
-      const { default: JSZip } = await import('jszip');
-      const zip = new JSZip();
-      liveSnippets.forEach((file) => {
-        zip.file(file.filename, file.code);
-      });
+      const entries = liveSnippets.map((file) => ({ name: file.filename, content: file.code }));
       if (patchNotes) {
-        zip.file('PATCH_NOTES.md', patchNotes);
+        entries.push({ name: 'PATCH_NOTES.md', content: patchNotes });
       }
-      const content = await zip.generateAsync({ type: 'blob' });
+      const content = buildStoreZipBlob(entries);
       const url = URL.createObjectURL(content);
       const a = document.createElement('a');
       a.href = url;
@@ -442,27 +431,22 @@ python scripts/publish_release.py --platform all`;
   ];
 
   return (
-    <AnimatePresence>
-      {isOpen && (
+    <Presence show={isOpen}>
+      {(isExiting) => (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={isBg ? 'Бинарни релийзи и сорс код' : 'Release Binaries & Source Code'}
       onClick={(e) => {
         if (e.target === e.currentTarget) {
-          triggerHapticFeedback('light');
           onClose();
         }
       }}
       style={{ backgroundColor: 'var(--backdrop-scrim)' }}
-      className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5 backdrop-blur-md"
+      className={`fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5 backdrop-blur-md ${isExiting ? 'motion-fade-out' : 'motion-fade-in'}`}
     >
-      <motion.div
-        variants={MODAL_BUBBLE_VARIANTS}
-        initial="initial"
-        animate="animate"
-        exit="exit"
-        className="relative w-full max-w-5xl max-h-[92vh] flex flex-col rounded-[28px] glass-liquid-modal overflow-hidden"
+      <div
+        className={`relative w-full max-w-5xl max-h-[92vh] flex flex-col rounded-[28px] glass-liquid-modal overflow-hidden ${isExiting ? 'motion-modal-out' : 'motion-modal-in'}`}
       >
         {/* Specular Top Accent */}
         <div className="h-1 w-full bg-gradient-to-r from-[var(--theme-accent)] via-[var(--theme-secondary)] to-[var(--theme-tertiary)] shrink-0" />
@@ -496,14 +480,11 @@ python scripts/publish_release.py --platform all`;
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.02 }}
-              whileTap={{ scale: 0.96 }}
-              transition={SPRING_POP}
               onClick={handleDownloadZip}
               disabled={isZipping}
-              className="min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 rounded-full liquid-hero-btn preserve-white text-xs font-display font-bold cursor-pointer disabled:opacity-50"
+              className="motion-btn-sm min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 rounded-full liquid-hero-btn preserve-white text-xs font-display font-bold cursor-pointer disabled:opacity-50"
             >
               <Package className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden sm:inline">
@@ -516,14 +497,11 @@ python scripts/publish_release.py --platform all`;
                   : 'Download Source (.ZIP)'}
               </span>
               <span className="sm:hidden">.ZIP</span>
-            </motion.button>
+            </button>
 
             <button
               type="button"
-              onClick={() => {
-                triggerHapticFeedback('light');
-                onClose();
-              }}
+              onClick={onClose}
               className="min-w-[40px] min-h-[40px] w-10 h-10 rounded-full liquid-control-pill ink-secondary hover:ink-primary flex items-center justify-center transition cursor-pointer shrink-0"
               title={isBg ? 'Затвори' : 'Close'}
               aria-label={isBg ? 'Затвори' : 'Close'}
@@ -542,20 +520,13 @@ python scripts/publish_release.py --platform all`;
               <button
                 key={cat.id}
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  cat.onClick();
-                }}
+                onClick={cat.onClick}
                 className={`relative min-h-[34px] px-3.5 py-1.5 rounded-full text-xs font-display font-semibold transition flex items-center gap-1.5 whitespace-nowrap cursor-pointer z-10 ${
                   isActive ? 'preserve-white' : 'ink-secondary hover:ink-primary'
                 }`}
               >
                 {isActive && (
-                  <motion.div
-                    layoutId="codeExportCategoryPill"
-                    transition={SPRING_BUBBLY}
-                    className="absolute inset-0 rounded-full liquid-hero-btn -z-10 transform-gpu"
-                  />
+                  <span className="absolute inset-0 rounded-full liquid-hero-btn -z-10 motion-pill-pop" />
                 )}
                 <Icon className="w-3.5 h-3.5 shrink-0" />
                 <span>{cat.label}</span>
@@ -586,10 +557,7 @@ python scripts/publish_release.py --platform all`;
               <div className="flex items-center gap-2 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    useUIStore.getState().openModal('pcDaemonGui');
-                  }}
+                  onClick={() => useUIStore.getState().openModal('pcDaemonGui')}
                   className="min-h-[36px] px-3 py-1.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/22 border border-emerald-500/35 text-xs font-display font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <Monitor className="w-3.5 h-3.5" />
@@ -672,7 +640,6 @@ python scripts/publish_release.py --platform all`;
                         <button
                           type="button"
                           onClick={() => {
-                            triggerHapticFeedback('light');
                             copyToClipboard(art.sha256);
                             setCopiedSha(art.filename);
                             scheduleTimer(() => setCopiedSha(null), 1800);
@@ -692,7 +659,6 @@ python scripts/publish_release.py --platform all`;
                       <a
                         href={art.downloadUrl}
                         download={art.filename}
-                        onClick={() => triggerHapticFeedback('medium')}
                         className="w-full min-h-[40px] py-2 px-3 rounded-full liquid-hero-btn preserve-white font-display text-xs font-bold flex items-center justify-center gap-1.5 transition"
                       >
                         <Download className="w-3.5 h-3.5" />
@@ -712,10 +678,7 @@ python scripts/publish_release.py --platform all`;
             <div className="rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] overflow-hidden">
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setShowCliDrawer((v) => !v);
-                }}
+                onClick={() => setShowCliDrawer((v) => !v)}
                 className="w-full px-4 py-3 flex items-center justify-between gap-2 text-xs font-display font-bold ink-primary hover:bg-[var(--surface-pill-hover)] transition cursor-pointer"
               >
                 <span className="flex items-center gap-2 min-w-0">
@@ -732,44 +695,37 @@ python scripts/publish_release.py --platform all`;
                   <ChevronDown className="w-4 h-4 ink-muted shrink-0" />
                 )}
               </button>
-              <AnimatePresence initial={false}>
-                {showCliDrawer && (
-                  <motion.div
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: 'auto', opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    className="overflow-hidden border-t border-[var(--surface-border-subtle)]"
-                  >
-                    <div className="p-4 space-y-2.5">
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          onClick={handleCopyGhCommands}
-                          className="px-3 py-1 rounded-full liquid-control-pill text-xs font-display font-semibold ink-primary flex items-center gap-1.5 cursor-pointer"
-                        >
-                          {copiedGhCmd ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-500" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
-                          )}
-                          <span>
-                            {copiedGhCmd
-                              ? isBg
-                                ? 'Копирано!'
-                                : 'Copied!'
-                              : isBg
-                              ? 'Копирай команди'
-                              : 'Copy Commands'}
-                          </span>
-                        </button>
-                      </div>
-                      <pre className="p-3.5 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] font-mono text-[11px] ink-primary overflow-x-auto leading-relaxed">
-                        <code>{ghReleaseCommands}</code>
-                      </pre>
+              {showCliDrawer && (
+                <div className="overflow-hidden border-t border-[var(--surface-border-subtle)] motion-fade-in">
+                  <div className="p-4 space-y-2.5">
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={handleCopyGhCommands}
+                        className="px-3 py-1 rounded-full liquid-control-pill text-xs font-display font-semibold ink-primary flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {copiedGhCmd ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-500" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
+                        )}
+                        <span>
+                          {copiedGhCmd
+                            ? isBg
+                              ? 'Копирано!'
+                              : 'Copied!'
+                            : isBg
+                            ? 'Копирай команди'
+                            : 'Copy Commands'}
+                        </span>
+                      </button>
                     </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
+                    <pre className="p-3.5 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] font-mono text-[11px] ink-primary overflow-x-auto leading-relaxed">
+                      <code>{ghReleaseCommands}</code>
+                    </pre>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Collapsible Progressive Disclosure: Official Patch Notes */}
@@ -777,10 +733,7 @@ python scripts/publish_release.py --platform all`;
               <div className="rounded-2xl glass-liquid-subtle border border-[var(--surface-border-subtle)] overflow-hidden">
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    setShowPatchNotes((v) => !v);
-                  }}
+                  onClick={() => setShowPatchNotes((v) => !v)}
                   className="w-full px-4 py-3 flex items-center justify-between gap-2 text-xs font-display font-bold ink-primary hover:bg-[var(--surface-pill-hover)] transition cursor-pointer"
                 >
                   <span className="flex items-center gap-2">
@@ -793,22 +746,15 @@ python scripts/publish_release.py --platform all`;
                     <ChevronDown className="w-4 h-4 ink-muted shrink-0" />
                   )}
                 </button>
-                <AnimatePresence initial={false}>
-                  {showPatchNotes && (
-                    <motion.div
-                      initial={{ height: 0, opacity: 0 }}
-                      animate={{ height: 'auto', opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }}
-                      className="overflow-hidden border-t border-[var(--surface-border-subtle)]"
-                    >
-                      <div className="p-4">
-                        <pre className="p-3.5 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] font-mono text-[11px] ink-secondary max-h-64 overflow-y-auto bouncy-scroll whitespace-pre-wrap leading-relaxed">
-                          {patchNotes}
-                        </pre>
-                      </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                {showPatchNotes && (
+                  <div className="overflow-hidden border-t border-[var(--surface-border-subtle)] motion-fade-in">
+                    <div className="p-4">
+                      <pre className="p-3.5 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] font-mono text-[11px] ink-secondary max-h-64 overflow-y-auto bouncy-scroll whitespace-pre-wrap leading-relaxed">
+                        {patchNotes}
+                      </pre>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -845,10 +791,7 @@ python scripts/publish_release.py --platform all`;
                     <button
                       key={file.filename}
                       type="button"
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        setActiveFilename(file.filename);
-                      }}
+                      onClick={() => setActiveFilename(file.filename)}
                       className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-mono transition whitespace-nowrap cursor-pointer border shrink-0 ${
                         activeFilename === file.filename
                           ? 'bg-[var(--theme-accent)]/16 text-[var(--theme-accent)] border-[var(--theme-accent)]/40 font-bold'
@@ -920,9 +863,9 @@ python scripts/publish_release.py --platform all`;
           </div>
           <span>AI-NET/3.0-SECURE</span>
         </div>
-      </motion.div>
+      </div>
     </div>
       )}
-    </AnimatePresence>
+    </Presence>
   );
 };

@@ -4,8 +4,7 @@ import { loadWolSchedules, saveWolSchedules, generateMagicPacket, resolveSchedul
 import { logStore } from '../store/logStore';
 import { wolHistoryStore } from '../store/wolHistoryStore';
 import { useUIStore } from '../store/uiStore';
-import { triggerHapticFeedback } from '../services/hapticService';
-import { getPersistentItem, setPersistentItem } from '../utils/nativeStorage';
+import { readStorage, writeStorage } from '../utils/storage';
 
 const STORAGE_KEY = 'ai_netcontroller_hosts';
 const LEGACY_STORAGE_KEY = 'cst_netcontroller_hosts';
@@ -13,7 +12,7 @@ const LEGACY_STORAGE_KEY = 'cst_netcontroller_hosts';
 function loadInitialHosts(): HostDevice[] {
   if (typeof window === 'undefined') return [];
   try {
-    const saved = getPersistentItem(STORAGE_KEY) || getPersistentItem(LEGACY_STORAGE_KEY);
+    const saved = readStorage(STORAGE_KEY) || readStorage(LEGACY_STORAGE_KEY);
     if (saved) {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed)) {
@@ -80,7 +79,7 @@ export function useFleetState() {
     const timer = setTimeout(() => {
       persistDirtyRef.current = false;
       try {
-        setPersistentItem(STORAGE_KEY, JSON.stringify(hostsRef.current));
+        writeStorage(STORAGE_KEY, JSON.stringify(hostsRef.current));
       } catch (e) {
         console.error('Failed to persist hosts state:', e);
       }
@@ -95,7 +94,7 @@ export function useFleetState() {
       if (!persistDirtyRef.current) return;
       persistDirtyRef.current = false;
       try {
-        setPersistentItem(STORAGE_KEY, JSON.stringify(hostsRef.current));
+        writeStorage(STORAGE_KEY, JSON.stringify(hostsRef.current));
       } catch {
         // ignore storage failures on unload
       }
@@ -210,7 +209,6 @@ export function useFleetState() {
   }, []);
 
   const scanMdns = useCallback(async () => {
-    triggerHapticFeedback('light');
     setIsScanning(true);
     logStore.addLog('SYSTEM_MDNS', 'NETWORK', 'info', 'Сканиране за mDNS услуги и локални LAN устройства...');
 
@@ -296,7 +294,6 @@ export function useFleetState() {
       logStore.addLog('SYSTEM_MDNS', 'NETWORK', 'warn', 'Грешка при сканиране на локалната подмрежа.');
     } finally {
       setIsScanning(false);
-      triggerHapticFeedback('medium');
     }
   }, []);
 
@@ -336,7 +333,6 @@ export function useFleetState() {
         }
       }
 
-      triggerHapticFeedback('heavy');
       const bcast = payload.broadcastIp || '255.255.255.255';
       const port = payload.port || 9;
       const bytesCount = payload.bytesCount || 102;
@@ -351,29 +347,21 @@ export function useFleetState() {
         failureMessage = 'Invalid MAC address (expected 12 hex characters)';
       } else {
         try {
-          if (typeof window !== 'undefined' && (window as any).AndroidBridge?.sendWolUdp) {
-            const ok = (window as any).AndroidBridge.sendWolUdp(payload.mac, bcast, port);
-            if (!ok) {
-              dispatchSucceeded = false;
-              failureMessage = 'Android native UDP socket broadcast failed';
-            }
-          } else {
-            const res = await fetch('/api/wol', {
-              method: 'POST',
-              credentials: 'include',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                mac: payload.mac,
-                broadcastIp: bcast,
-                port,
-                ...(payload.secureOn ? { secureOn: payload.secureOn } : {}),
-              }),
-            });
-            if (!res.ok) {
-              const errData = await res.json().catch(() => ({}));
-              dispatchSucceeded = false;
-              failureMessage = errData.error || `HTTP ${res.status} UDP socket rejection`;
-            }
+          const res = await fetch('/api/wol', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mac: payload.mac,
+              broadcastIp: bcast,
+              port,
+              ...(payload.secureOn ? { secureOn: payload.secureOn } : {}),
+            }),
+          });
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            dispatchSucceeded = false;
+            failureMessage = errData.error || `HTTP ${res.status} UDP socket rejection`;
           }
         } catch (err: any) {
           console.error('Real WoL dispatch error:', err);

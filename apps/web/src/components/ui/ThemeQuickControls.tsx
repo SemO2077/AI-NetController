@@ -1,10 +1,8 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { motion, AnimatePresence } from 'motion/react';
 import { Sun, Moon, Palette, Check } from 'lucide-react';
 import { useUIStore, AccentColorPreset } from '../../store/uiStore';
-import { triggerHapticFeedback } from '../../services/hapticService';
-import { SPRING_POP, POPOVER_BUBBLE_VARIANTS } from '../../utils/springPhysics';
+import { Presence } from './Presence';
 
 interface ThemeQuickControlsProps {
   showAccentDots?: boolean;
@@ -105,16 +103,10 @@ const ThemeQuickControlsComponent: React.FC<ThemeQuickControlsProps> = ({
   return (
     <div className={`flex items-center gap-1.5 relative ${className}`}>
       {/* 1-Tap Daylight / Vibrant Dark Liquid Pill */}
-      <motion.button
+      <button
         type="button"
-        whileHover={{ scale: 1.05, y: -1 }}
-        whileTap={{ scale: 0.9 }}
-        transition={SPRING_POP}
-        onClick={() => {
-          triggerHapticFeedback('selection');
-          toggleThemeMode();
-        }}
-        className={`h-9 ${
+        onClick={toggleThemeMode}
+        className={`motion-btn h-9 ${
           compact ? 'w-9 px-0 justify-center' : 'px-3 gap-1.5'
         } rounded-full liquid-control-pill flex items-center text-xs font-semibold cursor-pointer shrink-0`}
         title={
@@ -128,12 +120,9 @@ const ThemeQuickControlsComponent: React.FC<ThemeQuickControlsProps> = ({
         }
         aria-label={isLight ? 'Switch to Vibrant Dark' : 'Switch to Bright Daylight'}
       >
-        <motion.span
+        <span
           key={isLight ? 'sun' : 'moon'}
-          initial={{ rotate: isLight ? -45 : 45, scale: 0.72, opacity: 0.4 }}
-          animate={{ rotate: 0, scale: 1, opacity: 1 }}
-          transition={SPRING_POP}
-          className={`flex items-center justify-center ${
+          className={`motion-spin-pop flex items-center justify-center ${
             isLight ? 'text-amber-600' : 'text-violet-200'
           }`}
         >
@@ -142,35 +131,25 @@ const ThemeQuickControlsComponent: React.FC<ThemeQuickControlsProps> = ({
           ) : (
             <Moon className="w-4 h-4 fill-violet-300/35 stroke-[2.3]" />
           )}
-        </motion.span>
+        </span>
         {!compact && (
           <span className="hidden md:inline font-display tracking-tight">
-            {isLight
-              ? isBg
-                ? 'Светъл'
-                : 'Daylight'
-              : isBg
-              ? 'Тъмен'
-              : 'Dark'}
+            {isLight ? (isBg ? 'Светъл' : 'Daylight') : isBg ? 'Тъмен' : 'Dark'}
           </span>
         )}
-      </motion.button>
+      </button>
 
       {/* Compact Quick Accent Switcher Popover (Portaled above all glass layers) */}
       {showAccentDots && (
         <div className="relative">
-          <motion.button
+          <button
             ref={triggerRef}
             type="button"
-            whileHover={{ scale: 1.06, y: -1 }}
-            whileTap={{ scale: 0.9 }}
-            transition={SPRING_POP}
             onClick={() => {
-              triggerHapticFeedback('light');
               if (!accentMenuOpen) updateMenuPosition();
               setAccentMenuOpen((v) => !v);
             }}
-            className="h-9 w-9 rounded-full liquid-control-pill flex items-center justify-center cursor-pointer shrink-0"
+            className="motion-btn h-9 w-9 rounded-full liquid-control-pill flex items-center justify-center cursor-pointer shrink-0"
             title={isBg ? 'Бърз избор на цвят' : 'Quick Hero Accent'}
             aria-label={isBg ? 'Бърз избор на цвят' : 'Quick Hero Accent'}
             aria-expanded={accentMenuOpen}
@@ -178,25 +157,23 @@ const ThemeQuickControlsComponent: React.FC<ThemeQuickControlsProps> = ({
             <span
               className={`w-4 h-4 rounded-full bg-gradient-to-br ${activeDot.gradient} ring-2 ring-white/80 shadow-sm`}
             />
-          </motion.button>
+          </button>
 
           {typeof document !== 'undefined' &&
             createPortal(
-              <AnimatePresence>
-                {accentMenuOpen && (
+              <Presence show={accentMenuOpen} exitMs={120}>
+                {(isExiting) => (
                   <div key="accent-menu-portal">
                     <div
                       className="fixed inset-0"
                       style={{ zIndex: 998 }}
                       onClick={() => setAccentMenuOpen(false)}
                     />
-                    <motion.div
-                      variants={POPOVER_BUBBLE_VARIANTS}
-                      initial="initial"
-                      animate="animate"
-                      exit="exit"
+                    <div
                       style={{ top: menuPos.top, right: menuPos.right, zIndex: 999 }}
-                      className="fixed p-2.5 rounded-3xl dropdown-menu-surface min-w-[220px]"
+                      className={`fixed p-2.5 rounded-3xl dropdown-menu-surface min-w-[220px] ${
+                        isExiting ? 'motion-popover-out' : 'motion-popover-in'
+                      }`}
                     >
                       <div className="flex items-center gap-1.5 px-1.5 pb-2 mb-1.5 border-b border-current/10 text-[10px] font-semibold uppercase tracking-wider ink-secondary">
                         <Palette className="w-3 h-3" />
@@ -206,20 +183,16 @@ const ThemeQuickControlsComponent: React.FC<ThemeQuickControlsProps> = ({
                         {ACCENT_DOTS.map((dot) => {
                           const active = dot.id === accentColor;
                           return (
-                            <motion.button
+                            <button
                               key={dot.id}
                               type="button"
-                              whileHover={{ scale: 1.18 }}
-                              whileTap={{ scale: 0.88 }}
-                              transition={SPRING_POP}
                               onClick={() => {
-                                triggerHapticFeedback('selection');
                                 setAccentColor(dot.id);
                                 setAccentMenuOpen(false);
                               }}
                               title={isBg ? dot.labelBg : dot.label}
                               aria-label={isBg ? dot.labelBg : dot.label}
-                              className={`w-7 h-7 rounded-full bg-gradient-to-br ${dot.gradient} flex items-center justify-center cursor-pointer shadow-md transition ${
+                              className={`motion-btn-lg w-7 h-7 rounded-full bg-gradient-to-br ${dot.gradient} flex items-center justify-center cursor-pointer shadow-md transition ${
                                 active
                                   ? 'ring-2 ring-offset-2 ring-offset-transparent ring-white scale-110'
                                   : 'opacity-85 hover:opacity-100'
@@ -228,14 +201,14 @@ const ThemeQuickControlsComponent: React.FC<ThemeQuickControlsProps> = ({
                               {active && (
                                 <Check className="w-3.5 h-3.5 text-white stroke-[3] drop-shadow" />
                               )}
-                            </motion.button>
+                            </button>
                           );
                         })}
                       </div>
-                    </motion.div>
+                    </div>
                   </div>
                 )}
-              </AnimatePresence>,
+              </Presence>,
               document.body
             )}
         </div>

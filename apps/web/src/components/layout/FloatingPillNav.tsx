@@ -1,9 +1,6 @@
 import React from 'react';
-import { motion } from 'motion/react';
 import { Cpu, TerminalSquare, WandSparkles, SlidersHorizontal, Radio } from 'lucide-react';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { useTranslation } from '../../i18n/useTranslation';
-import { SPRING_JELLY, SPRING_POP } from '../../utils/springPhysics';
 
 export type NavTab = 'fleet' | 'terminal' | 'chat' | 'settings';
 
@@ -70,37 +67,26 @@ const FloatingPillNavComponent: React.FC<FloatingPillNavProps> = ({
             const isActive = activeTab === tab.id;
 
             return (
-              <motion.button
+              <button
                 key={tab.id}
                 type="button"
-                whileHover={{ scale: isActive ? 1.02 : 1.05 }}
-                whileTap={{ scale: 0.9 }}
-                transition={SPRING_POP}
                 onClick={() => {
                   if (activeTab !== tab.id) {
-                    triggerHapticFeedback('selection');
                     onChangeTab(tab.id);
                   }
                 }}
-                className="relative flex flex-col items-center justify-center h-full rounded-full cursor-pointer min-w-0 px-1.5 group"
+                className="motion-btn-sm relative flex flex-col items-center justify-center h-full rounded-full cursor-pointer min-w-0 px-1.5 group"
                 title={`${tab.label} (${tab.shortcut})`}
                 aria-label={tab.label}
                 aria-current={isActive ? 'page' : undefined}
               >
                 {isActive && (
-                  <motion.div
-                    layoutId="activeNavPill"
-                    className="absolute inset-0.5 rounded-full liquid-hero-btn pointer-events-none"
-                    transition={SPRING_JELLY}
-                  />
+                  <span className="absolute inset-0.5 rounded-full liquid-hero-btn pointer-events-none motion-pill-pop" />
                 )}
 
-                <motion.div
-                  initial={false}
-                  animate={isActive ? { y: -1, scale: 1.08 } : { y: 0, scale: 1 }}
-                  transition={SPRING_POP}
-                  className={`relative z-10 flex flex-col items-center justify-center gap-0.5 min-w-0 w-full ${
-                    isActive ? 'preserve-white' : ''
+                <div
+                  className={`relative z-10 flex flex-col items-center justify-center gap-0.5 min-w-0 w-full transition-transform duration-200 ${
+                    isActive ? 'preserve-white -translate-y-0.5 scale-[1.08]' : ''
                   }`}
                 >
                   <Icon
@@ -117,24 +103,18 @@ const FloatingPillNavComponent: React.FC<FloatingPillNavProps> = ({
                   >
                     {tab.label}
                   </span>
-                </motion.div>
-              </motion.button>
+                </div>
+              </button>
             );
           })}
         </div>
 
         {/* Refractive Capsule Connection / Endpoint Pill */}
         {onOpenNetworkConfig && (
-          <motion.button
+          <button
             type="button"
-            whileHover={{ scale: 1.06, y: -1 }}
-            whileTap={{ scale: 0.9 }}
-            transition={SPRING_POP}
-            onClick={() => {
-              triggerHapticFeedback('light');
-              onOpenNetworkConfig();
-            }}
-            className={`relative z-10 shrink-0 h-[46px] px-3 sm:px-3.5 rounded-full border flex items-center gap-1.5 text-[11px] font-mono tabular-nums transition cursor-pointer ${
+            onClick={onOpenNetworkConfig}
+            className={`motion-btn relative z-10 shrink-0 h-[46px] px-3 sm:px-3.5 rounded-full border flex items-center gap-1.5 text-[11px] font-mono tabular-nums transition cursor-pointer ${
               isConnected
                 ? 'squircle-emerald preserve-white border-white/50'
                 : isReconnecting
@@ -188,7 +168,7 @@ const FloatingPillNavComponent: React.FC<FloatingPillNavProps> = ({
                 : 'LAN'}
             </span>
             <Radio className="w-3.5 h-3.5 xs:hidden" />
-          </motion.button>
+          </button>
         )}
       </nav>
     </div>

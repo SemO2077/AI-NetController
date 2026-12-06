@@ -1,9 +1,6 @@
-import React, { useId } from 'react';
-import { motion } from 'motion/react';
+import React from 'react';
 import { Languages } from 'lucide-react';
 import { useTranslation, Language } from '../../i18n/useTranslation';
-import { triggerHapticFeedback } from '../../services/hapticService';
-import { SPRING_JELLY, SPRING_POP } from '../../utils/springPhysics';
 
 interface LanguageToggleProps {
   className?: string;
@@ -15,11 +12,9 @@ export const LanguageToggle: React.FC<LanguageToggleProps> = ({
   variant = 'pill',
 }) => {
   const { language, setLanguage, toggleLanguage } = useTranslation();
-  const segmentLayoutId = `langActiveSegment-${useId()}`;
 
   const handleSelect = (lang: Language) => {
     if (lang === language) return;
-    triggerHapticFeedback('selection');
     setLanguage(lang);
   };
 
@@ -38,11 +33,7 @@ export const LanguageToggle: React.FC<LanguageToggleProps> = ({
           }`}
         >
           {language === 'bg' && (
-            <motion.div
-              layoutId={segmentLayoutId}
-              className="absolute inset-0 rounded-full liquid-hero-btn"
-              transition={SPRING_JELLY}
-            />
+            <span className="absolute inset-0 rounded-full liquid-hero-btn motion-pill-pop" />
           )}
           <span className="relative z-10">Български</span>
         </button>
@@ -55,11 +46,7 @@ export const LanguageToggle: React.FC<LanguageToggleProps> = ({
           }`}
         >
           {language === 'en' && (
-            <motion.div
-              layoutId={segmentLayoutId}
-              className="absolute inset-0 rounded-full liquid-hero-btn"
-              transition={SPRING_JELLY}
-            />
+            <span className="absolute inset-0 rounded-full liquid-hero-btn motion-pill-pop" />
           )}
           <span className="relative z-10">English</span>
         </button>
@@ -68,21 +55,15 @@ export const LanguageToggle: React.FC<LanguageToggleProps> = ({
   }
 
   return (
-    <motion.button
+    <button
       type="button"
-      whileTap={{ scale: 0.9 }}
-      whileHover={{ scale: 1.05 }}
-      transition={SPRING_POP}
-      onClick={() => {
-        triggerHapticFeedback('selection');
-        toggleLanguage();
-      }}
-      className={`liquid-control-pill min-h-[38px] px-3.5 py-1.5 rounded-full text-cyan-400 text-xs font-bold flex items-center gap-1.5 cursor-pointer select-none ${className}`}
+      onClick={toggleLanguage}
+      className={`motion-btn liquid-control-pill min-h-[38px] px-3.5 py-1.5 rounded-full text-cyan-400 text-xs font-bold flex items-center gap-1.5 cursor-pointer select-none ${className}`}
       title={language === 'bg' ? 'Смени езика на English' : 'Switch language to Български'}
       aria-label="Toggle language"
     >
       <Languages className="w-3.5 h-3.5" />
       <span className="tracking-wide font-mono uppercase">{language === 'bg' ? 'BG' : 'EN'}</span>
-    </motion.button>
+    </button>
   );
 };

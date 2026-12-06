@@ -3,7 +3,6 @@ import { Link, Activity, AlertCircle, CheckCircle2, ShieldCheck, Key, Lock, Copy
 import { HeartbeatMetrics } from '../../types';
 import { HeartbeatSparkline } from '../telemetry/HeartbeatSparkline';
 import { BottomSheet } from '../ui/BottomSheet';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { getStoredAuthToken, saveAuthToken, pairHostWithPin } from '../../services/securityService';
 import { copyToClipboard } from '../../utils/clipboard';
 import { useTranslation } from '../../i18n/useTranslation';
@@ -100,7 +99,6 @@ export const WsConfigModal: React.FC<WsConfigModalProps> = ({
   const isMixedContentRisk = isHttps && inputUrl.trim().startsWith('ws://');
 
   const handleUpgradeToWss = () => {
-    triggerHapticFeedback('light');
     const upgraded = inputUrl.replace(/^ws:\/\//i, 'wss://');
     setInputUrl(upgraded);
     setUrlError(null);
@@ -109,7 +107,6 @@ export const WsConfigModal: React.FC<WsConfigModalProps> = ({
   const handleCopyEndpoint = () => {
     const cleanUrl = inputUrl.trim();
     if (!cleanUrl) return;
-    triggerHapticFeedback('light');
     copyToClipboard(cleanUrl);
     setCopiedUrl(true);
     if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
@@ -141,7 +138,6 @@ export const WsConfigModal: React.FC<WsConfigModalProps> = ({
     }
     setIsPairingPin(true);
     setPinStatusMsg(null);
-    triggerHapticFeedback('medium');
     try {
       const token = await pairHostWithPin(cleanUrl, cleanPin, 'AI-NetController-Web');
       if (token) {
@@ -174,16 +170,14 @@ export const WsConfigModal: React.FC<WsConfigModalProps> = ({
     if (e) e.preventDefault();
     const cleanUrl = inputUrl.trim();
     if (!isValidWsUrl(cleanUrl)) {
-      triggerHapticFeedback('warning');
       setUrlError(
         isBg
-          ? 'Невалиден WebSocket адрес — използвайте ws:// или wss:// (напр. ws://127.0.0.1:8765).'
+          ? 'Въведете валиден WebSocket адрес (напр. ws://192.168.1.100:8765).'
           : 'Invalid WebSocket URI — must start with ws:// or wss:// (e.g. ws://127.0.0.1:8765).'
       );
       return;
     }
     setUrlError(null);
-    triggerHapticFeedback('medium');
     saveAuthToken(authToken, cleanUrl);
     setWsUrl(cleanUrl);
     setLocalConnecting(true);
@@ -198,12 +192,10 @@ export const WsConfigModal: React.FC<WsConfigModalProps> = ({
   };
 
   const handleDisconnect = () => {
-    triggerHapticFeedback('light');
     disconnectFn();
   };
 
   const handleSaveTokenOnly = () => {
-    triggerHapticFeedback('light');
     saveAuthToken(authToken, inputUrl.trim());
     setTokenSavedBadge(true);
     if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);

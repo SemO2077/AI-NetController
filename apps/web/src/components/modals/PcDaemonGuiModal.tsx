@@ -1,11 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import QRCode from 'qrcode';
 import { APP_VERSION, WIN_EXE_URL, WIN_EXE_FILENAME } from '../../constants/version';
 import {
   Monitor,
   ShieldCheck,
-  Cpu,
   Wifi,
   Copy,
   Check,
@@ -38,10 +36,9 @@ import {
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { useTranslation } from '../../i18n/useTranslation';
-import { MODAL_BUBBLE_VARIANTS, SPRING_BUBBLY, SPRING_POP } from '../../utils/springPhysics';
 import { copyToClipboard } from '../../utils/clipboard';
+import { Presence } from '../ui/Presence';
 
 interface ConnectedPeer {
   id: string;
@@ -347,7 +344,6 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
   ]);
 
   const dispatchAction = async (action: string, extra?: Record<string, any>) => {
-    triggerHapticFeedback('medium');
     setIsLoadingAction(action);
     setActionError(null);
     try {
@@ -389,14 +385,12 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
   };
 
   const handleCopyUri = () => {
-    triggerHapticFeedback('light');
     copyToClipboard(daemon.wsUri);
     setCopiedUri(true);
     scheduleTimer(() => setCopiedUri(false), 1800);
   };
 
   const handleCopyToken = () => {
-    triggerHapticFeedback('light');
     copyToClipboard(daemon.pairingToken);
     setCopiedToken(true);
     scheduleTimer(() => setCopiedToken(false), 1800);
@@ -404,7 +398,6 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
 
   const handleCopyPin = () => {
     if (!daemon.pairingPin) return;
-    triggerHapticFeedback('light');
     copyToClipboard(daemon.pairingPin);
     setCopiedPin(true);
     scheduleTimer(() => setCopiedPin(false), 1800);
@@ -517,27 +510,26 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
   const passedAvCount = avChecks.filter((c) => c.passed).length;
 
   return (
-    <AnimatePresence>
-      {isOpen && (
+    <Presence show={isOpen}>
+      {(isExiting) => (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={isBg ? `PC Демон център — ${daemon.hostname}` : `Host Control Center — ${daemon.hostname}`}
       onClick={(e) => {
         if (e.target === e.currentTarget) {
-          triggerHapticFeedback('light');
           onClose();
         }
       }}
       style={{ backgroundColor: 'var(--backdrop-scrim)' }}
-      className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5 backdrop-blur-md select-none"
+      className={`fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5 backdrop-blur-md select-none ${
+        isExiting ? 'motion-fade-out' : 'motion-fade-in'
+      }`}
     >
-      <motion.div
-        variants={MODAL_BUBBLE_VARIANTS}
-        initial="initial"
-        animate="animate"
-        exit="exit"
-        className="relative w-full max-w-5xl max-h-[93vh] flex flex-col rounded-[28px] glass-liquid-modal overflow-hidden"
+      <div
+        className={`relative w-full max-w-5xl max-h-[93vh] flex flex-col rounded-[28px] glass-liquid-modal overflow-hidden ${
+          isExiting ? 'motion-modal-out' : 'motion-modal-in'
+        }`}
       >
         {/* Top Accent Specular Bar */}
         <div className="h-1 w-full bg-gradient-to-r from-[var(--theme-accent)] via-[var(--theme-secondary)] to-[var(--theme-tertiary)] shrink-0" />
@@ -596,7 +588,6 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
             <a
               href={WIN_EXE_URL}
               download={WIN_EXE_FILENAME}
-              onClick={() => triggerHapticFeedback('medium')}
               className="min-h-[38px] px-3.5 py-1.5 rounded-full liquid-hero-btn preserve-white font-display text-xs font-bold flex items-center gap-1.5 transition"
             >
               <Download className="w-3.5 h-3.5" />
@@ -606,10 +597,7 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
             {onOpenCodeReleases && (
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  onOpenCodeReleases();
-                }}
+                onClick={onOpenCodeReleases}
                 className="hidden sm:flex min-h-[38px] px-3 py-1.5 rounded-full liquid-control-pill text-xs font-mono font-semibold ink-primary items-center gap-1.5 transition cursor-pointer"
               >
                 <FileCode className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
@@ -619,10 +607,7 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                triggerHapticFeedback('light');
-                onClose();
-              }}
+              onClick={onClose}
               className="w-10 h-10 min-w-[40px] min-h-[40px] rounded-full liquid-control-pill ink-secondary hover:ink-primary flex items-center justify-center transition cursor-pointer"
               aria-label={isBg ? 'Затвори' : 'Close'}
             >
@@ -660,20 +645,13 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    setActiveTab(tab.id);
-                  }}
+                  onClick={() => setActiveTab(tab.id)}
                   className={`relative min-h-[34px] px-3.5 py-1.5 rounded-full text-xs font-display font-bold flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer z-10 ${
                     isActive ? 'preserve-white' : 'ink-secondary hover:ink-primary'
                   }`}
                 >
                   {isActive && (
-                    <motion.div
-                      layoutId="pcDaemonSubWindowTab"
-                      transition={SPRING_BUBBLY}
-                      className="absolute inset-0 rounded-full liquid-hero-btn -z-10 transform-gpu"
-                    />
+                    <span className="absolute inset-0 rounded-full liquid-hero-btn -z-10 motion-pill-pop" />
                   )}
                   <Icon className="w-3.5 h-3.5 shrink-0" />
                   <span>{tab.label}</span>
@@ -1148,10 +1126,7 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
               <div className="rounded-3xl glass-liquid-subtle border border-[var(--surface-border-subtle)] overflow-hidden">
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    setShowAvChecks((v) => !v);
-                  }}
+                  onClick={() => setShowAvChecks((v) => !v)}
                   className="w-full px-4 py-3 flex items-center justify-between gap-2 text-xs font-display font-bold ink-primary hover:bg-[var(--surface-pill-hover)] transition cursor-pointer"
                 >
                   <span className="flex items-center gap-2 min-w-0">
@@ -1171,39 +1146,32 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
                     <ChevronDown className="w-4 h-4 ink-muted shrink-0" />
                   )}
                 </button>
-                <AnimatePresence initial={false}>
-                  {showAvChecks && (
-                    <motion.div
-                      initial={{ height: 0, opacity: 0 }}
-                      animate={{ height: 'auto', opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }}
-                      className="overflow-hidden border-t border-[var(--surface-border-subtle)]"
-                    >
-                      <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                        {avChecks.map((chk) => (
-                          <div
-                            key={chk.key}
-                            className="p-3 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] flex items-start gap-2.5"
-                          >
-                            {chk.passed ? (
-                              <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-                            ) : (
-                              <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-                            )}
-                            <div className="min-w-0">
-                              <div className="text-xs font-display font-bold ink-primary">
-                                {chk.title}
-                              </div>
-                              <p className="text-[11px] ink-secondary leading-snug mt-0.5">
-                                {chk.desc}
-                              </p>
+                {showAvChecks && (
+                  <div className="motion-fade-in overflow-hidden border-t border-[var(--surface-border-subtle)]">
+                    <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {avChecks.map((chk) => (
+                        <div
+                          key={chk.key}
+                          className="p-3 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] flex items-start gap-2.5"
+                        >
+                          {chk.passed ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                          ) : (
+                            <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-xs font-display font-bold ink-primary">
+                              {chk.title}
                             </div>
+                            <p className="text-[11px] ink-secondary leading-snug mt-0.5">
+                              {chk.desc}
+                            </p>
                           </div>
-                        ))}
-                      </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -1650,23 +1618,20 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
                     </div>
                   </div>
 
-                  <motion.button
+                  <button
                     type="button"
-                    whileHover={{ scale: 1.02 }}
-                    whileTap={{ scale: 0.96 }}
-                    transition={SPRING_POP}
                     onClick={() => {
                       dispatchAction('complete_setup');
                       setSetupCompletedBanner(true);
                       scheduleTimer(() => setSetupCompletedBanner(false), 3500);
                     }}
-                    className="w-full min-h-[42px] py-2.5 px-4 rounded-full liquid-hero-btn preserve-white font-display font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer"
+                    className="motion-btn-sm w-full min-h-[42px] py-2.5 px-4 rounded-full liquid-hero-btn preserve-white font-display font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <CheckCircle2 className="w-4 h-4" />
                     <span>
                       {isBg ? 'Завърши и активирай защитата' : 'Complete Setup & Activate'}
                     </span>
-                  </motion.button>
+                  </button>
                 </div>
               </div>
             </div>
@@ -1677,10 +1642,7 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
             <div className="px-4 py-3 flex items-center justify-between gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setShowDaemonLog((v) => !v);
-                }}
+                onClick={() => setShowDaemonLog((v) => !v)}
                 className="flex items-center gap-2 text-xs font-display font-bold ink-primary cursor-pointer"
               >
                 <Terminal className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
@@ -1729,53 +1691,46 @@ export const PcDaemonGuiModal: React.FC<PcDaemonGuiModalProps> = ({
                 ))}
             </div>
 
-            <AnimatePresence initial={false}>
-              {showDaemonLog && (
-                <motion.div
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: 'auto', opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  className="overflow-hidden border-t border-[var(--surface-border-subtle)]"
-                >
-                  <div className="p-3">
-                    <div className="p-3 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] font-mono text-[11px] max-h-40 overflow-y-auto bouncy-scroll space-y-1">
-                      {daemon.logs.length === 0 ? (
-                        <div className="ink-muted text-center py-2">
-                          {isBg ? 'Няма записани събития.' : 'No daemon log entries yet.'}
+            {showDaemonLog && (
+              <div className="motion-fade-in overflow-hidden border-t border-[var(--surface-border-subtle)]">
+                <div className="p-3">
+                  <div className="p-3 rounded-2xl liquid-terminal-entry border border-[var(--surface-border-subtle)] font-mono text-[11px] max-h-40 overflow-y-auto bouncy-scroll space-y-1">
+                    {daemon.logs.length === 0 ? (
+                      <div className="ink-muted text-center py-2">
+                        {isBg ? 'Няма записани събития.' : 'No daemon log entries yet.'}
+                      </div>
+                    ) : (
+                      daemon.logs.map((entry, idx) => (
+                        <div key={idx} className="leading-relaxed flex items-start gap-2">
+                          <span className="ink-muted shrink-0 tabular-nums">[{entry.time}]</span>
+                          <span
+                            className={`shrink-0 font-bold ${
+                              entry.level === 'ALERT'
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : entry.level === 'WARN'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : entry.level === 'SECURITY'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : entry.level === 'DIAG'
+                                ? 'text-[var(--theme-accent)]'
+                                : 'ink-secondary'
+                            }`}
+                          >
+                            [{entry.level}]
+                          </span>
+                          <span className="ink-primary break-words">{entry.message}</span>
                         </div>
-                      ) : (
-                        daemon.logs.map((entry, idx) => (
-                          <div key={idx} className="leading-relaxed flex items-start gap-2">
-                            <span className="ink-muted shrink-0 tabular-nums">[{entry.time}]</span>
-                            <span
-                              className={`shrink-0 font-bold ${
-                                entry.level === 'ALERT'
-                                  ? 'text-rose-600 dark:text-rose-400'
-                                  : entry.level === 'WARN'
-                                  ? 'text-amber-600 dark:text-amber-400'
-                                  : entry.level === 'SECURITY'
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : entry.level === 'DIAG'
-                                  ? 'text-[var(--theme-accent)]'
-                                  : 'ink-secondary'
-                              }`}
-                            >
-                              [{entry.level}]
-                            </span>
-                            <span className="ink-primary break-words">{entry.message}</span>
-                          </div>
-                        ))
-                      )}
-                    </div>
+                      ))
+                    )}
                   </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
+                </div>
+              </div>
+            )}
           </div>
         </div>
-      </motion.div>
+      </div>
     </div>
       )}
-    </AnimatePresence>
+    </Presence>
   );
 };

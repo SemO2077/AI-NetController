@@ -146,9 +146,9 @@ const HostLatencySparklineComponent: React.FC<HostLatencySparklineProps> = ({
   const chartHeight = height - paddingTop - paddingBottom;
 
   // Calculate SVG coordinates mapping timestamp linearly over the 30-second window
-  const { pathD, areaD, pointCoords, minVal, maxVal } = useMemo(() => {
+  const { pathD, areaD, pointCoords } = useMemo(() => {
     if (points.length === 0) {
-      return { pathD: '', areaD: '', pointCoords: [], minVal: 0, maxVal: 20 };
+      return { pathD: '', areaD: '', pointCoords: [] };
     }
 
     const now = Date.now();

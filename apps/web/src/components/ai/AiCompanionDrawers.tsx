@@ -1,10 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   X,
-  KeyRound,
   Cpu,
-  Globe,
   Sparkles,
   RefreshCw,
   Check,
@@ -14,18 +11,13 @@ import {
   HardDrive,
   Play,
   Radar,
-  ShieldCheck,
   Eye,
   Zap,
   Server,
   Cloud,
-  CheckCircle2,
-  AlertTriangle,
 } from 'lucide-react';
 import { HostDevice } from '../../types';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { buildHostWsUri, getStoredAuthToken } from '../../services/securityService';
-import { SPRING_POP, MODAL_BUBBLE_VARIANTS } from '../../utils/springPhysics';
 
 function toAuthorizedHostPayload(h: HostDevice) {
   const port = h.port || 8765;
@@ -337,12 +329,8 @@ export const AiProvidersDrawer: React.FC<ProvidersDrawerProps> = ({
       style={{ backgroundColor: 'var(--backdrop-scrim)' }}
       onClick={(e) => e.target === e.currentTarget && onClose()}
     >
-      <motion.div
-        variants={MODAL_BUBBLE_VARIANTS}
-        initial="initial"
-        animate="animate"
-        exit="exit"
-        className="w-full max-w-3xl max-h-[88dvh] flex flex-col rounded-[28px] glass-liquid-modal overflow-hidden ink-primary"
+      <div
+        className="w-full max-w-3xl max-h-[88dvh] flex flex-col rounded-[28px] glass-liquid-modal overflow-hidden ink-primary motion-modal-in"
       >
         {/* Header */}
         <div className="px-5 py-4 border-b border-[var(--surface-border-subtle)] flex items-center justify-between gap-3">
@@ -390,10 +378,7 @@ export const AiProvidersDrawer: React.FC<ProvidersDrawerProps> = ({
               <button
                 key={tabId}
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('selection');
-                  setSection(tabId);
-                }}
+                onClick={() => setSection(tabId)}
                 className={`px-3.5 py-1.5 rounded-full text-xs font-display font-bold transition cursor-pointer ${
                   section === tabId ? 'liquid-hero-btn preserve-white' : 'ink-secondary hover:ink-primary'
                 }`}
@@ -439,10 +424,7 @@ export const AiProvidersDrawer: React.FC<ProvidersDrawerProps> = ({
                       return (
                         <div
                           key={m.id}
-                          onClick={() => {
-                            triggerHapticFeedback('selection');
-                            onSelectModel(m.id);
-                          }}
+                          onClick={() => onSelectModel(m.id)}
                           className={`rounded-2xl p-3 border transition cursor-pointer flex flex-col justify-between gap-2 ${
                             active
                               ? 'bg-cyan-500/14 border-cyan-400/55 shadow-sm'
@@ -706,7 +688,7 @@ export const AiProvidersDrawer: React.FC<ProvidersDrawerProps> = ({
             </form>
           )}
         </div>
-      </motion.div>
+      </div>
     </div>
   );
 };
@@ -838,12 +820,8 @@ export const AiMemoryDrawer: React.FC<MemoryDrawerProps> = ({
       style={{ backgroundColor: 'var(--backdrop-scrim)' }}
       onClick={(e) => e.target === e.currentTarget && onClose()}
     >
-      <motion.div
-        variants={MODAL_BUBBLE_VARIANTS}
-        initial="initial"
-        animate="animate"
-        exit="exit"
-        className="w-full max-w-2xl max-h-[88dvh] flex flex-col rounded-[28px] glass-liquid-modal overflow-hidden ink-primary"
+      <div
+        className="w-full max-w-2xl max-h-[88dvh] flex flex-col rounded-[28px] glass-liquid-modal overflow-hidden ink-primary motion-modal-in"
       >
         <div className="px-5 py-4 border-b border-[var(--surface-border-subtle)] flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -1024,7 +1002,7 @@ export const AiMemoryDrawer: React.FC<MemoryDrawerProps> = ({
             )}
           </div>
         </div>
-      </motion.div>
+      </div>
     </div>
   );
 };
@@ -1109,12 +1087,8 @@ export const AiRoutinesDrawer: React.FC<RoutinesDrawerProps> = ({
       style={{ backgroundColor: 'var(--backdrop-scrim)' }}
       onClick={(e) => e.target === e.currentTarget && onClose()}
     >
-      <motion.div
-        variants={MODAL_BUBBLE_VARIANTS}
-        initial="initial"
-        animate="animate"
-        exit="exit"
-        className="w-full max-w-2xl max-h-[86dvh] flex flex-col rounded-[28px] glass-liquid-modal overflow-hidden ink-primary"
+      <div
+        className="w-full max-w-2xl max-h-[86dvh] flex flex-col rounded-[28px] glass-liquid-modal overflow-hidden ink-primary motion-modal-in"
       >
         <div className="px-5 py-4 border-b border-[var(--surface-border-subtle)] flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -1198,19 +1172,17 @@ export const AiRoutinesDrawer: React.FC<RoutinesDrawerProps> = ({
                     <p className="text-[11px] ink-muted mt-1 line-clamp-2">{rt.description}</p>
                   </div>
                   <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
-                    <motion.button
+                    <button
                       type="button"
-                      whileTap={{ scale: 0.93 }}
-                      transition={SPRING_POP}
                       onClick={() => {
                         onRunRoutine(rt);
                         onClose();
                       }}
-                      className="px-3.5 py-1.5 rounded-full liquid-hero-btn preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      className="motion-btn-sm px-3.5 py-1.5 rounded-full liquid-hero-btn preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                     >
                       <Play className="w-3 h-3 fill-current" />
                       <span>{isBg ? 'Изпълни' : 'Run Now'}</span>
-                    </motion.button>
+                    </button>
                     {!rt.isBuiltIn && (
                       <button
                         type="button"
@@ -1227,7 +1199,7 @@ export const AiRoutinesDrawer: React.FC<RoutinesDrawerProps> = ({
             </div>
           )}
         </div>
-      </motion.div>
+      </div>
     </div>
   );
 };

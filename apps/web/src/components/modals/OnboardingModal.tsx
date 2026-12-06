@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import QRCode from 'qrcode';
 import {
   Sparkles,
@@ -37,8 +36,6 @@ import {
   useUIStore,
   AccentColorPreset,
 } from '../../store/uiStore';
-import { triggerHapticFeedback } from '../../services/hapticService';
-import { SPRING_BUBBLY, MODAL_BUBBLE_VARIANTS } from '../../utils/springPhysics';
 import {
   APP_VERSION_TAG,
   WIN_EXE_FILENAME,
@@ -149,7 +146,6 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   const copyText = useCallback((id: string, text: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedId(id);
-    triggerHapticFeedback('light');
     if (timerRef.current) window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => setCopiedId(null), 1800);
   }, []);
@@ -266,7 +262,6 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
     aiStatus?.ok === true;
 
   const handleFinish = (openAiAfter = false) => {
-    triggerHapticFeedback('medium');
     if (dontShowAgain) setCompletedOnboarding();
     onClose();
     if (openAiAfter && onOpenAiTab) {
@@ -437,17 +432,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-md motion-fade-in"
       role="dialog"
       aria-modal="true"
       aria-label={isBg ? 'Съветник за първоначално настройване' : 'Guided First-Run Setup'}
     >
-      <motion.div
-        variants={MODAL_BUBBLE_VARIANTS}
-        initial="hidden"
-        animate="visible"
-        exit="exit"
-        className="w-full max-w-3xl max-h-[92vh] rounded-[28px] glass-liquid-strong border border-[var(--surface-border-strong)] shadow-2xl flex flex-col overflow-hidden"
+      <div
+        className="w-full max-w-3xl max-h-[92vh] rounded-[28px] glass-liquid-strong border border-[var(--surface-border-strong)] shadow-2xl flex flex-col overflow-hidden motion-modal-in"
       >
         {/* Header + Progress */}
         <div className="px-5 py-4 border-b border-[var(--surface-border-subtle)] glass-liquid-subtle flex items-center justify-between gap-3 shrink-0">
@@ -493,10 +484,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               <button
                 key={item.title}
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setStep(idx);
-                }}
+                onClick={() => setStep(idx)}
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer shrink-0 ${
                   isActive
                     ? 'liquid-hero-btn preserve-white shadow-sm'
@@ -519,15 +507,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
         {/* Scrollable Step Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={step}
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
-              transition={{ ...SPRING_BUBBLY, duration: 0.22 }}
-              className="space-y-4"
-            >
+          <div key={step} className="space-y-4 motion-tab-in">
               {/* STEP 0: WELCOME & CUSTOMIZE */}
               {step === 0 && (
                 <>
@@ -559,10 +539,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                           <button
                             key={lang}
                             type="button"
-                            onClick={() => {
-                              triggerHapticFeedback('light');
-                              setLanguage(lang);
-                            }}
+                            onClick={() => setLanguage(lang)}
                             className={`py-2 px-3 rounded-xl text-xs font-bold border transition cursor-pointer ${
                               language === lang
                                 ? 'bg-[var(--theme-accent)]/18 border-[var(--theme-accent)] text-[var(--theme-accent)]'
@@ -582,10 +559,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       <div className="grid grid-cols-2 gap-2">
                         <button
                           type="button"
-                          onClick={() => {
-                            triggerHapticFeedback('light');
-                            setThemeMode('dark');
-                          }}
+                          onClick={() => setThemeMode('dark')}
                           className={`py-2 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition cursor-pointer ${
                             themeMode === 'dark'
                               ? 'bg-[var(--theme-accent)]/18 border-[var(--theme-accent)] text-[var(--theme-accent)]'
@@ -597,10 +571,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            triggerHapticFeedback('light');
-                            setThemeMode('light');
-                          }}
+                          onClick={() => setThemeMode('light')}
                           className={`py-2 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition cursor-pointer ${
                             themeMode === 'light'
                               ? 'bg-[var(--theme-accent)]/18 border-[var(--theme-accent)] text-[var(--theme-accent)]'
@@ -626,10 +597,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                           <button
                             key={swatch.id}
                             type="button"
-                            onClick={() => {
-                              triggerHapticFeedback('light');
-                              setAccentColor(swatch.id);
-                            }}
+                            onClick={() => setAccentColor(swatch.id)}
                             aria-label={swatch.label}
                             className={`w-7 h-7 rounded-full transition cursor-pointer flex items-center justify-center border-2 ${
                               active ? 'scale-110 border-white shadow-md' : 'border-transparent opacity-80 hover:opacity-100'
@@ -779,7 +747,6 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       <a
                         href={WIN_EXE_URL}
                         download={WIN_EXE_FILENAME}
-                        onClick={() => triggerHapticFeedback('medium')}
                         className="w-full py-2.5 px-3 rounded-xl liquid-hero-btn preserve-white text-xs font-bold flex items-center justify-center gap-2 transition"
                       >
                         <Download className="w-4 h-4" />
@@ -826,10 +793,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       {onRescanMdns && (
                         <button
                           type="button"
-                          onClick={() => {
-                            triggerHapticFeedback('light');
-                            onRescanMdns();
-                          }}
+                          onClick={onRescanMdns}
                           className="px-3 py-1 rounded-full liquid-control-pill text-[11px] font-semibold ink-primary flex items-center gap-1.5 cursor-pointer"
                         >
                           <Wifi className="w-3.5 h-3.5 text-[var(--theme-accent)]" />
@@ -1341,8 +1305,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                   </label>
                 </>
               )}
-            </motion.div>
-          </AnimatePresence>
+          </div>
         </div>
 
         {/* Footer Navigation */}
@@ -1351,7 +1314,6 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
             type="button"
             onClick={() => {
               if (step > 0) {
-                triggerHapticFeedback('light');
                 setStep((s) => s - 1);
               } else {
                 handleFinish(false);
@@ -1373,10 +1335,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
             {step < TOTAL_STEPS - 1 ? (
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setStep((s) => Math.min(TOTAL_STEPS - 1, s + 1));
-                }}
+                onClick={() => setStep((s) => Math.min(TOTAL_STEPS - 1, s + 1))}
                 className="px-5 py-2 rounded-full liquid-hero-btn preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 <span>{isBg ? 'Напред' : 'Next Step'}</span>
@@ -1405,7 +1364,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
             )}
           </div>
         </div>
-      </motion.div>
+      </div>
     </div>
   );
 };

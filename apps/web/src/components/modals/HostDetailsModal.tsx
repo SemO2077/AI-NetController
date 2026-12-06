@@ -1,5 +1,4 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import { HostDevice } from '../../types';
 import { BottomSheet } from '../ui/BottomSheet';
 import { HostLatencySparkline } from '../telemetry/HostLatencySparkline';
@@ -24,7 +23,6 @@ import {
   X,
   ClipboardList,
 } from 'lucide-react';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { getBatteryConfig } from '../fleet/HostCard';
 import { useTranslation } from '../../i18n/useTranslation';
 import { copyToClipboard as copySafe } from '../../utils/clipboard';
@@ -99,7 +97,6 @@ export const HostDetailsModal: React.FC<HostDetailsModalProps> = ({
   }
 
   const copyToClipboard = (text: string, field: 'ip' | 'mac' | 'endpoint' | 'diag') => {
-    triggerHapticFeedback('light');
     copySafe(text);
     setCopiedField(field);
     if (copyTimerRef.current !== null) {
@@ -225,54 +222,42 @@ export const HostDetailsModal: React.FC<HostDetailsModalProps> = ({
         <div className="flex items-center gap-2">
           {host.isOnline ? (
             <>
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.03, y: -1 }}
-                whileTap={{ scale: 0.93 }}
-                transition={{ type: 'spring', stiffness: 480, damping: 24 }}
                 onClick={() => {
-                  triggerHapticFeedback('medium');
                   onClose();
                   onSelectForTerminal?.(host.id);
                 }}
-                className="flex-1 min-h-[42px] py-2.5 px-4 rounded-full liquid-hero-btn font-bold text-xs flex items-center justify-center space-x-2 cursor-pointer"
+                className="motion-btn-sm flex-1 min-h-[42px] py-2.5 px-4 rounded-full liquid-hero-btn font-bold text-xs flex items-center justify-center space-x-2 cursor-pointer"
               >
                 <Terminal className="w-4 h-4" />
                 <span>{isBg ? 'Отвори терминал' : 'Open Terminal'}</span>
-              </motion.button>
+              </button>
 
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.03, y: -1 }}
-                whileTap={{ scale: 0.93 }}
-                transition={{ type: 'spring', stiffness: 480, damping: 24 }}
                 onClick={() => {
-                  triggerHapticFeedback('medium');
                   onClose();
                   onViewScreen?.(host);
                 }}
-                className="flex-1 min-h-[42px] py-2.5 px-4 rounded-full liquid-control-pill font-bold text-xs flex items-center justify-center space-x-2 cursor-pointer"
+                className="motion-btn-sm flex-1 min-h-[42px] py-2.5 px-4 rounded-full liquid-control-pill font-bold text-xs flex items-center justify-center space-x-2 cursor-pointer"
               >
                 <Eye className="w-4 h-4 text-sky-400" />
                 <span>{isBg ? 'Преглед на екран' : 'View Screen'}</span>
-              </motion.button>
+              </button>
             </>
           ) : (
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.03, y: -1 }}
-              whileTap={{ scale: 0.93 }}
-              transition={{ type: 'spring', stiffness: 480, damping: 24 }}
               onClick={() => {
-                triggerHapticFeedback('heavy');
                 onClose();
                 onSendWol?.(host);
               }}
-              className="w-full min-h-[44px] py-3 px-4 rounded-full squircle-amber preserve-white font-bold text-xs flex items-center justify-center space-x-2 cursor-pointer"
+              className="motion-btn-sm w-full min-h-[44px] py-3 px-4 rounded-full squircle-amber preserve-white font-bold text-xs flex items-center justify-center space-x-2 cursor-pointer"
             >
               <Power className="w-4 h-4" />
               <span>{isBg ? 'Събуди през Wake-on-LAN' : 'Wake via Wake-on-LAN'}</span>
-            </motion.button>
+            </button>
           )}
         </div>
 
@@ -460,10 +445,7 @@ export const HostDetailsModal: React.FC<HostDetailsModalProps> = ({
         <div className="rounded-[24px] glass-liquid-subtle overflow-hidden">
           <button
             type="button"
-            onClick={() => {
-              triggerHapticFeedback('light');
-              setShowSecurityDrawer((v) => !v);
-            }}
+            onClick={() => setShowSecurityDrawer((v) => !v)}
             className="w-full px-4 py-3 flex items-center justify-between gap-2 text-xs cursor-pointer"
           >
             <span className="font-display font-bold ink-primary flex items-center gap-2">
@@ -489,61 +471,43 @@ export const HostDetailsModal: React.FC<HostDetailsModalProps> = ({
             />
           </button>
 
-          <AnimatePresence initial={false}>
-            {showSecurityDrawer && (
-              <motion.div
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: 'auto', opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                transition={{ duration: 0.16 }}
-                className="overflow-hidden"
-              >
-                <div className="px-4 pb-4 pt-3 border-t border-white/[0.08] flex items-center gap-2 flex-wrap">
-                  <motion.button
-                    type="button"
-                    whileHover={{ scale: 1.02 }}
-                    whileTap={{ scale: 0.94 }}
-                    onClick={() => {
-                      triggerHapticFeedback('warning');
-                      onToggleQuarantine?.(host.id);
-                    }}
-                    className={`flex-1 min-h-[40px] py-2 px-4 rounded-full text-xs font-bold transition flex items-center justify-center space-x-1.5 cursor-pointer ${
-                      isQuarantined
-                        ? 'squircle-rose preserve-white'
-                        : 'liquid-control-pill ink-primary'
-                    }`}
-                  >
-                    {isQuarantined ? <ShieldOff className="w-3.5 h-3.5" /> : <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />}
-                    <span>
-                      {isQuarantined
-                        ? isBg
-                          ? 'Освободи от карантина'
-                          : 'Release from Quarantine'
-                        : isBg
-                        ? 'Постави под карантина'
-                        : 'Quarantine Host'}
-                    </span>
-                  </motion.button>
+          {showSecurityDrawer && (
+            <div className="motion-fade-in overflow-hidden">
+              <div className="px-4 pb-4 pt-3 border-t border-white/[0.08] flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => onToggleQuarantine?.(host.id)}
+                  className={`motion-btn-sm flex-1 min-h-[40px] py-2 px-4 rounded-full text-xs font-bold transition flex items-center justify-center space-x-1.5 cursor-pointer ${
+                    isQuarantined
+                      ? 'squircle-rose preserve-white'
+                      : 'liquid-control-pill ink-primary'
+                  }`}
+                >
+                  {isQuarantined ? <ShieldOff className="w-3.5 h-3.5" /> : <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />}
+                  <span>
+                    {isQuarantined
+                      ? isBg
+                        ? 'Освободи от карантина'
+                        : 'Release from Quarantine'
+                      : isBg
+                      ? 'Постави под карантина'
+                      : 'Quarantine Host'}
+                  </span>
+                </button>
 
-                  {isCircuitTripped && (
-                    <motion.button
-                      type="button"
-                      whileHover={{ scale: 1.02 }}
-                      whileTap={{ scale: 0.94 }}
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        onResetCircuit?.(host.id);
-                      }}
-                      className="min-h-[40px] py-2 px-4 rounded-full text-xs font-bold squircle-amber preserve-white flex items-center space-x-1.5 cursor-pointer"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>{isBg ? 'Нулирай прекъсвач' : 'Reset Circuit'}</span>
-                    </motion.button>
-                  )}
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+                {isCircuitTripped && (
+                  <button
+                    type="button"
+                    onClick={() => onResetCircuit?.(host.id)}
+                    className="motion-btn-sm min-h-[40px] py-2 px-4 rounded-full text-xs font-bold squircle-amber preserve-white flex items-center space-x-1.5 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{isBg ? 'Нулирай прекъсвач' : 'Reset Circuit'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Host Management: Edit & Inline 2-Step Remove Confirmation */}
@@ -553,7 +517,6 @@ export const HostDetailsModal: React.FC<HostDetailsModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  triggerHapticFeedback('light');
                   onClose();
                   onEditHost(host);
                 }}
@@ -573,7 +536,6 @@ export const HostDetailsModal: React.FC<HostDetailsModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        triggerHapticFeedback('warning');
                         onDeleteHost(host.id);
                         onClose();
                       }}
@@ -593,10 +555,7 @@ export const HostDetailsModal: React.FC<HostDetailsModalProps> = ({
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    setConfirmDelete(true);
-                  }}
+                  onClick={() => setConfirmDelete(true)}
                   className="flex-1 min-h-[40px] py-2 px-4 rounded-full bg-rose-500/12 hover:bg-rose-500/20 border border-rose-500/35 text-rose-400 text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
