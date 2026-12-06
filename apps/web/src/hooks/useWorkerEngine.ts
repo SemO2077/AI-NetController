@@ -20,7 +20,6 @@ import {
   useScreenStore,
 } from '../store/screenStore';
 import { useUIStore } from '../store/uiStore';
-import { triggerHapticFeedback } from '../services/hapticService';
 import {
   buildHostWsUri,
   inspectCommandSecurity,
@@ -125,7 +124,6 @@ export function useWorkerEngine({
             setIsVaultEncrypted(Boolean(encrypted));
             setHeartbeatStatus('healthy');
             setUnreachableAlert(null);
-            triggerHapticFeedback('medium');
             logStore.addLog('SYSTEM_MDNS', targetIdRef.current, 'success', 'WebSocket връзката е активна и криптографски защитена (AI-NET/3.0-SECURE)');
           } else if (status === 'connecting') {
             setIsConnecting(true);
@@ -343,7 +341,6 @@ export function useWorkerEngine({
               worker.postMessage({ type: 'SEND_OPCODE', payload: { opcode: 0x0d, data: '' } });
             }
           } else if (data.event === 'APPROVAL_REQUIRED' || data.event === 'HITL_REQUIRED') {
-            triggerHapticFeedback('warning');
             setActiveHitlEvent({
               event: 'APPROVAL_REQUIRED',
               command_id: data.command_id || data.approval_id || `cmd_${Date.now()}`,
@@ -428,7 +425,6 @@ export function useWorkerEngine({
                 }
               }
             }
-            triggerHapticFeedback('light');
           }
           break;
         }
@@ -542,7 +538,6 @@ export function useWorkerEngine({
     const isQuarantined = quarantinedHostsRef.current.includes(hostId);
     const updated = setHostQuarantined(hostId, !isQuarantined);
     setQuarantinedHostsList(updated);
-    triggerHapticFeedback('warning');
     logStore.addLog(
       'MOBILE_CLIENT',
       hostId,
@@ -556,12 +551,10 @@ export function useWorkerEngine({
     setCircuitTrippedHosts((prev) =>
       prev.includes(hostId) ? prev.filter((id) => id !== hostId) : prev
     );
-    triggerHapticFeedback('light');
     logStore.addLog('MOBILE_CLIENT', hostId, 'info', `Прекъсвачът за ${hostId} бе ръчно нулиран.`);
   }, []);
 
   const panicKillAll = useCallback(() => {
-    triggerHapticFeedback('heavy');
     setIsSendingCommand(false);
     setActiveHitlEvent(null);
     logStore.addLog('MOBILE_CLIENT', 'ALL', 'error', '🚨 АВАРИЕН СТОП: Изпратен е Panic Kill сигнал към всички активни агенти!');
@@ -580,7 +573,6 @@ export function useWorkerEngine({
 
       // 1. Quarantined Host Gate (strict: never bypass via substring tricks)
       if (quarantinedHostsRef.current.includes(cmd.target_id)) {
-        triggerHapticFeedback('warning');
         setSecurityAlert({
           title: isBg ? 'Хост под Карантина' : 'Host Under Quarantine',
           reason: isBg
@@ -598,7 +590,6 @@ export function useWorkerEngine({
 
       // 2. Circuit Breaker Gate
       if (hostCircuitBreaker.isTripped(cmd.target_id)) {
-        triggerHapticFeedback('warning');
         setSecurityAlert({
           title: isBg ? 'Прекъсвачът е Активиран' : 'Circuit Breaker Tripped',
           reason: isBg
@@ -617,7 +608,6 @@ export function useWorkerEngine({
       // 3. Rate Limiter Gate
       const rateCheck = commandRateLimiter.checkLimit(cmd.target_id);
       if (!rateCheck.allowed) {
-        triggerHapticFeedback('warning');
         const waitSec = Math.ceil(rateCheck.resetMs / 1000);
         setSecurityAlert({
           title: isBg ? 'Ограничение на Честотата' : 'Rate Limit Exceeded',
@@ -637,7 +627,6 @@ export function useWorkerEngine({
       // 4. Pre-Flight Zero-Trust Security Analysis
       const verdict = inspectCommandSecurity(cmd.prompt);
       if (!verdict.isAllowed) {
-        triggerHapticFeedback('warning');
         setSecurityAlert({
           title: isBg ? 'Командата е Блокирана от Защитата' : 'Command Blocked by Security Gate',
           reason:
@@ -656,7 +645,6 @@ export function useWorkerEngine({
       }
 
       setIsSendingCommand(true);
-      triggerHapticFeedback('medium');
       logStore.addLog(
         'MOBILE_CLIENT',
         cmd.target_id,

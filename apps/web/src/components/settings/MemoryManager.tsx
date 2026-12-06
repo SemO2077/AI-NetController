@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   HardDrive,
   Cpu,
@@ -18,9 +17,7 @@ import {
 } from 'lucide-react';
 import { HostDevice } from '../../types';
 import { useTranslation } from '../../i18n/useTranslation';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { copyToClipboard } from '../../utils/clipboard';
-import { SPRING_BUBBLY, SPRING_POP } from '../../utils/springPhysics';
 
 interface MemoryManagerProps {
   hosts: HostDevice[];
@@ -205,7 +202,6 @@ const MemoryManagerComponent: React.FC<MemoryManagerProps> = ({
 
   const handleCopyText = (key: string, text: string) => {
     if (!text) return;
-    triggerHapticFeedback('light');
     copyToClipboard(text);
     setCopiedKey(key);
     if (copiedTimerRef.current !== null) {
@@ -266,13 +262,11 @@ const MemoryManagerComponent: React.FC<MemoryManagerProps> = ({
     const cleaned = newPersistentRule.trim();
     if (!cleaned || !selectedHost) return;
     if (hasMatchingRule(persistentRules, cleaned)) {
-      triggerHapticFeedback('warning');
       showDuplicateNotice(
         isBg ? 'Това постоянно правило вече съществува.' : 'This persistent rule already exists.'
       );
       return;
     }
-    triggerHapticFeedback('medium');
     const updated = [...persistentRules, cleaned];
     setNewPersistentRule('');
     setDuplicateNotice(null);
@@ -288,14 +282,12 @@ const MemoryManagerComponent: React.FC<MemoryManagerProps> = ({
       );
       return;
     }
-    triggerHapticFeedback('light');
     setDuplicateNotice(null);
     void persistMemoryUpdate(selectedHost.id, type, [...currentList, text]);
   };
 
   const handleRemovePersistent = (index: number) => {
     if (!selectedHost) return;
-    triggerHapticFeedback('light');
     const updated = persistentRules.filter((_, i) => i !== index);
     void persistMemoryUpdate(selectedHost.id, 'persistent', updated);
   };
@@ -305,13 +297,11 @@ const MemoryManagerComponent: React.FC<MemoryManagerProps> = ({
     const cleaned = newSessionRule.trim();
     if (!cleaned || !selectedHost) return;
     if (hasMatchingRule(sessionRules, cleaned)) {
-      triggerHapticFeedback('warning');
       showDuplicateNotice(
         isBg ? 'Тази сесийна инструкция вече е в RAM.' : 'This session instruction is already in RAM.'
       );
       return;
     }
-    triggerHapticFeedback('medium');
     const updated = [...sessionRules, cleaned];
     setNewSessionRule('');
     setDuplicateNotice(null);
@@ -320,14 +310,12 @@ const MemoryManagerComponent: React.FC<MemoryManagerProps> = ({
 
   const handleRemoveSession = (index: number) => {
     if (!selectedHost) return;
-    triggerHapticFeedback('light');
     const updated = sessionRules.filter((_, i) => i !== index);
     void persistMemoryUpdate(selectedHost.id, 'session', updated);
   };
 
   const handleClearSession = () => {
     if (!selectedHost) return;
-    triggerHapticFeedback('medium');
     void persistMemoryUpdate(selectedHost.id, 'session', []);
   };
 
@@ -396,10 +384,7 @@ const MemoryManagerComponent: React.FC<MemoryManagerProps> = ({
         <div className="w-full sm:w-64 shrink-0 min-w-0">
           <select
             value={selectedHostId}
-            onChange={(e) => {
-              triggerHapticFeedback('selection');
-              setSelectedHostId(e.target.value);
-            }}
+            onChange={(e) => setSelectedHostId(e.target.value)}
             aria-label={isBg ? 'Избери целеви компютър' : 'Select target host'}
             className="w-full truncate rounded-full liquid-control-pill px-3.5 py-2 min-h-[40px] text-xs ink-primary font-mono font-semibold focus:border-cyan-400 focus:outline-none cursor-pointer"
           >
@@ -419,85 +404,61 @@ const MemoryManagerComponent: React.FC<MemoryManagerProps> = ({
       </div>
 
       {/* Sync / Duplicate / Error Toast Banners */}
-      <AnimatePresence>
-        {savedFeedback && (
-          <motion.div
-            initial={{ opacity: 0, y: -6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            className="p-3 bg-emerald-500/14 border border-emerald-500/35 rounded-2xl text-emerald-600 dark:text-emerald-400 text-xs font-medium flex items-center gap-2"
+      {savedFeedback && (
+        <div className="motion-fade-in p-3 bg-emerald-500/14 border border-emerald-500/35 rounded-2xl text-emerald-600 dark:text-emerald-400 text-xs font-medium flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>
+            {isBg
+              ? `Правилата за ${selectedHost?.name} са синхронизирани успешно!`
+              : `Memory rules for ${selectedHost?.name} synchronized successfully!`}
+          </span>
+        </div>
+      )}
+      {duplicateNotice && (
+        <div className="motion-fade-in p-3 bg-amber-500/14 border border-amber-500/35 rounded-2xl text-amber-700 dark:text-amber-300 text-xs font-medium flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{duplicateNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDuplicateNotice(null)}
+            className="p-1 ink-muted hover:ink-primary cursor-pointer"
+            aria-label={isBg ? 'Затвори' : 'Dismiss'}
           >
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>
-              {isBg
-                ? `Правилата за ${selectedHost?.name} са синхронизирани успешно!`
-                : `Memory rules for ${selectedHost?.name} synchronized successfully!`}
-            </span>
-          </motion.div>
-        )}
-        {duplicateNotice && (
-          <motion.div
-            initial={{ opacity: 0, y: -6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            className="p-3 bg-amber-500/14 border border-amber-500/35 rounded-2xl text-amber-700 dark:text-amber-300 text-xs font-medium flex items-center justify-between gap-2"
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {syncError && (
+        <div className="motion-fade-in p-3 bg-amber-500/14 border border-amber-500/35 rounded-2xl text-amber-700 dark:text-amber-400 text-xs font-medium flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{syncError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSyncError(null)}
+            className="p-1 ink-muted hover:ink-primary cursor-pointer"
+            aria-label={isBg ? 'Затвори' : 'Dismiss'}
           >
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{duplicateNotice}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setDuplicateNotice(null)}
-              className="p-1 ink-muted hover:ink-primary cursor-pointer"
-              aria-label={isBg ? 'Затвори' : 'Dismiss'}
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </motion.div>
-        )}
-        {syncError && (
-          <motion.div
-            initial={{ opacity: 0, y: -6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            className="p-3 bg-amber-500/14 border border-amber-500/35 rounded-2xl text-amber-700 dark:text-amber-400 text-xs font-medium flex items-center justify-between gap-2"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{syncError}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setSyncError(null)}
-              className="p-1 ink-muted hover:ink-primary cursor-pointer"
-              aria-label={isBg ? 'Затвори' : 'Dismiss'}
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </motion.div>
-        )}
-      </AnimatePresence>
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* 2. Sliding Full-Capsule Tab Switcher + Live Rule Search */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
         <div className="grid grid-cols-2 gap-1 p-1 rounded-full glass-liquid-subtle flex-1">
           <button
             type="button"
-            onClick={() => {
-              triggerHapticFeedback('selection');
-              setActiveTab('persistent');
-            }}
+            onClick={() => setActiveTab('persistent')}
             className={`relative min-h-[38px] px-3 py-1.5 rounded-full text-xs font-display font-bold flex items-center justify-center gap-1.5 transition cursor-pointer z-10 min-w-0 ${
               activeTab === 'persistent' ? 'preserve-white' : 'ink-secondary hover:ink-primary'
             }`}
           >
             {activeTab === 'persistent' && (
-              <motion.div
-                layoutId="memoryManagerTabPill"
-                transition={SPRING_BUBBLY}
-                className="absolute inset-0 rounded-full liquid-hero-btn -z-10"
-              />
+              <span className="absolute inset-0 rounded-full liquid-hero-btn -z-10 motion-pill-pop" />
             )}
             <HardDrive className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">{isBg ? 'Постоянни' : 'Persistent'}</span>
@@ -514,20 +475,13 @@ const MemoryManagerComponent: React.FC<MemoryManagerProps> = ({
 
           <button
             type="button"
-            onClick={() => {
-              triggerHapticFeedback('selection');
-              setActiveTab('session');
-            }}
+            onClick={() => setActiveTab('session')}
             className={`relative min-h-[38px] px-3 py-1.5 rounded-full text-xs font-display font-bold flex items-center justify-center gap-1.5 transition cursor-pointer z-10 min-w-0 ${
               activeTab === 'session' ? 'preserve-white' : 'ink-secondary hover:ink-primary'
             }`}
           >
             {activeTab === 'session' && (
-              <motion.div
-                layoutId="memoryManagerTabPill"
-                transition={SPRING_BUBBLY}
-                className="absolute inset-0 rounded-full liquid-hero-btn -z-10"
-              />
+              <span className="absolute inset-0 rounded-full liquid-hero-btn -z-10 motion-pill-pop" />
             )}
             <Cpu className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">{isBg ? 'Сесийна (RAM)' : 'Session (RAM)'}</span>
@@ -644,16 +598,14 @@ const MemoryManagerComponent: React.FC<MemoryManagerProps> = ({
               }
               className="flex-1 min-w-0 min-h-[42px] liquid-terminal-entry rounded-full px-4 py-2 text-xs ink-primary focus:border-cyan-400 focus:outline-none placeholder:text-[var(--ink-secondary)] placeholder:opacity-80"
             />
-            <motion.button
+            <button
               type="submit"
-              whileTap={{ scale: 0.94 }}
-              transition={SPRING_POP}
               disabled={!newPersistentRule.trim()}
-              className="min-h-[42px] px-4 py-2 liquid-hero-btn disabled:opacity-40 font-bold rounded-full text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+              className="motion-btn-sm min-h-[42px] px-4 py-2 liquid-hero-btn disabled:opacity-40 font-bold rounded-full text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
             >
               <Plus className="w-4 h-4 stroke-[2.5]" />
               <span>{isBg ? 'Добави' : 'Add Rule'}</span>
-            </motion.button>
+            </button>
           </form>
 
           <div className="space-y-2 max-h-60 overflow-y-auto pr-0.5 bouncy-scroll">
@@ -856,16 +808,14 @@ const MemoryManagerComponent: React.FC<MemoryManagerProps> = ({
               }
               className="flex-1 min-w-0 min-h-[42px] liquid-terminal-entry rounded-full px-4 py-2 text-xs ink-primary focus:border-cyan-400 focus:outline-none placeholder:text-[var(--ink-secondary)] placeholder:opacity-80"
             />
-            <motion.button
+            <button
               type="submit"
-              whileTap={{ scale: 0.94 }}
-              transition={SPRING_POP}
               disabled={!newSessionRule.trim()}
-              className="min-h-[42px] px-4 py-2 liquid-hero-btn disabled:opacity-40 font-bold rounded-full text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+              className="motion-btn-sm min-h-[42px] px-4 py-2 liquid-hero-btn disabled:opacity-40 font-bold rounded-full text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
             >
               <Plus className="w-4 h-4 stroke-[2.5]" />
               <span>{isBg ? 'Запази в RAM' : 'Save to RAM'}</span>
-            </motion.button>
+            </button>
           </form>
 
           <div className="space-y-2 max-h-60 overflow-y-auto pr-0.5 bouncy-scroll">

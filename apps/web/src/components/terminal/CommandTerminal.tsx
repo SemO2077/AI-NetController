@@ -21,16 +21,13 @@ import {
   CornerDownLeft,
   Cpu,
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
 import { HostDevice, AgentExecutionResponse, ClientCommandMessage } from '../../types';
 import { GlassContainer } from '../ui/GlassContainer';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { copyToClipboard } from '../../utils/clipboard';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useScreenStore } from '../../store/screenStore';
 import { useUIStore } from '../../store/uiStore';
 import { ThemeQuickControls } from '../ui/ThemeQuickControls';
-import { SPRING_POP } from '../../utils/springPhysics';
 
 interface CommandTerminalProps {
   hosts: HostDevice[];
@@ -101,7 +98,6 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
   const togglePinCommand = (cmd: string) => {
     const trimmed = cmd.trim();
     if (!trimmed) return;
-    triggerHapticFeedback('selection');
     setPinnedCommands((prev) => {
       const next = prev.includes(trimmed)
         ? prev.filter((item) => item !== trimmed)
@@ -242,7 +238,6 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
         ? 'system_command'
         : 'natural_language');
 
-    triggerHapticFeedback('medium');
     setCommandHistory((prev) => {
       const deduped = prev.filter((item) => item !== trimmed);
       const next = [...deduped.slice(-49), trimmed];
@@ -312,7 +307,6 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
   };
 
   const handleCopyText = (id: string, text: string) => {
-    triggerHapticFeedback('light');
     copyToClipboard(text);
     setCopiedId(id);
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
@@ -320,7 +314,6 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
   };
 
   const handleLoadIntoPrompt = (cmd: string) => {
-    triggerHapticFeedback('selection');
     setPrompt(cmd);
     setHistoryCursor(-1);
     inputRef.current?.focus();
@@ -328,7 +321,6 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
 
   const handleExportLogs = () => {
     if (executionLogs.length === 0 || typeof document === 'undefined') return;
-    triggerHapticFeedback('light');
     const hostLabel = selectedHost ? `${selectedHost.name} (${selectedHost.ip})` : 'fleet';
     const content = [
       `AI NetController Terminal Transcript — ${hostLabel}`,
@@ -354,7 +346,6 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
   };
 
   const handleClearConsole = () => {
-    triggerHapticFeedback('light');
     setExecutionLogs([]);
   };
 
@@ -390,18 +381,14 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
             hosts.map((h) => {
               const isSelected = h.id === selectedTarget;
               return (
-                <motion.button
+                <button
                   key={h.id}
                   type="button"
-                  whileHover={{ scale: 1.04 }}
-                  whileTap={{ scale: 0.92 }}
-                  transition={SPRING_POP}
                   onClick={() => {
-                    triggerHapticFeedback('selection');
                     onSelectTarget(h.id);
                     inputRef.current?.focus();
                   }}
-                  className={`h-9 px-3.5 rounded-full text-xs font-mono transition flex items-center gap-2 shrink-0 cursor-pointer ${
+                  className={`motion-btn h-9 px-3.5 rounded-full text-xs font-mono transition flex items-center gap-2 shrink-0 cursor-pointer ${
                     isSelected
                       ? 'liquid-hero-btn font-bold'
                       : 'liquid-control-pill ink-secondary hover:ink-primary'
@@ -417,7 +404,7 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
                     }`}
                   />
                   <span className="whitespace-nowrap">{h.name}</span>
-                </motion.button>
+                </button>
               );
             })
           )}
@@ -426,16 +413,10 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
         <div className="flex items-center gap-1.5 shrink-0 ml-auto">
           <ThemeQuickControls showAccentDots={false} compact />
 
-          <motion.button
+          <button
             type="button"
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.91 }}
-            transition={SPRING_POP}
-            onClick={() => {
-              triggerHapticFeedback('light');
-              setIsHistoryDrawerOpen((prev) => !prev);
-            }}
-            className={`h-9 px-3 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+            onClick={() => setIsHistoryDrawerOpen((prev) => !prev)}
+            className={`motion-btn h-9 px-3 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
               isHistoryDrawerOpen
                 ? 'liquid-hero-btn'
                 : 'liquid-control-pill'
@@ -451,92 +432,67 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
                 ({historyBadgeCount})
               </span>
             )}
-          </motion.button>
+          </button>
 
           {executionLogs.length > 0 && (
             <>
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.05 }}
-                whileTap={{ scale: 0.91 }}
-                transition={SPRING_POP}
                 onClick={handleExportLogs}
-                className="h-9 px-3 rounded-full liquid-control-pill ink-secondary hover:ink-primary text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="motion-btn h-9 px-3 rounded-full liquid-control-pill ink-secondary hover:ink-primary text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 title={isBg ? 'Експортирай изхода (.txt)' : 'Export session output (.txt)'}
               >
                 <Download className="w-3.5 h-3.5 text-cyan-400" />
                 <span className="hidden md:inline">{isBg ? 'Експорт' : 'Export'}</span>
-              </motion.button>
+              </button>
 
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.05 }}
-                whileTap={{ scale: 0.91 }}
-                transition={SPRING_POP}
                 onClick={handleClearConsole}
-                className="h-9 px-3 rounded-full liquid-control-pill hover:border-rose-400/45 ink-secondary hover:text-rose-400 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="motion-btn h-9 px-3 rounded-full liquid-control-pill hover:border-rose-400/45 ink-secondary hover:text-rose-400 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 title={isBg ? 'Изчисти конзолата (Ctrl+L)' : 'Clear console output (Ctrl+L)'}
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">
                   {isBg ? 'Изчисти' : 'Clear'}
                 </span>
-              </motion.button>
+              </button>
             </>
           )}
 
           {selectedHost && (
             <>
               {onRefreshScreen && (
-                <motion.button
+                <button
                   type="button"
-                  whileHover={{ scale: 1.05 }}
-                  whileTap={{ scale: 0.91 }}
-                  transition={SPRING_POP}
                   disabled={isCapturingScreen}
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    onRefreshScreen(selectedHost.id);
-                  }}
-                  className="h-9 px-3 rounded-full liquid-control-pill text-xs font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50 cursor-pointer"
+                  onClick={() => onRefreshScreen(selectedHost.id)}
+                  className="motion-btn h-9 px-3 rounded-full liquid-control-pill text-xs font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50 cursor-pointer"
                   title={isBg ? 'Заснеми екран' : 'Capture Frame'}
                 >
                   <RefreshCw className={`w-3.5 h-3.5 text-cyan-400 ${isCapturingScreen ? 'animate-spin' : ''}`} />
                   <span className="hidden md:inline">
                     {isBg ? 'Кадър' : 'Frame'}
                   </span>
-                </motion.button>
+                </button>
               )}
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.05 }}
-                whileTap={{ scale: 0.91 }}
-                transition={SPRING_POP}
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  onViewScreen(selectedHost);
-                }}
-                className="h-9 px-3 rounded-full squircle-sky preserve-white text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                onClick={() => onViewScreen(selectedHost)}
+                className="motion-btn h-9 px-3 rounded-full squircle-sky preserve-white text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
                 title={t('term_view_screen')}
               >
                 <Eye className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">{t('term_view_screen')}</span>
-              </motion.button>
+              </button>
             </>
           )}
         </div>
       </header>
 
       {/* Collapsible Command History & Pinned Commands Drawer */}
-      <AnimatePresence>
-        {isHistoryDrawerOpen && (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={{ duration: 0.18 }}
-            className="overflow-hidden"
-          >
+      {isHistoryDrawerOpen && (
+        <div className="overflow-hidden motion-fade-in">
             <div className="p-3.5 rounded-[24px] glass-liquid space-y-2.5">
               <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2 flex-wrap">
                 <span className="text-xs font-display font-bold text-cyan-400 flex items-center gap-1.5">
@@ -686,9 +642,8 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
                 </div>
               )}
             </div>
-          </motion.div>
+          </div>
         )}
-      </AnimatePresence>
 
       {/* 2. Full Bright Daylight / Vibrant Dark Adaptive Liquid Glass Terminal Canvas */}
       <GlassContainer className="flex-1 p-4 sm:p-5 flex flex-col justify-between min-h-[240px] sm:min-h-[360px] overflow-hidden liquid-terminal-pane">
@@ -732,10 +687,7 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
         {screenBase64 && selectedHost && (
           <button
             type="button"
-            onClick={() => {
-              triggerHapticFeedback('light');
-              onViewScreen(selectedHost);
-            }}
+            onClick={() => onViewScreen(selectedHost)}
             className="mt-3 flex items-center gap-3 p-2.5 rounded-2xl liquid-terminal-entry hover:border-cyan-400/50 transition text-left w-full group cursor-pointer"
           >
             <img
@@ -857,7 +809,6 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        triggerHapticFeedback('light');
                         const targetId = entry.target_id || selectedHost?.id || '';
                         const cmdTxt = entry.commandPrompt ? `Command: \`${entry.commandPrompt}\`\n` : '';
                         const outSnippet = (entry.output || '').slice(0, 1200);
@@ -975,20 +926,17 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
           {localizedPresets.map((preset) => {
             const PresetIcon = preset.icon || Sparkles;
             return (
-              <motion.button
+              <button
                 key={preset.id}
                 type="button"
-                whileHover={{ scale: 1.05, y: -1 }}
-                whileTap={{ scale: 0.91 }}
-                transition={SPRING_POP}
                 disabled={isExecuting}
                 onClick={() => dispatchPrompt(preset.prompt, preset.commandType)}
-                className="h-8.5 px-3.5 rounded-full liquid-control-pill text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                className="motion-btn h-8.5 px-3.5 rounded-full liquid-control-pill text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
                 title={preset.prompt}
               >
                 <PresetIcon className={`w-3.5 h-3.5 shrink-0 ${preset.iconColor}`} />
                 <span className="font-display">{preset.label}</span>
-              </motion.button>
+              </button>
             );
           })}
         </div>
@@ -1027,13 +975,10 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
                 />
               </button>
             )}
-            <motion.button
+            <button
               type="submit"
-              whileHover={{ scale: 1.08 }}
-              whileTap={{ scale: 0.88 }}
-              transition={SPRING_POP}
               disabled={!prompt.trim() || isExecuting}
-              className="w-9 h-9 rounded-full liquid-hero-btn disabled:opacity-35 flex items-center justify-center shrink-0 cursor-pointer"
+              className="motion-btn-lg w-9 h-9 rounded-full liquid-hero-btn disabled:opacity-35 flex items-center justify-center shrink-0 cursor-pointer"
               aria-label={t('term_send_btn')}
             >
               {isExecuting ? (
@@ -1041,7 +986,7 @@ const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
               ) : (
                 <ArrowUp className="w-4 h-4 stroke-[2.6]" />
               )}
-            </motion.button>
+            </button>
           </div>
           <div className="hidden sm:flex items-center justify-between px-4 text-[10.5px] font-mono ink-muted opacity-80">
             <span>

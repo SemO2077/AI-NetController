@@ -1,9 +1,7 @@
 import React, { useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import { Keyboard, X, Command, Sparkles } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
-import { triggerHapticFeedback } from '../../services/hapticService';
-import { SPRING_BUBBLY } from '../../utils/springPhysics';
+import { Presence } from '../ui/Presence';
 import { APP_VERSION_TAG } from '../../constants/version';
 
 interface KeyboardShortcutsModalProps {
@@ -75,8 +73,8 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
   ];
 
   return (
-    <AnimatePresence>
-      {isOpen && (
+    <Presence show={isOpen}>
+      {(isExiting) => (
         <div
           role="dialog"
           aria-modal="true"
@@ -84,25 +82,19 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
           className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4"
         >
           {/* Backdrop */}
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => {
-              triggerHapticFeedback('light');
-              onClose();
-            }}
+          <div
+            onClick={onClose}
             style={{ backgroundColor: 'var(--backdrop-scrim)' }}
-            className="absolute inset-0 backdrop-blur-xl modal-backdrop-scrim"
+            className={`absolute inset-0 backdrop-blur-xl modal-backdrop-scrim ${
+              isExiting ? 'motion-fade-out' : 'motion-fade-in'
+            }`}
           />
 
           {/* Liquid Glass Modal Window */}
-          <motion.div
-            initial={{ opacity: 0, scale: 0.94, y: 12 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.94, y: 8 }}
-            transition={SPRING_BUBBLY}
-            className="relative w-full max-w-xl max-h-[90dvh] flex flex-col rounded-[2rem] glass-liquid-modal overflow-hidden z-10 transform-gpu p-5 sm:p-6"
+          <div
+            className={`relative w-full max-w-xl max-h-[90dvh] flex flex-col rounded-[2rem] glass-liquid-modal overflow-hidden z-10 transform-gpu p-5 sm:p-6 ${
+              isExiting ? 'motion-modal-out' : 'motion-modal-in'
+            }`}
           >
             {/* Header */}
             <div className="flex items-center justify-between pb-4 border-b border-white/[0.08] mb-4 shrink-0">
@@ -127,10 +119,7 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  onClose();
-                }}
+                onClick={onClose}
                 className="w-9 h-9 rounded-full liquid-control-pill flex items-center justify-center cursor-pointer shrink-0 focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)]/60 focus-visible:outline-none"
                 aria-label={language === 'bg' ? 'Затвори' : 'Close'}
               >
@@ -171,9 +160,9 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
                 <span>AI-NET/3.0</span>
               </div>
             </div>
-          </motion.div>
+          </div>
         </div>
       )}
-    </AnimatePresence>
+    </Presence>
   );
 };

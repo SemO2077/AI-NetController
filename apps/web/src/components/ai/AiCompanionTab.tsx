@@ -1,5 +1,4 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   ArrowUp,
   Square,
@@ -28,16 +27,13 @@ import {
   RotateCcw,
   ChevronDown,
   Globe,
-  Cpu,
 } from 'lucide-react';
 import { HostDevice, WolSchedule } from '../../types';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { copyToClipboard } from '../../utils/clipboard';
 import { buildHostWsUri, getStoredAuthToken } from '../../services/securityService';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useUIStore } from '../../store/uiStore';
 import { ThemeQuickControls } from '../ui/ThemeQuickControls';
-import { SPRING_JELLY, SPRING_POP } from '../../utils/springPhysics';
 import {
   AiProvidersDrawer,
   AiMemoryDrawer,
@@ -400,7 +396,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
   };
 
   const handleScopeChange = (next: TargetScopeMode) => {
-    triggerHapticFeedback('selection');
     setScope(next);
     try {
       localStorage.setItem(SCOPE_STORAGE_KEY, next);
@@ -413,7 +408,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
   };
 
   const toggleHostInSubset = (hostId: string) => {
-    triggerHapticFeedback('light');
     if (scope === 'single') {
       setSelectedHostIds([hostId]);
       onSelectHost?.(hostId);
@@ -482,7 +476,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
     ) => {
       const text = (overrideText ?? inputPrompt).trim();
       if (!text || isLoading) return;
-      triggerHapticFeedback('light');
       if (overrideText === undefined) setInputPrompt('');
 
       const attachedImgs = [...pendingImages, ...(opts?.extraImages || [])];
@@ -570,7 +563,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
         }
 
         setMessages((prev) => [...prev, botMsg]);
-        triggerHapticFeedback('medium');
       } catch (err: any) {
         if (err?.name === 'AbortError') return;
         setMessages((prev) => [
@@ -585,7 +577,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
             modelUsed: selectedModel,
           },
         ]);
-        triggerHapticFeedback('warning');
       } finally {
         setIsLoading(false);
         abortRef.current = null;
@@ -685,7 +676,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
             : `✓ Launched ${app.name} on ${card.hostName}${remember ? ' (remembered as default)' : ''}`
           : data.result?.summary || data.error || (isBg ? 'Грешка при стартиране' : 'Launch failed')
       );
-      triggerHapticFeedback(succeeded ? 'heavy' : 'warning');
     } catch {
       onToast?.('Failed to reach control server');
     } finally {
@@ -731,7 +721,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
           };
         })
       );
-      triggerHapticFeedback(anyOk ? 'heavy' : 'warning');
     } catch {
       onToast?.('Plan execution failed');
     } finally {
@@ -779,7 +768,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
             data.wakeResults?.[0]?.summary ||
             (isBg ? 'Грешка при Wake-on-LAN' : 'Wake-on-LAN failed')
         );
-        triggerHapticFeedback('warning');
         return;
       }
       if (data.retryResults && retryStep) {
@@ -799,7 +787,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
         );
       }
       onToast?.(isBg ? '✓ WoL пакетите са изпратени!' : '✓ Wake-on-LAN dispatched!');
-      triggerHapticFeedback('heavy');
     } catch {
       onToast?.('WoL dispatch error');
     } finally {
@@ -887,7 +874,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
   const cycleAutonomy = () => {
     const order: AutonomyMode[] = ['ask_always', 'smart_auto', 'full_auto'];
     const next = order[(order.indexOf(autonomy) + 1) % order.length];
-    triggerHapticFeedback('selection');
     setAutonomy(next);
     try {
       localStorage.setItem(AUTONOMY_STORAGE_KEY, next);
@@ -978,12 +964,10 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
           <ThemeQuickControls showAccentDots={false} compact />
 
           {/* 3-Mode Autonomy Pill */}
-          <motion.button
+          <button
             type="button"
-            whileTap={{ scale: 0.92 }}
-            transition={SPRING_POP}
             onClick={cycleAutonomy}
-            className={`h-8 px-3 rounded-full text-[11px] font-bold flex items-center gap-1.5 cursor-pointer ${autonomyLabels[autonomy].cls}`}
+            className={`motion-btn h-8 px-3 rounded-full text-[11px] font-bold flex items-center gap-1.5 cursor-pointer ${autonomyLabels[autonomy].cls}`}
             title={
               isBg
                 ? 'Режим на автономност: Питай / Умен Авто / Пълен Авто'
@@ -992,17 +976,13 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
           >
             <Shield className="w-3 h-3" />
             <span>{isBg ? autonomyLabels[autonomy].bg : autonomyLabels[autonomy].en}</span>
-          </motion.button>
+          </button>
 
           {/* Per-PC Memory Drawer Button */}
-          <motion.button
+          <button
             type="button"
-            whileTap={{ scale: 0.92 }}
-            onClick={() => {
-              triggerHapticFeedback('light');
-              setShowMemoryDrawer(true);
-            }}
-            className="h-8 px-2.5 rounded-full liquid-control-pill text-[11px] font-bold ink-primary flex items-center gap-1.5 cursor-pointer"
+            onClick={() => setShowMemoryDrawer(true)}
+            className="motion-btn h-8 px-2.5 rounded-full liquid-control-pill text-[11px] font-bold ink-primary flex items-center gap-1.5 cursor-pointer"
             title={isBg ? 'Персонална AI памет по компютър' : 'Per-PC Persistent Memory'}
           >
             <HardDrive className="w-3.5 h-3.5 text-violet-400" />
@@ -1012,37 +992,29 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
                 {totalMemoryCount}
               </span>
             )}
-          </motion.button>
+          </button>
 
           {/* Routines Drawer Button */}
-          <motion.button
+          <button
             type="button"
-            whileTap={{ scale: 0.92 }}
-            onClick={() => {
-              triggerHapticFeedback('light');
-              setShowRoutinesDrawer(true);
-            }}
-            className="h-8 px-2.5 rounded-full liquid-control-pill text-[11px] font-bold ink-primary flex items-center gap-1.5 cursor-pointer"
+            onClick={() => setShowRoutinesDrawer(true)}
+            className="motion-btn h-8 px-2.5 rounded-full liquid-control-pill text-[11px] font-bold ink-primary flex items-center gap-1.5 cursor-pointer"
             title={isBg ? 'Запазени AI рутини и плейбуци' : 'Saved AI Routines & Playbooks'}
           >
             <Zap className="w-3.5 h-3.5 text-emerald-400" />
             <span className="hidden sm:inline">{isBg ? 'Рутини' : 'Routines'}</span>
-          </motion.button>
+          </button>
 
           {/* Models & API Keys Button */}
-          <motion.button
+          <button
             type="button"
-            whileTap={{ scale: 0.92 }}
-            onClick={() => {
-              triggerHapticFeedback('light');
-              setShowProvidersDrawer(true);
-            }}
-            className="h-8 px-2.5 rounded-full liquid-control-pill text-[11px] font-bold ink-primary flex items-center gap-1.5 cursor-pointer"
+            onClick={() => setShowProvidersDrawer(true)}
+            className="motion-btn h-8 px-2.5 rounded-full liquid-control-pill text-[11px] font-bold ink-primary flex items-center gap-1.5 cursor-pointer"
             title={isBg ? 'AI доставчици, API ключове и локални модели' : 'AI Providers, API Keys & Self-Hosted Models'}
           >
             <Brain className="w-3.5 h-3.5 text-cyan-400" />
             <span className="hidden md:inline">{isBg ? 'Модели' : 'Models'}</span>
-          </motion.button>
+          </button>
 
           {/* Clear Chat */}
           {messages.length > 1 &&
@@ -1105,11 +1077,7 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
                   }`}
                 >
                   {active && (
-                    <motion.span
-                      layoutId="aiTargetScopePill"
-                      transition={SPRING_JELLY}
-                      className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none"
-                    />
+                    <span className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none motion-pill-pop" />
                   )}
                   <Icon className="w-3 h-3 relative z-10 shrink-0" />
                   <span className="relative z-10 whitespace-nowrap">{label}</span>
@@ -1139,10 +1107,7 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                triggerHapticFeedback('light');
-                setAttachVisionNext((v) => !v);
-              }}
+              onClick={() => setAttachVisionNext((v) => !v)}
               className={`h-7 px-2.5 rounded-full text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
                 attachVisionNext ? 'bg-violet-500/22 border border-violet-500/50 text-violet-700 dark:text-violet-300' : 'liquid-control-pill ink-secondary'
               }`}
@@ -1183,14 +1148,8 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
         </div>
 
         {/* Collapsible PC Multi-Selector & Groups Panel */}
-        <AnimatePresence initial={false}>
-          {showTargetPicker && (
-            <motion.div
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: 'auto' }}
-              exit={{ opacity: 0, height: 0 }}
-              className="overflow-hidden pt-1 border-t border-white/[0.08] space-y-2"
-            >
+        {showTargetPicker && (
+          <div className="overflow-hidden pt-1 border-t border-white/[0.08] space-y-2 motion-fade-in">
               {scope === 'group' && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   {groups.map((g) => (
@@ -1260,19 +1219,12 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
                   })
                 )}
               </div>
-            </motion.div>
+            </div>
           )}
-        </AnimatePresence>
 
         {/* Collapsible Cross-PC Smart Clipboard Bar */}
-        <AnimatePresence initial={false}>
-          {showClipboardPanel && (
-            <motion.div
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: 'auto' }}
-              exit={{ opacity: 0, height: 0 }}
-              className="overflow-hidden pt-2 border-t border-white/[0.08] flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
-            >
+        {showClipboardPanel && (
+          <div className="overflow-hidden pt-2 border-t border-white/[0.08] flex flex-col sm:flex-row items-stretch sm:items-center gap-2 motion-fade-in">
               <div className="flex items-center gap-1.5 shrink-0">
                 <select
                   value={clipSourceHostId}
@@ -1309,9 +1261,8 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
                   {isBg ? 'Прати' : 'Push'}
                 </button>
               </div>
-            </motion.div>
+            </div>
           )}
-        </AnimatePresence>
       </div>
 
       {/* Inline First-Run AI Readiness Strip */}
@@ -1327,10 +1278,7 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => {
-              triggerHapticFeedback('light');
-              setShowProvidersDrawer(true);
-            }}
+            onClick={() => setShowProvidersDrawer(true)}
             className="h-7 px-3 rounded-full liquid-hero-btn preserve-white text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
           >
             <span>{isBg ? 'Настрой AI →' : 'Configure AI →'}</span>
@@ -1344,12 +1292,9 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
           const isUser = msg.role === 'user';
           const offlineWakeable = (msg.offlineTargets || []).filter((t) => t.wakeable);
           return (
-            <motion.div
+            <div
               key={msg.id}
-              initial={{ opacity: 0, y: 8, scale: 0.98 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              transition={SPRING_POP}
-              className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+              className={`motion-tab-in flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
             >
               <div
                 className={`text-xs sm:text-[13.5px] relative break-words overflow-hidden ${
@@ -1483,17 +1428,16 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
                           {!card.resolved && (
                             <div className="flex flex-wrap gap-2">
                               {card.choices.map((app) => (
-                                <motion.button
+                                <button
                                   key={app.id}
                                   type="button"
-                                  whileTap={{ scale: 0.94 }}
                                   disabled={busyStepId === card.id}
                                   onClick={() => void handleResolveChoice(msg.id, card, app)}
-                                  className="px-3.5 py-1.5 rounded-full liquid-hero-btn preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  className="motion-btn-sm px-3.5 py-1.5 rounded-full liquid-hero-btn preserve-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                                 >
                                   <Play className="w-3 h-3 fill-current" />
                                   <span>{app.name}</span>
-                                </motion.button>
+                                </button>
                               ))}
                             </div>
                           )}
@@ -1678,7 +1622,7 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
                   </div>
                 )}
               </div>
-            </motion.div>
+            </div>
           );
         })}
 
@@ -1694,28 +1638,21 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
 
       {/* 4. COMPOSER WITH @MENTION AUTOCOMPLETE & VISION BADGE */}
       <footer className="flex-none pt-1 relative">
-        <AnimatePresence>
-          {mentionSuggestions.length > 0 && (
-            <motion.div
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 6 }}
-              className="absolute bottom-full left-2 mb-2 w-72 rounded-2xl dropdown-menu-surface p-1.5 space-y-0.5 z-50 shadow-xl"
-            >
-              {mentionSuggestions.map((s) => (
-                <button
-                  key={s.token}
-                  type="button"
-                  onClick={() => insertMention(s.token)}
-                  className="w-full px-3 py-1.5 rounded-xl text-left hover:bg-white/[0.08] flex items-center justify-between gap-2 text-xs cursor-pointer"
-                >
-                  <span className="font-mono font-bold text-cyan-400 truncate">{s.label}</span>
-                  <span className="text-[10px] ink-muted truncate">{s.sub}</span>
-                </button>
-              ))}
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {mentionSuggestions.length > 0 && (
+          <div className="motion-popover-in absolute bottom-full left-2 mb-2 w-72 rounded-2xl dropdown-menu-surface p-1.5 space-y-0.5 z-50 shadow-xl">
+            {mentionSuggestions.map((s) => (
+              <button
+                key={s.token}
+                type="button"
+                onClick={() => insertMention(s.token)}
+                className="w-full px-3 py-1.5 rounded-xl text-left hover:bg-white/[0.08] flex items-center justify-between gap-2 text-xs cursor-pointer"
+              >
+                <span className="font-mono font-bold text-cyan-400 truncate">{s.label}</span>
+                <span className="text-[10px] ink-muted truncate">{s.sub}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         {(attachVisionNext || pendingImages.length > 0) && (
           <div className="mb-1.5 px-3 flex items-center gap-2 text-[11px] text-violet-300 font-mono">
@@ -1761,7 +1698,6 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
                 key={chip.label}
                 type="button"
                 onClick={() => {
-                  triggerHapticFeedback('light');
                   if (activeTargetedHosts.length > 0 && !needsAiSetup) {
                     void sendMessage(chip.prompt);
                   } else {
@@ -1817,69 +1753,62 @@ const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
               <Square className="w-3.5 h-3.5 fill-current" />
             </button>
           ) : (
-            <motion.button
+            <button
               type="submit"
-              whileTap={{ scale: 0.9 }}
               disabled={!inputPrompt.trim()}
-              className="w-9 h-9 rounded-full liquid-hero-btn preserve-white disabled:opacity-40 flex items-center justify-center shrink-0 cursor-pointer"
+              className="motion-btn-lg w-9 h-9 rounded-full liquid-hero-btn preserve-white disabled:opacity-40 flex items-center justify-center shrink-0 cursor-pointer"
               aria-label="Send prompt"
             >
               <ArrowUp className="w-4 h-4 stroke-[2.5]" />
-            </motion.button>
+            </button>
           )}
         </form>
       </footer>
 
       {/* DRAWERS */}
-      <AnimatePresence>
-        {showProvidersDrawer && (
-          <AiProvidersDrawer
-            isOpen={showProvidersDrawer}
-            isBg={isBg}
-            onClose={() => setShowProvidersDrawer(false)}
-            providers={providers}
-            models={models}
-            discoveredModels={discoveredModels}
-            selectedModel={selectedModel}
-            hosts={hosts}
-            onSelectModel={(id) => setSelectedModel(id)}
-            onRefreshData={refreshProviders}
-            onDiscoveredModels={setDiscoveredModels}
-            onToast={onToast}
-          />
-        )}
-      </AnimatePresence>
+      {showProvidersDrawer && (
+        <AiProvidersDrawer
+          isOpen={showProvidersDrawer}
+          isBg={isBg}
+          onClose={() => setShowProvidersDrawer(false)}
+          providers={providers}
+          models={models}
+          discoveredModels={discoveredModels}
+          selectedModel={selectedModel}
+          hosts={hosts}
+          onSelectModel={(id) => setSelectedModel(id)}
+          onRefreshData={refreshProviders}
+          onDiscoveredModels={setDiscoveredModels}
+          onToast={onToast}
+        />
+      )}
 
-      <AnimatePresence>
-        {showMemoryDrawer && (
-          <AiMemoryDrawer
-            isOpen={showMemoryDrawer}
-            isBg={isBg}
-            onClose={() => setShowMemoryDrawer(false)}
-            hosts={hosts}
-            initialHostId={activeTargetedHosts[0]?.id}
-            memoryMap={memoryMap}
-            onRefreshMemory={refreshMemory}
-            onToast={onToast}
-          />
-        )}
-      </AnimatePresence>
+      {showMemoryDrawer && (
+        <AiMemoryDrawer
+          isOpen={showMemoryDrawer}
+          isBg={isBg}
+          onClose={() => setShowMemoryDrawer(false)}
+          hosts={hosts}
+          initialHostId={activeTargetedHosts[0]?.id}
+          memoryMap={memoryMap}
+          onRefreshMemory={refreshMemory}
+          onToast={onToast}
+        />
+      )}
 
-      <AnimatePresence>
-        {showRoutinesDrawer && (
-          <AiRoutinesDrawer
-            isOpen={showRoutinesDrawer}
-            isBg={isBg}
-            onClose={() => setShowRoutinesDrawer(false)}
-            routines={routines}
-            onRunRoutine={(rt) => {
-              setScope(rt.defaultScope);
-              void sendMessage(rt.prompt, { scopeOverride: rt.defaultScope });
-            }}
-            onRefreshRoutines={refreshGroupsAndRoutines}
-          />
-        )}
-      </AnimatePresence>
+      {showRoutinesDrawer && (
+        <AiRoutinesDrawer
+          isOpen={showRoutinesDrawer}
+          isBg={isBg}
+          onClose={() => setShowRoutinesDrawer(false)}
+          routines={routines}
+          onRunRoutine={(rt) => {
+            setScope(rt.defaultScope);
+            void sendMessage(rt.prompt, { scopeOverride: rt.defaultScope });
+          }}
+          onRefreshRoutines={refreshGroupsAndRoutines}
+        />
+      )}
     </div>
   );
 };

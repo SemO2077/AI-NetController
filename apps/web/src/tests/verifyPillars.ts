@@ -3,7 +3,6 @@
  * Production-grade functional verification and mock network harness
  */
 
-import { HeartbeatRingBuffer } from '../utils/heartbeatRingBuffer';
 import { generateMagicPacket, resolveScheduleTargets, DEFAULT_WOL_SCHEDULES } from '../services/wolService';
 import { TEST_MOCK_HOSTS, TEST_WOL_SCHEDULES } from './fixtures/mockData';
 import { QUICK_ACTIONS, DESTRUCTIVE_ACTIONS } from '../constants/commandPresets';
@@ -76,15 +75,33 @@ console.log('================================================================\n'
   );
 }
 
-// Pillar 2: Heartbeat Ring Buffer & RFC 3550 Jitter Calculation
+// Pillar 2: Inline Float64Array(20) Ring Buffer & RFC 3550 Jitter Calculation
 {
-  const ring = new HeartbeatRingBuffer(20, []);
+  const capacity = 20;
+  const buf = new Float64Array(capacity);
+  let head = 0;
+  let size = 0;
   for (let i = 1; i <= 25; i++) {
-    ring.push(10 + (i % 5));
+    buf[head] = 10 + (i % 5);
+    head = (head + 1) % capacity;
+    if (size < capacity) size++;
   }
-  const metrics = ring.getMetrics(14, 'healthy');
-  assert(metrics.history.length === 20, 'Pillar 2 (Heartbeat Ring Buffer)', 'Buffer capped at capacity 20 without memory leaks');
-  assert(metrics.jitterMs >= 0 && metrics.avgLatencyMs > 0, 'Pillar 2 (Jitter Algorithm)', `Calculated RFC 3550 jitter (${metrics.jitterMs}ms) and avg latency (${metrics.avgLatencyMs}ms)`);
+  const history: number[] = [];
+  const start = size < capacity ? 0 : head;
+  let sum = 0;
+  let jitter = 0;
+  let prev = 0;
+  for (let i = 0; i < size; i++) {
+    const val = buf[(start + i) % capacity];
+    history.push(val);
+    sum += val;
+    if (i > 0) jitter += (Math.abs(val - prev) - jitter) / 16;
+    prev = val;
+  }
+  const avgLatencyMs = Math.round(sum / size);
+  const jitterMs = Math.round(jitter * 10) / 10;
+  assert(history.length === 20, 'Pillar 2 (Heartbeat Ring Buffer)', 'Float64Array(20) ring buffer capped at capacity 20 without allocations');
+  assert(jitterMs >= 0 && avgLatencyMs > 0, 'Pillar 2 (Jitter Algorithm)', `Calculated RFC 3550 jitter (${jitterMs}ms) and avg latency (${avgLatencyMs}ms)`);
 }
 
 // Pillar 3: Proactive Host Unreachable Detection

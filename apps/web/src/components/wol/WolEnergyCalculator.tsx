@@ -1,5 +1,4 @@
 import React, { useState, useMemo, useEffect, Suspense } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   Zap,
   Clock,
@@ -14,10 +13,8 @@ import {
   Coins,
   RotateCcw,
 } from 'lucide-react';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { WolSchedule } from '../../types';
 import { useTranslation } from '../../i18n/useTranslation';
-import { SPRING_POP } from '../../utils/springPhysics';
 
 const WolEnergyWeeklyChart = React.lazy(() =>
   import('./WolEnergyWeeklyChart').then((m) => ({ default: m.WolEnergyWeeklyChart }))
@@ -99,7 +96,6 @@ const WolEnergyCalculatorComponent: React.FC<WolEnergyCalculatorProps> = ({
   }, [defaultHostCount]);
 
   const handleSyncWithSchedules = () => {
-    triggerHapticFeedback('medium');
     const enabledSchedules = wolSchedules.filter((s) => s.enabled);
     if (enabledSchedules.length === 0) {
       setDaysPerWeek(5);
@@ -129,7 +125,6 @@ const WolEnergyCalculatorComponent: React.FC<WolEnergyCalculatorProps> = ({
   };
 
   const handleResetToDefault = () => {
-    triggerHapticFeedback('light');
     setHostCount(resolvedDefaultCount);
     setActiveHoursPerDay(8);
     setDaysPerWeek(5);
@@ -141,7 +136,6 @@ const WolEnergyCalculatorComponent: React.FC<WolEnergyCalculatorProps> = ({
   };
 
   const handleSelectPreset = (preset: PowerProfilePreset, index: number) => {
-    triggerHapticFeedback('light');
     setActivePresetIndex(index);
     setActiveHoursPerDay(preset.activeHours);
     setDaysPerWeek(preset.daysPerWeek);
@@ -231,10 +225,7 @@ const WolEnergyCalculatorComponent: React.FC<WolEnergyCalculatorProps> = ({
               <button
                 key={c}
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setCurrency(c);
-                }}
+                onClick={() => setCurrency(c)}
                 className={`px-2.5 h-7 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
                   currency === c ? 'liquid-hero-btn preserve-white' : 'ink-secondary hover:ink-primary'
                 }`}
@@ -244,28 +235,19 @@ const WolEnergyCalculatorComponent: React.FC<WolEnergyCalculatorProps> = ({
             ))}
           </div>
 
-          <motion.button
+          <button
             type="button"
-            whileHover={{ scale: 1.04 }}
-            whileTap={{ scale: 0.92 }}
-            transition={SPRING_POP}
             onClick={handleSyncWithSchedules}
-            className="h-8 px-3 rounded-full liquid-control-pill text-[11px] font-semibold text-cyan-400 flex items-center gap-1.5 cursor-pointer"
+            className="motion-btn h-8 px-3 rounded-full liquid-control-pill text-[11px] font-semibold text-cyan-400 flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className="w-3 h-3" />
             <span>{t('calc_sync_schedules')}</span>
-          </motion.button>
+          </button>
 
-          <motion.button
+          <button
             type="button"
-            whileHover={{ scale: 1.04 }}
-            whileTap={{ scale: 0.92 }}
-            transition={SPRING_POP}
-            onClick={() => {
-              triggerHapticFeedback('light');
-              setShowFineTuning((v) => !v);
-            }}
-            className={`h-8 px-3 rounded-full text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer ${
+            onClick={() => setShowFineTuning((v) => !v)}
+            className={`motion-btn h-8 px-3 rounded-full text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer ${
               showFineTuning ? 'liquid-hero-btn preserve-white' : 'liquid-control-pill ink-primary'
             }`}
           >
@@ -276,7 +258,7 @@ const WolEnergyCalculatorComponent: React.FC<WolEnergyCalculatorProps> = ({
                 showFineTuning ? 'rotate-180' : ''
               }`}
             />
-          </motion.button>
+          </button>
         </div>
       </div>
 
@@ -374,14 +356,11 @@ const WolEnergyCalculatorComponent: React.FC<WolEnergyCalculatorProps> = ({
           {POWER_PROFILE_PRESETS.map((preset, idx) => {
             const isSelected = activePresetIndex === idx;
             return (
-              <motion.button
+              <button
                 key={preset.name}
                 type="button"
-                whileHover={{ scale: 1.02 }}
-                whileTap={{ scale: 0.96 }}
-                transition={SPRING_POP}
                 onClick={() => handleSelectPreset(preset, idx)}
-                className={`px-3 py-2.5 rounded-2xl text-left text-xs transition cursor-pointer ${
+                className={`motion-btn-sm px-3 py-2.5 rounded-2xl text-left text-xs transition cursor-pointer ${
                   isSelected
                     ? 'glass-liquid-elevated iridescent-active-rim font-bold ink-primary'
                     : 'liquid-control-pill ink-secondary'
@@ -394,22 +373,15 @@ const WolEnergyCalculatorComponent: React.FC<WolEnergyCalculatorProps> = ({
                   {preset.activeWatts}W • {preset.activeHours}
                   {isBg ? 'ч/ден' : 'h/d'}
                 </div>
-              </motion.button>
+              </button>
             );
           })}
         </div>
       </div>
 
       {/* Progressive Disclosure: Fine-Tune Watts, Hosts & Electricity Tariff Drawer */}
-      <AnimatePresence initial={false}>
-        {showFineTuning && (
-          <motion.div
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 'auto', opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.22 }}
-            className="overflow-hidden"
-          >
+      {showFineTuning && (
+        <div className="overflow-hidden motion-fade-in">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-1">
               <div className="space-y-3.5 liquid-terminal-entry p-4 rounded-[22px]">
                 <div className="flex items-center gap-2 text-xs font-display font-bold text-cyan-400 border-b border-white/[0.08] pb-2">
@@ -483,7 +455,6 @@ const WolEnergyCalculatorComponent: React.FC<WolEnergyCalculatorProps> = ({
                         key={d}
                         type="button"
                         onClick={() => {
-                          triggerHapticFeedback('light');
                           setDaysPerWeek(d);
                           setActivePresetIndex(null);
                         }}
@@ -570,9 +541,8 @@ const WolEnergyCalculatorComponent: React.FC<WolEnergyCalculatorProps> = ({
                 </div>
               </div>
             </div>
-          </motion.div>
+          </div>
         )}
-      </AnimatePresence>
 
       {/* Always-Visible Adaptive Dual-Mode Weekly Energy Chart */}
       <Suspense

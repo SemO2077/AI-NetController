@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import QRCode from 'qrcode';
 import {
   X,
@@ -20,10 +19,9 @@ import {
   KeyRound,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { buildHostWsUri } from '../../services/securityService';
 import { copyToClipboard } from '../../utils/clipboard';
-import { SPRING_BUBBLY, SPRING_POP, MODAL_BUBBLE_VARIANTS } from '../../utils/springPhysics';
+import { Presence } from '../ui/Presence';
 import { useUIStore } from '../../store/uiStore';
 import {
   APP_VERSION_TAG,
@@ -236,14 +234,12 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
   }, [activeQrPayload, isOpen]);
 
   const handleCopy = (text: string, label: string) => {
-    triggerHapticFeedback('light');
     copyToClipboard(text);
     setCopiedField(label);
     scheduleTimer(() => setCopiedField((prev) => (prev === label ? null : prev)), 2000);
   };
 
   const handleOneTapAutoPair = () => {
-    triggerHapticFeedback('heavy');
     onAutoPairHost({
       id: effectiveHostname.toUpperCase().replace(/[^A-Z0-9-]/g, '-'),
       name: effectiveHostname,
@@ -259,7 +255,6 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
   };
 
   const handleInstallPwa = async () => {
-    triggerHapticFeedback('medium');
     if (deferredPwaPrompt) {
       deferredPwaPrompt.prompt();
       await deferredPwaPrompt.userChoice;
@@ -291,27 +286,26 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
   ];
 
   return (
-    <AnimatePresence>
-      {isOpen && (
+    <Presence show={isOpen}>
+      {(isExiting) => (
       <div
         role="dialog"
         aria-modal="true"
         aria-label={isBg ? 'Бърза настройка и сдвояване' : 'Quick Setup & Device Pairing'}
         onClick={(e) => {
           if (e.target === e.currentTarget) {
-            triggerHapticFeedback('light');
             onClose();
           }
         }}
         style={{ backgroundColor: 'var(--backdrop-scrim)' }}
-        className="fixed inset-0 z-[95] flex items-center justify-center p-2.5 sm:p-4 backdrop-blur-md overflow-y-auto"
+        className={`fixed inset-0 z-[95] flex items-center justify-center p-2.5 sm:p-4 backdrop-blur-md overflow-y-auto ${
+          isExiting ? 'motion-fade-out' : 'motion-fade-in'
+        }`}
       >
-        <motion.div
-          variants={MODAL_BUBBLE_VARIANTS}
-          initial="initial"
-          animate="animate"
-          exit="exit"
-          className="relative w-full max-w-4xl rounded-[28px] glass-liquid-modal overflow-hidden my-auto max-h-[92dvh] flex flex-col transform-gpu"
+        <div
+          className={`relative w-full max-w-4xl rounded-[28px] glass-liquid-modal overflow-hidden my-auto max-h-[92dvh] flex flex-col transform-gpu ${
+            isExiting ? 'motion-modal-out' : 'motion-modal-in'
+          }`}
         >
           {/* Specular Accent Top Bar */}
           <div className="h-1 w-full bg-gradient-to-r from-[var(--theme-accent)] via-[var(--theme-secondary)] to-[var(--theme-tertiary)] shrink-0" />
@@ -339,10 +333,7 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  useUIStore.getState().openModal('onboarding');
-                }}
+                onClick={() => useUIStore.getState().openModal('onboarding')}
                 className="min-h-[36px] px-3 py-1.5 rounded-full liquid-control-pill text-xs font-display font-bold text-[var(--theme-accent)] flex items-center gap-1.5 transition cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" />
@@ -350,10 +341,7 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  onClose();
-                }}
+                onClick={onClose}
                 className="w-10 h-10 min-w-[40px] min-h-[40px] rounded-full liquid-control-pill flex items-center justify-center ink-secondary hover:ink-primary transition cursor-pointer shrink-0"
                 aria-label={isBg ? 'Затвори' : 'Close'}
               >
@@ -370,10 +358,7 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                 <React.Fragment key={step.id}>
                   <button
                     type="button"
-                    onClick={() => {
-                      triggerHapticFeedback('light');
-                      setActiveStep(step.id);
-                    }}
+                    onClick={() => setActiveStep(step.id)}
                     className="flex items-center gap-2 min-w-0 group cursor-pointer"
                   >
                     <span
@@ -427,20 +412,13 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                     <button
                       key={tab.id}
                       type="button"
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        setActiveStep(tab.id as any);
-                      }}
+                      onClick={() => setActiveStep(tab.id as any)}
                       className={`relative min-h-[34px] px-3 py-1.5 rounded-full text-xs font-display font-semibold flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer z-10 ${
                         isActive ? 'preserve-white' : 'ink-secondary hover:ink-primary'
                       }`}
                     >
                       {isActive && (
-                        <motion.div
-                          layoutId="quickSetupStepPill"
-                          transition={SPRING_BUBBLY}
-                          className="absolute inset-0 rounded-full liquid-hero-btn -z-10 transform-gpu"
-                        />
+                        <span className="absolute inset-0 rounded-full liquid-hero-btn -z-10 motion-pill-pop" />
                       )}
                       <Icon className="w-3.5 h-3.5 shrink-0" />
                       <span>{tab.label}</span>
@@ -449,17 +427,14 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                 })}
               </div>
 
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.03 }}
-                whileTap={{ scale: 0.94 }}
-                transition={SPRING_POP}
                 onClick={() => void fetchSetupDetails()}
-                className="min-h-[36px] px-3.5 rounded-full liquid-control-pill text-xs font-display font-semibold ink-primary flex items-center gap-1.5 cursor-pointer shrink-0"
+                className="motion-btn-sm min-h-[36px] px-3.5 rounded-full liquid-control-pill text-xs font-display font-semibold ink-primary flex items-center gap-1.5 cursor-pointer shrink-0"
               >
                 <RefreshCw className={`w-3.5 h-3.5 text-[var(--theme-accent)] ${isLoading ? 'animate-spin' : ''}`} />
                 <span>{isBg ? 'Обнови IP' : 'Refresh IP'}</span>
-              </motion.button>
+              </button>
             </div>
           </div>
 
@@ -486,13 +461,10 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                 </p>
               </div>
 
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.03, y: -1 }}
-                whileTap={{ scale: 0.95 }}
-                transition={SPRING_POP}
                 onClick={handleOneTapAutoPair}
-                className={`min-h-[46px] px-5 py-2.5 rounded-full font-display font-bold text-xs sm:text-sm flex items-center gap-2 whitespace-nowrap cursor-pointer shrink-0 transition transform-gpu preserve-white ${
+                className={`motion-btn-sm min-h-[46px] px-5 py-2.5 rounded-full font-display font-bold text-xs sm:text-sm flex items-center gap-2 whitespace-nowrap cursor-pointer shrink-0 transition transform-gpu preserve-white ${
                   isPairedSuccess
                     ? 'bg-emerald-500 hover:bg-emerald-400 shadow-lg'
                     : 'liquid-hero-btn'
@@ -509,7 +481,7 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                     <span>{isBg ? 'Свържи това PC с 1 клик' : '1-Tap Pair This PC'}</span>
                   </>
                 )}
-              </motion.button>
+              </button>
             </div>
 
             {/* MAIN GRID: PC SETUP (LEFT) + PHONE QR SETUP (RIGHT) */}
@@ -563,7 +535,6 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                       <a
                         href={setupInfo?.exeDownloadUrl || WIN_EXE_URL}
                         download={WIN_EXE_FILENAME}
-                        onClick={() => triggerHapticFeedback('medium')}
                         className="inline-flex min-h-[40px] px-4 py-2 rounded-full liquid-hero-btn preserve-white font-display font-bold text-xs items-center gap-2 transition cursor-pointer"
                       >
                         <Download className="w-4 h-4" />
@@ -591,7 +562,6 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                       <a
                         href="/api/setup/windows-launcher"
                         download="AI_NetController_PC_Setup.bat"
-                        onClick={() => triggerHapticFeedback('medium')}
                         className="inline-flex min-h-[40px] px-4 py-2 rounded-full liquid-control-pill ink-primary font-display font-semibold text-xs items-center gap-2 transition cursor-pointer"
                       >
                         <Download className="w-4 h-4 text-emerald-500" />
@@ -699,10 +669,7 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                     <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full liquid-terminal-entry border border-[var(--surface-border-subtle)]">
                       <button
                         type="button"
-                        onClick={() => {
-                          triggerHapticFeedback('light');
-                          setQrMode('android');
-                        }}
+                        onClick={() => setQrMode('android')}
                         className={`min-h-[34px] px-2.5 py-1 rounded-full text-[11px] font-display font-bold transition cursor-pointer ${
                           qrMode === 'android'
                             ? 'bg-[var(--theme-accent)]/18 text-[var(--theme-accent)] border border-[var(--theme-accent)]/40'
@@ -713,10 +680,7 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          triggerHapticFeedback('light');
-                          setQrMode('browser');
-                        }}
+                        onClick={() => setQrMode('browser')}
                         className={`min-h-[34px] px-2.5 py-1 rounded-full text-[11px] font-display font-bold transition cursor-pointer ${
                           qrMode === 'browser'
                             ? 'bg-emerald-500/18 text-emerald-600 dark:text-emerald-300 border border-emerald-500/40'
@@ -814,7 +778,6 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                       <a
                         href={setupInfo?.apkDownloadUrl || APK_ARM64_URL}
                         download={APK_ARM64_FILENAME}
-                        onClick={() => triggerHapticFeedback('medium')}
                         className="min-h-[42px] px-3.5 py-2 rounded-full liquid-control-pill ink-primary font-display font-semibold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
                       >
                         <Download className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
@@ -822,34 +785,27 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
                       </a>
                     </div>
 
-                    <AnimatePresence>
-                      {showPwaGuide && (
-                        <motion.div
-                          initial={{ opacity: 0, height: 0 }}
-                          animate={{ opacity: 1, height: 'auto' }}
-                          exit={{ opacity: 0, height: 0 }}
-                          className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] ink-primary space-y-1 overflow-hidden"
-                        >
-                          <div className="font-display font-bold text-emerald-700 dark:text-emerald-300">
-                            {isBg
-                              ? 'Добавяне на иконата към началния екран:'
-                              : 'Add to your Phone Home Screen:'}
-                          </div>
-                          <div>
-                            • <strong>Android (Chrome):</strong>{' '}
-                            {isBg
-                              ? 'Менюто (⋮) горе вдясно → "Install app" / "Add to Home screen".'
-                              : 'Tap menu (⋮) → "Install app" or "Add to Home screen".'}
-                          </div>
-                          <div>
-                            • <strong>iPhone (Safari):</strong>{' '}
-                            {isBg
-                              ? 'Бутон Share долу → "Add to Home Screen".'
-                              : 'Tap Share at the bottom → "Add to Home Screen".'}
-                          </div>
-                        </motion.div>
-                      )}
-                    </AnimatePresence>
+                    {showPwaGuide && (
+                      <div className="motion-fade-in p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] ink-primary space-y-1 overflow-hidden">
+                        <div className="font-display font-bold text-emerald-700 dark:text-emerald-300">
+                          {isBg
+                            ? 'Добавяне на иконата към началния екран:'
+                            : 'Add to your Phone Home Screen:'}
+                        </div>
+                        <div>
+                          • <strong>Android (Chrome):</strong>{' '}
+                          {isBg
+                            ? 'Менюто (⋮) горе вдясно → "Install app" / "Add to Home screen".'
+                            : 'Tap menu (⋮) → "Install app" or "Add to Home screen".'}
+                        </div>
+                        <div>
+                          • <strong>iPhone (Safari):</strong>{' '}
+                          {isBg
+                            ? 'Бутон Share долу → "Add to Home Screen".'
+                            : 'Tap Share at the bottom → "Add to Home Screen".'}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1005,9 +961,9 @@ export const QuickSetupModal: React.FC<QuickSetupModalProps> = ({
               </button>
             </div>
           </div>
-        </motion.div>
+        </div>
       </div>
       )}
-    </AnimatePresence>
+    </Presence>
   );
 };

@@ -1,5 +1,4 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   Zap,
   CheckCircle2,
@@ -27,11 +26,9 @@ import {
 } from '../../types';
 import { useWolHistory, wolHistoryStore } from '../../store/wolHistoryStore';
 import { generateMagicPacket } from '../../services/wolService';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { useTranslation } from '../../i18n/useTranslation';
 import { copyToClipboard } from '../../utils/clipboard';
 import { useUIStore } from '../../store/uiStore';
-import { SPRING_JELLY, SPRING_POP } from '../../utils/springPhysics';
 
 interface WolHistoryLogViewerProps {
   hosts?: HostDevice[];
@@ -130,7 +127,6 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
   }, [entries, statusFilter, searchQuery]);
 
   const handleCopyMac = (id: string, mac: string) => {
-    triggerHapticFeedback('light');
     copyToClipboard(mac);
     setCopiedId(id);
     scheduleTimer(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
@@ -147,7 +143,6 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
   };
 
   const handleExport = (format: 'json' | 'csv') => {
-    triggerHapticFeedback('light');
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
     if (format === 'json') {
       triggerFileDownload(
@@ -198,7 +193,6 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
   };
 
   const handleRetryPacket = async (entry: WolPacketLogEntry) => {
-    triggerHapticFeedback('medium');
     setRetryingId(entry.id);
 
     try {
@@ -308,20 +302,14 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 flex-wrap">
-          <motion.button
+          <button
             type="button"
-            whileHover={{ scale: 1.04 }}
-            whileTap={{ scale: 0.92 }}
-            transition={SPRING_POP}
-            onClick={() => {
-              triggerHapticFeedback('light');
-              openModal('wol', { device: hosts[0] || null, tab: 'direct' });
-            }}
-            className="h-8.5 px-3.5 rounded-full liquid-hero-btn text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            onClick={() => openModal('wol', { device: hosts[0] || null, tab: 'direct' })}
+            className="motion-btn h-8.5 px-3.5 rounded-full liquid-hero-btn text-xs font-bold flex items-center gap-1.5 cursor-pointer"
           >
             <Zap className="w-3.5 h-3.5" />
             <span>{isBg ? 'Изпрати пакет' : 'Send Packet'}</span>
-          </motion.button>
+          </button>
 
           {entries.length > 0 && (
             <>
@@ -352,7 +340,6 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      triggerHapticFeedback('medium');
                       wolHistoryStore.clearHistory();
                       setConfirmClear(false);
                     }}
@@ -372,10 +359,7 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    setConfirmClear(true);
-                  }}
+                  onClick={() => setConfirmClear(true)}
                   className="h-8.5 px-3 rounded-full bg-rose-500/12 hover:bg-rose-500/20 border border-rose-500/30 text-rose-400 text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -434,20 +418,13 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('selection');
-                  setStatusFilter(tab.id);
-                }}
+                onClick={() => setStatusFilter(tab.id)}
                 className={`relative h-8 px-3 rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
                   active ? 'preserve-white' : 'ink-secondary hover:ink-primary'
                 }`}
               >
                 {active && (
-                  <motion.div
-                    layoutId="wolLogStatusPill"
-                    transition={SPRING_JELLY}
-                    className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none"
-                  />
+                  <span className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none motion-pill-pop" />
                 )}
                 <span className="relative z-10">{tab.label}</span>
                 <span
@@ -526,10 +503,7 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
                 <div className="px-3.5 py-3 flex items-start sm:items-center justify-between gap-2.5">
                   <button
                     type="button"
-                    onClick={() => {
-                      triggerHapticFeedback('light');
-                      setExpandedId(isExpanded ? null : entry.id);
-                    }}
+                    onClick={() => setExpandedId(isExpanded ? null : entry.id)}
                     className="flex items-start gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
                   >
                     <div
@@ -608,10 +582,7 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        wolHistoryStore.removeEntry(entry.id);
-                      }}
+                      onClick={() => wolHistoryStore.removeEntry(entry.id)}
                       className="w-7 h-7 rounded-full liquid-control-pill flex items-center justify-center text-rose-400 cursor-pointer"
                       title={isBg ? 'Изтрий' : 'Remove'}
                     >
@@ -633,46 +604,38 @@ const WolHistoryLogViewerComponent: React.FC<WolHistoryLogViewerProps> = ({
                   </div>
                 </div>
 
-                <AnimatePresence initial={false}>
-                  {isExpanded && (
-                    <motion.div
-                      initial={{ height: 0, opacity: 0 }}
-                      animate={{ height: 'auto', opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }}
-                      transition={{ duration: 0.16 }}
-                      className="overflow-hidden"
-                    >
-                      <div className="px-4 pb-3 pt-1 ml-9 space-y-1.5 text-[11px] font-mono">
-                        <div className="flex flex-wrap gap-x-4 gap-y-1 ink-secondary">
-                          <span>
-                            {isBg ? 'Час:' : 'Timestamp:'} <strong>{entry.timestamp}</strong>
-                          </span>
-                          <span>
-                            {isBg ? 'Цел:' : 'Target:'}{' '}
-                            <strong>
-                              udp://{entry.broadcastIp}:{entry.port}
-                            </strong>
-                          </span>
-                          <span>
-                            {isBg ? 'Размер:' : 'Payload:'}{' '}
-                            <strong>{entry.bytesCount || 102} bytes</strong>
-                          </span>
-                        </div>
-                        {detailsMsg && (
-                          <div
-                            className={`p-2.5 rounded-xl border text-[11px] ${
-                              isSuccess
-                                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400'
-                                : 'bg-rose-500/12 border-rose-500/30 text-rose-400'
-                            }`}
-                          >
-                            {detailsMsg}
-                          </div>
-                        )}
+                {isExpanded && (
+                  <div className="overflow-hidden motion-fade-in">
+                    <div className="px-4 pb-3 pt-1 ml-9 space-y-1.5 text-[11px] font-mono">
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 ink-secondary">
+                        <span>
+                          {isBg ? 'Час:' : 'Timestamp:'} <strong>{entry.timestamp}</strong>
+                        </span>
+                        <span>
+                          {isBg ? 'Цел:' : 'Target:'}{' '}
+                          <strong>
+                            udp://{entry.broadcastIp}:{entry.port}
+                          </strong>
+                        </span>
+                        <span>
+                          {isBg ? 'Размер:' : 'Payload:'}{' '}
+                          <strong>{entry.bytesCount || 102} bytes</strong>
+                        </span>
                       </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                      {detailsMsg && (
+                        <div
+                          className={`p-2.5 rounded-xl border text-[11px] ${
+                            isSuccess
+                              ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400'
+                              : 'bg-rose-500/12 border-rose-500/30 text-rose-400'
+                          }`}
+                        >
+                          {detailsMsg}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })

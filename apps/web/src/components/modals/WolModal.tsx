@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   Zap,
   X,
@@ -29,10 +28,9 @@ import {
   DEFAULT_WOL_SCHEDULES,
   WEEKDAYS_MAP,
 } from '../../services/wolService';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { HostDevice, Weekday, WolPacketPayload, WolSchedule, WolScheduleTargetType } from '../../types';
 import { useTranslation } from '../../i18n/useTranslation';
-import { SPRING_BUBBLY, SPRING_POP } from '../../utils/springPhysics';
+import { Presence } from '../ui/Presence';
 import { copyToClipboard } from '../../utils/clipboard';
 import { wolHistoryStore } from '../../store/wolHistoryStore';
 
@@ -222,7 +220,6 @@ export const WolModal: React.FC<WolModalProps> = ({
   const handleSendDirect = async () => {
     if (!packet || isSending) return;
     setIsSending(true);
-    triggerHapticFeedback('heavy');
     const targetId =
       selectedDirectHostId !== 'CUSTOM' ? selectedDirectHostId : device?.id || 'CUSTOM-MAC';
     try {
@@ -244,21 +241,18 @@ export const WolModal: React.FC<WolModalProps> = ({
   };
 
   const handleToggleSchedule = (id: string, currentEnabled: boolean) => {
-    triggerHapticFeedback('light');
     const updated = schedules.map((s) => (s.id === id ? { ...s, enabled: !currentEnabled } : s));
     persistSchedules(updated);
   };
 
   const handleDeleteSchedule = (id: string) => {
     if (confirmDeleteScheduleId !== id) {
-      triggerHapticFeedback('light');
       setConfirmDeleteScheduleId(id);
       scheduleTimer(() => {
         setConfirmDeleteScheduleId((curr) => (curr === id ? null : curr));
       }, 3500);
       return;
     }
-    triggerHapticFeedback('medium');
     setConfirmDeleteScheduleId(null);
     const updated = schedules.filter((s) => s.id !== id);
     persistSchedules(updated);
@@ -270,18 +264,15 @@ export const WolModal: React.FC<WolModalProps> = ({
 
   const handleRestoreDefaults = () => {
     if (!confirmRestoreDefaults) {
-      triggerHapticFeedback('light');
       setConfirmRestoreDefaults(true);
       scheduleTimer(() => setConfirmRestoreDefaults(false), 3500);
       return;
     }
-    triggerHapticFeedback('medium');
     setConfirmRestoreDefaults(false);
     persistSchedules(DEFAULT_WOL_SCHEDULES);
   };
 
   const handleTestTriggerSchedule = (schedule: WolSchedule) => {
-    triggerHapticFeedback('heavy');
     setRecentlyFiredId(schedule.id);
     scheduleTimer(() => setRecentlyFiredId(null), 2200);
 
@@ -327,7 +318,6 @@ export const WolModal: React.FC<WolModalProps> = ({
   };
 
   const handleOpenNewScheduleForm = () => {
-    triggerHapticFeedback('light');
     if (isAddingSchedule) {
       setIsAddingSchedule(false);
       setEditingScheduleId(null);
@@ -349,7 +339,6 @@ export const WolModal: React.FC<WolModalProps> = ({
   };
 
   const handleStartEditSchedule = (schedule: WolSchedule) => {
-    triggerHapticFeedback('light');
     const localized = localizeWolSchedule(schedule, language);
     setEditingScheduleId(schedule.id);
     setFormName(localized.name);
@@ -448,14 +437,12 @@ export const WolModal: React.FC<WolModalProps> = ({
       : [scheduleObj, ...schedules];
 
     persistSchedules(updated);
-    triggerHapticFeedback('medium');
     setIsAddingSchedule(false);
     setEditingScheduleId(null);
     setFormError(null);
   };
 
   const toggleDayInForm = (day: Weekday) => {
-    triggerHapticFeedback('light');
     if (formDays.includes(day)) {
       if (formDays.length > 1) {
         setFormDays(formDays.filter((d) => d !== day));
@@ -480,7 +467,6 @@ export const WolModal: React.FC<WolModalProps> = ({
 
   const handleCopyMac = () => {
     if (!mac.trim()) return;
-    triggerHapticFeedback('light');
     copyToClipboard(mac.trim().toUpperCase());
     setCopiedMac(true);
     scheduleTimer(() => setCopiedMac(false), 1600);
@@ -493,29 +479,26 @@ export const WolModal: React.FC<WolModalProps> = ({
     : null;
 
   return (
-    <AnimatePresence>
-      {isOpen && (
+    <Presence show={isOpen}>
+      {(isExiting) => (
         <div
           role="dialog"
           aria-modal="true"
           aria-label={isBg ? 'Събуждане по мрежата (WoL)' : 'Wake-on-LAN Controller'}
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center select-none sm:p-4"
         >
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
+          <div
             onClick={onClose}
             style={{ backgroundColor: 'var(--backdrop-scrim)' }}
-            className="fixed inset-0 backdrop-blur-md modal-backdrop-scrim"
+            className={`fixed inset-0 backdrop-blur-md modal-backdrop-scrim ${
+              isExiting ? 'motion-fade-out' : 'motion-fade-in'
+            }`}
           />
 
-          <motion.div
-            initial={{ y: 40, opacity: 0, scale: 0.96 }}
-            animate={{ y: 0, opacity: 1, scale: 1 }}
-            exit={{ y: 30, opacity: 0, scale: 0.96, transition: { duration: 0.14 } }}
-            transition={SPRING_BUBBLY}
-            className="relative z-10 w-full max-w-2xl rounded-t-[2.2rem] sm:rounded-[2rem] glass-liquid-modal flex flex-col overflow-hidden transform-gpu max-h-[90vh]"
+          <div
+            className={`relative z-10 w-full max-w-2xl rounded-t-[2.2rem] sm:rounded-[2rem] glass-liquid-modal flex flex-col overflow-hidden transform-gpu max-h-[90vh] ${
+              isExiting ? 'motion-modal-out' : 'motion-modal-in'
+            }`}
           >
             {/* Mobile Drag Handle */}
             <div className="pt-3 pb-1 w-full flex justify-center sm:hidden">
@@ -539,18 +522,15 @@ export const WolModal: React.FC<WolModalProps> = ({
                   </p>
                 </div>
               </div>
-              <motion.button
+              <button
                 type="button"
-                whileHover={{ scale: 1.08 }}
-                whileTap={{ scale: 0.9 }}
-                transition={SPRING_POP}
                 onClick={onClose}
-                className="min-w-[38px] min-h-[38px] w-9.5 h-9.5 rounded-full liquid-control-pill flex items-center justify-center cursor-pointer shrink-0"
+                className="motion-btn-sm min-w-[38px] min-h-[38px] w-9.5 h-9.5 rounded-full liquid-control-pill flex items-center justify-center cursor-pointer shrink-0"
                 title={isBg ? 'Затвори' : 'Close'}
                 aria-label={isBg ? 'Затвори' : 'Close'}
               >
                 <X className="w-4 h-4" />
-              </motion.button>
+              </button>
             </div>
 
             {/* Full-Capsule Sliding 2-Tab Bar */}
@@ -559,20 +539,13 @@ export const WolModal: React.FC<WolModalProps> = ({
                 <button
                   id="tab-direct-packet"
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('selection');
-                    setActiveTab('direct');
-                  }}
+                  onClick={() => setActiveTab('direct')}
                   className={`relative min-h-[38px] px-3 py-1.5 rounded-full text-xs font-display font-bold flex items-center justify-center gap-2 transition cursor-pointer z-10 ${
                     activeTab === 'direct' ? 'preserve-white' : 'ink-secondary hover:ink-primary'
                   }`}
                 >
                   {activeTab === 'direct' && (
-                    <motion.div
-                      layoutId="wolActiveTabPill"
-                      transition={SPRING_BUBBLY}
-                      className="absolute inset-0 rounded-full liquid-hero-btn -z-10"
-                    />
+                    <span className="absolute inset-0 rounded-full liquid-hero-btn -z-10 motion-pill-pop" />
                   )}
                   <Zap className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">{isBg ? 'Директно събуждане' : 'Wake Host Now'}</span>
@@ -581,20 +554,13 @@ export const WolModal: React.FC<WolModalProps> = ({
                 <button
                   id="tab-recurring-schedules"
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('selection');
-                    setActiveTab('schedules');
-                  }}
+                  onClick={() => setActiveTab('schedules')}
                   className={`relative min-h-[38px] px-3 py-1.5 rounded-full text-xs font-display font-bold flex items-center justify-center gap-2 transition cursor-pointer z-10 ${
                     activeTab === 'schedules' ? 'preserve-white' : 'ink-secondary hover:ink-primary'
                   }`}
                 >
                   {activeTab === 'schedules' && (
-                    <motion.div
-                      layoutId="wolActiveTabPill"
-                      transition={SPRING_BUBBLY}
-                      className="absolute inset-0 rounded-full liquid-hero-btn -z-10"
-                    />
+                    <span className="absolute inset-0 rounded-full liquid-hero-btn -z-10 motion-pill-pop" />
                   )}
                   <Clock className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">{isBg ? 'Графици за събуждане' : 'Wake Schedules'}</span>
@@ -807,10 +773,7 @@ export const WolModal: React.FC<WolModalProps> = ({
                   <div className="rounded-[24px] glass-liquid-subtle overflow-hidden">
                     <button
                       type="button"
-                      onClick={() => {
-                        triggerHapticFeedback('light');
-                        setShowAdvancedHex((prev) => !prev);
-                      }}
+                      onClick={() => setShowAdvancedHex((prev) => !prev)}
                       className="w-full px-4 py-3 flex items-center justify-between text-xs font-display font-bold ink-primary transition cursor-pointer"
                     >
                       <span className="flex items-center gap-2">
@@ -828,14 +791,8 @@ export const WolModal: React.FC<WolModalProps> = ({
                       />
                     </button>
 
-                    <AnimatePresence initial={false}>
-                      {showAdvancedHex && (
-                        <motion.div
-                          initial={{ height: 0, opacity: 0 }}
-                          animate={{ height: 'auto', opacity: 1 }}
-                          exit={{ height: 0, opacity: 0 }}
-                          className="px-4 pb-4 space-y-3 border-t border-white/[0.08] pt-3 overflow-hidden"
-                        >
+                    {showAdvancedHex && (
+                      <div className="motion-fade-in px-4 pb-4 space-y-3 border-t border-white/[0.08] pt-3 overflow-hidden">
                           <div>
                             <label className="block text-[11px] font-semibold ink-secondary mb-1">
                               {isBg
@@ -892,9 +849,8 @@ export const WolModal: React.FC<WolModalProps> = ({
                               </div>
                             </div>
                           )}
-                        </motion.div>
+                        </div>
                       )}
-                    </AnimatePresence>
                   </div>
                 </div>
               )}
@@ -921,13 +877,10 @@ export const WolModal: React.FC<WolModalProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
-                      <motion.button
+                      <button
                         type="button"
-                        whileHover={{ scale: 1.04 }}
-                        whileTap={{ scale: 0.92 }}
-                        transition={SPRING_POP}
                         onClick={handleOpenNewScheduleForm}
-                        className={`min-h-[36px] flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold rounded-full transition cursor-pointer ${
+                        className={`motion-btn-sm min-h-[36px] flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold rounded-full transition cursor-pointer ${
                           isAddingSchedule
                             ? 'liquid-control-pill ink-primary'
                             : 'liquid-hero-btn preserve-white'
@@ -943,7 +896,7 @@ export const WolModal: React.FC<WolModalProps> = ({
                             ? 'Нов график'
                             : 'New Schedule'}
                         </span>
-                      </motion.button>
+                      </button>
 
                       <button
                         type="button"
@@ -1202,15 +1155,13 @@ export const WolModal: React.FC<WolModalProps> = ({
                         >
                           {isBg ? 'Отказ' : 'Cancel'}
                         </button>
-                        <motion.button
+                        <button
                           type="submit"
-                          whileTap={{ scale: 0.94 }}
-                          transition={SPRING_POP}
-                          className="flex items-center gap-1.5 px-4 py-2 liquid-hero-btn font-bold rounded-full text-xs cursor-pointer"
+                          className="motion-btn-sm flex items-center gap-1.5 px-4 py-2 liquid-hero-btn font-bold rounded-full text-xs cursor-pointer"
                         >
                           <CheckCircle2 className="w-4 h-4" />
                           <span>{isBg ? 'Запази график' : 'Save Schedule'}</span>
-                        </motion.button>
+                        </button>
                       </div>
                     </form>
                   )}
@@ -1324,12 +1275,10 @@ export const WolModal: React.FC<WolModalProps> = ({
                                   : 'hosts'}
                               </span>
 
-                              <motion.button
+                              <button
                                 type="button"
-                                whileTap={{ scale: 0.92 }}
-                                transition={SPRING_POP}
                                 onClick={() => handleTestTriggerSchedule(schedule)}
-                                className={`min-h-[34px] px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                                className={`motion-btn-sm min-h-[34px] px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
                                   isFired
                                     ? 'squircle-emerald preserve-white'
                                     : 'squircle-amber preserve-white'
@@ -1349,7 +1298,7 @@ export const WolModal: React.FC<WolModalProps> = ({
                                     ? 'Събуди сега'
                                     : 'Wake Now'}
                                 </span>
-                              </motion.button>
+                              </button>
 
                               <button
                                 type="button"
@@ -1415,14 +1364,11 @@ export const WolModal: React.FC<WolModalProps> = ({
                 </button>
 
                 {activeTab === 'direct' && (
-                  <motion.button
+                  <button
                     type="button"
-                    whileHover={{ scale: 1.04 }}
-                    whileTap={{ scale: 0.94 }}
-                    transition={SPRING_POP}
                     disabled={!packet || isSending}
                     onClick={handleSendDirect}
-                    className="flex items-center gap-2 px-5 py-2 min-h-[40px] squircle-amber preserve-white disabled:opacity-40 font-bold rounded-full text-xs cursor-pointer"
+                    className="motion-btn-sm flex items-center gap-2 px-5 py-2 min-h-[40px] squircle-amber preserve-white disabled:opacity-40 font-bold rounded-full text-xs cursor-pointer"
                   >
                     <Zap className="w-4 h-4 stroke-[2.3]" />
                     <span>
@@ -1434,14 +1380,14 @@ export const WolModal: React.FC<WolModalProps> = ({
                         ? 'Събуди компютъра'
                         : 'Wake Host Now'}
                     </span>
-                  </motion.button>
+                  </button>
                 )}
               </div>
             </div>
-          </motion.div>
+          </div>
         </div>
       )}
-    </AnimatePresence>
+    </Presence>
   );
 };
 

@@ -1,22 +1,9 @@
 import React, { useState, useMemo, useEffect, useId } from 'react';
-import { motion } from 'motion/react';
-import {
-  ResponsiveContainer,
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  Legend,
-} from 'recharts';
 import { Calendar, CheckCircle2, Moon } from 'lucide-react';
 import { WolSchedule, Weekday } from '../../types';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { useTranslation } from '../../i18n/useTranslation';
 import { localizeWolSchedule } from '../../services/wolService';
 import { useUIStore } from '../../store/uiStore';
-import { SPRING_JELLY } from '../../utils/springPhysics';
 
 interface WolEnergyWeeklyChartProps {
   schedules?: WolSchedule[];
@@ -46,16 +33,37 @@ interface DayDataPoint {
   savedCost: number;
 }
 
+function roundedTopRectPath(x: number, y: number, w: number, h: number, r = 7): string {
+  if (h <= 0) return '';
+  const rad = Math.min(r, w / 2, h / 2);
+  return `M${x},${y + h} L${x},${y + rad} Q${x},${y} ${x + rad},${y} L${x + w - rad},${y} Q${x + w},${y} ${x + w},${y + rad} L${x + w},${y + h} Z`;
+}
+
+function computeNiceMax(rawMax: number): { maxVal: number; ticks: number[] } {
+  if (!Number.isFinite(rawMax) || rawMax <= 0) {
+    return { maxVal: 4, ticks: [0, 1, 2, 3, 4] };
+  }
+  const roughStep = rawMax / 4;
+  const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+  const norm = roughStep / mag;
+  const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+  const step = niceNorm * mag;
+  const maxVal = Math.ceil(rawMax / step) * step;
+  const ticks: number[] = [];
+  for (let v = 0; v <= maxVal + step * 0.01; v += step) {
+    ticks.push(Number(v.toFixed(2)));
+  }
+  return { maxVal, ticks };
+}
+
 const WeeklyEnergyTooltip: React.FC<{
-  active?: boolean;
-  payload?: any[];
+  data: DayDataPoint | null;
   isBg: boolean;
   currencySymbol: string;
-}> = ({ active, payload, isBg, currencySymbol }) => {
-  if (!active || !payload || !payload.length) return null;
-  const data: DayDataPoint = payload[0].payload;
+}> = ({ data, isBg, currencySymbol }) => {
+  if (!data) return null;
   return (
-    <div className="glass-liquid-modal rounded-2xl p-3.5 text-xs font-sans max-w-xs z-50">
+    <div className="glass-liquid-modal rounded-2xl p-3.5 text-xs font-sans max-w-xs z-50 pointer-events-none shadow-xl">
       <div className="flex items-center justify-between border-b border-white/[0.10] pb-2 mb-2 gap-3">
         <span className="font-bold ink-primary font-display text-sm">{data.dayFull}</span>
         {data.isScheduled ? (
@@ -108,6 +116,15 @@ const WeeklyEnergyTooltip: React.FC<{
   );
 };
 
+const SVG_W = 680;
+const SVG_H = 236;
+const PAD_LEFT = 76;
+const PAD_RIGHT = 14;
+const PAD_TOP = 12;
+const PAD_BOTTOM = 28;
+const PLOT_W = SVG_W - PAD_LEFT - PAD_RIGHT;
+const PLOT_H = SVG_H - PAD_TOP - PAD_BOTTOM;
+
 const WolEnergyWeeklyChartComponent: React.FC<WolEnergyWeeklyChartProps> = ({
   schedules = [],
   hostCount = 15,
@@ -131,6 +148,7 @@ const WolEnergyWeeklyChartComponent: React.FC<WolEnergyWeeklyChartProps> = ({
     initialScheduledHours
   );
   const [activeMetricView, setActiveMetricView] = useState<'kwh' | 'cost'>('kwh');
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   useEffect(() => {
     if (typeof activeHoursPerDay === 'number' && Number.isFinite(activeHoursPerDay)) {
@@ -248,11 +266,26 @@ const WolEnergyWeeklyChartComponent: React.FC<WolEnergyWeeklyChartProps> = ({
     };
   }, [weeklyData]);
 
-  // Dual-mode chart palette tokens
+  const { maxVal, ticks } = useMemo(() => {
+    let rawMax = 0;
+    for (const d of weeklyData) {
+      const b = activeMetricView === 'kwh' ? d.baselineKwh : d.baselineCost;
+      const s = activeMetricView === 'kwh' ? d.scheduledKwh : d.scheduledCost;
+      if (b > rawMax) rawMax = b;
+      if (s > rawMax) rawMax = s;
+    }
+    return computeNiceMax(rawMax * 1.08);
+  }, [weeklyData, activeMetricView]);
+
   const gridStroke = isLight ? 'rgba(99, 102, 241, 0.14)' : 'rgba(196, 181, 253, 0.14)';
   const axisTickColor = isLight ? '#4b4f75' : '#cbd5f5';
   const axisLineStroke = isLight ? 'rgba(99, 102, 241, 0.22)' : 'rgba(196, 181, 253, 0.22)';
   const cursorFill = isLight ? 'rgba(124, 58, 237, 0.06)' : 'rgba(192, 132, 252, 0.10)';
+
+  const colWidth = PLOT_W / Math.max(1, weeklyData.length);
+  const barWidth = Math.min(26, colWidth * 0.3);
+  const barGap = 6;
+  const hoveredDay = hoveredIdx !== null ? weeklyData[hoveredIdx] ?? null : null;
 
   return (
     <div className="w-full rounded-[24px] glass-liquid-subtle p-4 sm:p-5 space-y-4">
@@ -278,7 +311,6 @@ const WolEnergyWeeklyChartComponent: React.FC<WolEnergyWeeklyChartProps> = ({
           </p>
         </div>
 
-        {/* Sliding Liquid Pill Metric Switcher */}
         <div className="flex items-center glass-liquid-subtle p-1 rounded-full self-start sm:self-auto shrink-0">
           {(
             [
@@ -291,20 +323,13 @@ const WolEnergyWeeklyChartComponent: React.FC<WolEnergyWeeklyChartProps> = ({
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('light');
-                  setActiveMetricView(opt.id);
-                }}
+                onClick={() => setActiveMetricView(opt.id)}
                 className={`relative px-3 h-7 rounded-full text-[11px] font-semibold transition cursor-pointer whitespace-nowrap ${
                   active ? 'preserve-white' : 'ink-secondary hover:ink-primary'
                 }`}
               >
                 {active && (
-                  <motion.div
-                    layoutId="wolWeeklyMetricPill"
-                    transition={SPRING_JELLY}
-                    className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none"
-                  />
+                  <span className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none motion-pill-pop" />
                 )}
                 <span className="relative z-10 font-mono">{opt.label}</span>
               </button>
@@ -399,13 +424,25 @@ const WolEnergyWeeklyChartComponent: React.FC<WolEnergyWeeklyChartProps> = ({
         </div>
       )}
 
-      {/* Adaptive Daylight / Vibrant Dark Recharts Bar Chart */}
-      <div className="w-full h-64 pt-1">
-        <ResponsiveContainer width="100%" height="100%">
-          <BarChart
-            data={weeklyData}
-            margin={{ top: 10, right: 12, left: 4, bottom: 0 }}
-            barGap={6}
+      {/* Zero-Dependency Adaptive Daylight / Vibrant Dark Inline SVG Bar Chart */}
+      <div className="w-full space-y-2 pt-1">
+        <div className="flex items-center justify-end gap-4 text-[11px] font-mono px-1" style={{ color: axisTickColor }}>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-sm bg-rose-500/80 inline-block" />
+            {isBg ? '24/7 Базова консумация' : '24/7 Baseline Idle'}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-sm bg-gradient-to-b from-violet-500 to-sky-400 inline-block" />
+            {isBg ? 'Мощност по WoL график' : 'Scheduled WoL Power'}
+          </span>
+        </div>
+
+        <div className="relative w-full h-56 sm:h-60">
+          <svg
+            viewBox={`0 0 ${SVG_W} ${SVG_H}`}
+            role="img"
+            aria-label={isBg ? 'Седмична графика на енергията' : 'Weekly energy comparison bar chart'}
+            className="w-full h-full overflow-visible select-none"
           >
             <defs>
               <linearGradient id={baselineGradId} x1="0" y1="0" x2="0" y2="1">
@@ -417,59 +454,104 @@ const WolEnergyWeeklyChartComponent: React.FC<WolEnergyWeeklyChartProps> = ({
                 <stop offset="100%" stopColor={isLight ? '#0ea5e9' : '#38bdf8'} stopOpacity={0.78} />
               </linearGradient>
             </defs>
-            <CartesianGrid strokeDasharray="3 4" stroke={gridStroke} vertical={false} />
-            <XAxis
-              dataKey="dayShort"
-              stroke={axisLineStroke}
-              tick={{ fill: axisTickColor, fontSize: 11, fontFamily: 'monospace', fontWeight: 600 }}
-              tickLine={false}
-            />
-            <YAxis
-              width={78}
-              stroke={axisLineStroke}
-              tick={{ fill: axisTickColor, fontSize: 10, fontFamily: 'monospace' }}
-              tickLine={false}
-              tickFormatter={(v) =>
-                activeMetricView === 'kwh' ? `${v} kWh` : `${v} ${currencySymbol}`
-              }
-            />
-            <Tooltip
-              cursor={{ fill: cursorFill, radius: 10 }}
-              content={<WeeklyEnergyTooltip isBg={isBg} currencySymbol={currencySymbol} />}
-            />
-            <Legend
-              verticalAlign="top"
-              align="right"
-              wrapperStyle={{
-                paddingBottom: 10,
-                fontSize: 11,
-                fontFamily: 'monospace',
-                color: axisTickColor,
+
+            {ticks.map((tick) => {
+              const y = PAD_TOP + PLOT_H - (tick / maxVal) * PLOT_H;
+              const label = activeMetricView === 'kwh' ? `${tick} kWh` : `${tick} ${currencySymbol}`;
+              return (
+                <g key={tick}>
+                  <line
+                    x1={PAD_LEFT}
+                    y1={y}
+                    x2={SVG_W - PAD_RIGHT}
+                    y2={y}
+                    stroke={tick === 0 ? axisLineStroke : gridStroke}
+                    strokeDasharray={tick === 0 ? undefined : '3 4'}
+                  />
+                  <text
+                    x={PAD_LEFT - 8}
+                    y={y + 3.5}
+                    textAnchor="end"
+                    fill={axisTickColor}
+                    fontSize={10}
+                    fontFamily="ui-monospace, monospace"
+                  >
+                    {label}
+                  </text>
+                </g>
+              );
+            })}
+
+            {weeklyData.map((d, idx) => {
+              const colX = PAD_LEFT + idx * colWidth;
+              const cx = colX + colWidth / 2;
+              const bVal = activeMetricView === 'kwh' ? d.baselineKwh : d.baselineCost;
+              const sVal = activeMetricView === 'kwh' ? d.scheduledKwh : d.scheduledCost;
+              const bH = Math.max(0, (bVal / maxVal) * PLOT_H);
+              const sH = Math.max(0, (sVal / maxVal) * PLOT_H);
+              const bX = cx - barGap / 2 - barWidth;
+              const sX = cx + barGap / 2;
+              const baseY = PAD_TOP + PLOT_H;
+              const isHovered = hoveredIdx === idx;
+
+              return (
+                <g
+                  key={d.dayKey}
+                  tabIndex={0}
+                  role="button"
+                  aria-label={`${d.dayFull}: ${bVal} vs ${sVal}`}
+                  onMouseEnter={() => setHoveredIdx(idx)}
+                  onMouseLeave={() => setHoveredIdx((prev) => (prev === idx ? null : prev))}
+                  onFocus={() => setHoveredIdx(idx)}
+                  onBlur={() => setHoveredIdx((prev) => (prev === idx ? null : prev))}
+                  onClick={() => setHoveredIdx((prev) => (prev === idx ? null : idx))}
+                  className="cursor-pointer outline-none"
+                >
+                  <rect
+                    x={colX + 4}
+                    y={PAD_TOP}
+                    width={Math.max(10, colWidth - 8)}
+                    height={PLOT_H}
+                    rx={10}
+                    fill={isHovered ? cursorFill : 'transparent'}
+                  />
+                  <path
+                    d={roundedTopRectPath(bX, baseY - bH, barWidth, bH)}
+                    fill={`url(#${baselineGradId})`}
+                    style={{ transition: 'd 260ms ease' }}
+                  />
+                  <path
+                    d={roundedTopRectPath(sX, baseY - sH, barWidth, sH)}
+                    fill={`url(#${scheduledGradId})`}
+                    style={{ transition: 'd 260ms ease' }}
+                  />
+                  <text
+                    x={cx}
+                    y={SVG_H - 8}
+                    textAnchor="middle"
+                    fill={axisTickColor}
+                    fontSize={11}
+                    fontWeight={600}
+                    fontFamily="ui-monospace, monospace"
+                  >
+                    {d.dayShort}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+
+          {hoveredDay && hoveredIdx !== null && (
+            <div
+              className="absolute top-2 pointer-events-none z-30"
+              style={{
+                left: `${Math.min(62, Math.max(4, ((hoveredIdx + 0.5) / weeklyData.length) * 100 - 14))}%`,
               }}
-              formatter={(value: string) => {
-                if (value === 'baselineVal')
-                  return isBg ? '24/7 Базова консумация' : '24/7 Baseline Idle';
-                if (value === 'scheduledVal')
-                  return isBg ? 'Мощност по WoL график' : 'Scheduled WoL Power';
-                return value;
-              }}
-            />
-            <Bar
-              name="baselineVal"
-              dataKey={activeMetricView === 'kwh' ? 'baselineKwh' : 'baselineCost'}
-              fill={`url(#${baselineGradId})`}
-              radius={[8, 8, 2, 2]}
-              maxBarSize={28}
-            />
-            <Bar
-              name="scheduledVal"
-              dataKey={activeMetricView === 'kwh' ? 'scheduledKwh' : 'scheduledCost'}
-              fill={`url(#${scheduledGradId})`}
-              radius={[8, 8, 2, 2]}
-              maxBarSize={28}
-            />
-          </BarChart>
-        </ResponsiveContainer>
+            >
+              <WeeklyEnergyTooltip data={hoveredDay} isBg={isBg} currencySymbol={currencySymbol} />
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Daily Schedule Status Pills */}

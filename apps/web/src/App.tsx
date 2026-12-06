@@ -1,15 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
-import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import { FloatingPillNav } from './components/layout/FloatingPillNav';
 import { FleetDashboard } from './components/fleet/FleetDashboard';
-import { CommandOmnibar } from './components/terminal/CommandOmnibar';
-import { ModalManager } from './components/modals/ModalManager';
 import { GlobalErrorBoundary } from './components/layout/GlobalErrorBoundary';
-import { HitlApprovalModal } from './components/modals/HitlApprovalModal';
 import { useWorkerEngine } from './hooks/useWorkerEngine';
 import { useFleetState } from './hooks/useFleetState';
 import { useUIStore, applyAppearanceToDocument } from './store/uiStore';
-import { triggerHapticFeedback } from './services/hapticService';
 import {
   buildHostWsUri,
   getStoredAuthToken,
@@ -17,8 +12,24 @@ import {
   saveAuthToken,
 } from './services/securityService';
 import { AlertTriangle, KeyRound, ShieldAlert, X } from 'lucide-react';
-import { SPRING_BUBBLY, SPRING_POP, TAB_VIEW_VARIANTS } from './utils/springPhysics';
 import { LiquidGlassDefs } from './components/ui/LiquidGlassDefs';
+import { Presence } from './components/ui/Presence';
+
+const ModalManager = React.lazy(() =>
+  import('./components/modals/ModalManager').then((module) => ({
+    default: module.ModalManager,
+  }))
+);
+const CommandOmnibar = React.lazy(() =>
+  import('./components/terminal/CommandOmnibar').then((module) => ({
+    default: module.CommandOmnibar,
+  }))
+);
+const HitlApprovalModal = React.lazy(() =>
+  import('./components/modals/HitlApprovalModal').then((module) => ({
+    default: module.HitlApprovalModal,
+  }))
+);
 
 const CommandTerminal = React.lazy(() =>
   import('./components/terminal/CommandTerminal').then((module) => ({
@@ -53,7 +64,6 @@ export default function App() {
   const setActiveTab = useUIStore((s) => s.setActiveTab);
   const activeModal = useUIStore((s) => s.activeModal);
   const openModal = useUIStore((s) => s.openModal);
-  const closeModal = useUIStore((s) => s.closeModal);
   const isOmnibarOpen = useUIStore((s) => s.isOmnibarOpen);
   const setOmnibarOpen = useUIStore((s) => s.setOmnibarOpen);
   const language = useUIStore((s) => s.language);
@@ -118,32 +128,6 @@ export default function App() {
   fleetRef.current = fleet;
   const agentRef = useRef(agent);
   agentRef.current = agent;
-
-  // Native Android Hardware Back Button & Gesture Navigation Handler
-  useEffect(() => {
-    const handleBackNavigation = (): boolean => {
-      if (isOmnibarOpen) {
-        setOmnibarOpen(false);
-        return true;
-      }
-      if (activeModal && activeModal !== 'none') {
-        closeModal();
-        return true;
-      }
-      if (activeTab !== 'fleet') {
-        setActiveTab('fleet');
-        return true;
-      }
-      return false;
-    };
-
-    (window as unknown as { __handleAndroidBack?: () => boolean }).__handleAndroidBack =
-      handleBackNavigation;
-
-    return () => {
-      delete (window as unknown as { __handleAndroidBack?: () => boolean }).__handleAndroidBack;
-    };
-  }, [isOmnibarOpen, setOmnibarOpen, activeModal, closeModal, activeTab, setActiveTab]);
 
   const syncAgentWithHost = useCallback((hostIdOrDev: string | any) => {
     const currentFleet = fleetRef.current;
@@ -221,7 +205,6 @@ export default function App() {
   const handleOpenWs = useCallback(() => openModal('wsConfig'), [openModal]);
   const handleOpenTerminal = useCallback(() => setActiveTab('terminal'), [setActiveTab]);
   const handleOpenUpdate = useCallback(() => openModal('update'), [openModal]);
-  const handleOpenDaemonGui = useCallback(() => openModal('pcDaemonGui'), [openModal]);
   const handleOpenWolScheduler = useCallback(() => openModal('wol', { tab: 'schedules' }), [openModal]);
 
   const settingsExecutionLogs = useMemo(
@@ -302,7 +285,6 @@ export default function App() {
               if (!cancelled && r.ok) setLanAuthRequired(false);
             })
             .catch(() => {});
-          triggerHapticFeedback('heavy');
           triggerToast(
             language === 'bg'
               ? `✓ Свързване с ${pairName} (${pairIp})`
@@ -323,7 +305,6 @@ export default function App() {
             if (cancelled) return;
             if (tok) {
               agentRef.current.connect(wsUri);
-              triggerHapticFeedback('heavy');
               triggerToast(
                 language === 'bg'
                   ? `✓ Автоматично сдвоен с ${pairName} (${pairIp})`
@@ -339,7 +320,6 @@ export default function App() {
           });
         } else {
           agent.connect(wsUri);
-          triggerHapticFeedback('heavy');
           triggerToast(
             language === 'bg'
               ? `Свързване с ${pairName} (${pairIp})...`
@@ -447,7 +427,6 @@ export default function App() {
       if (res.ok && data?.authenticated) {
         setLanAuthRequired(false);
         setLanAuthInput('');
-        triggerHapticFeedback('medium');
         triggerToast(
           language === 'bg' ? '✓ Сесията е удостоверена' : '✓ Session authenticated'
         );
@@ -471,9 +450,15 @@ export default function App() {
     }
   };
 
-  // Global QoL Keyboard Shortcuts (1-4 Tabs, R Rescan, / Omnibar)
+  // Global QoL Keyboard Shortcuts (Cmd/Ctrl+K Omnibar, 1-4 Tabs, R Rescan, / Omnibar)
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setOmnibarOpen(!isOmnibarOpen);
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const isEditable =
         target &&
@@ -498,16 +483,13 @@ export default function App() {
         setActiveTab('settings');
       } else if (e.key.toLowerCase() === 'r' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
-        triggerHapticFeedback('medium');
         void fleetRef.current.scanMdns();
         triggerToast(language === 'bg' ? 'Сканиране на локалната мрежа...' : 'Scanning local network...');
       } else if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
         e.preventDefault();
-        triggerHapticFeedback('light');
         useUIStore.getState().openModal('shortcuts');
       } else if (e.key === '/' && !isOmnibarOpen && !e.shiftKey) {
         e.preventDefault();
-        triggerHapticFeedback('light');
         setOmnibarOpen(true);
       }
     };
@@ -517,7 +499,6 @@ export default function App() {
   }, [setActiveTab, isOmnibarOpen, setOmnibarOpen, language, triggerToast]);
 
   return (
-    <MotionConfig reducedMotion="user">
     <GlobalErrorBoundary>
       <LiquidGlassDefs />
       <div
@@ -613,36 +594,32 @@ export default function App() {
         )}
 
         {/* Floating Toast Feedback */}
-        <AnimatePresence>
-          {qolToast && (
-            <motion.div
+        <Presence show={Boolean(qolToast)} exitMs={130}>
+          {(isExiting) => (
+            <div
               role="status"
               aria-live="polite"
-              initial={{ opacity: 0, y: -16, scale: 0.9 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -10, scale: 0.94, transition: { duration: 0.12 } }}
-              transition={SPRING_POP}
-              className="fixed top-[calc(env(safe-area-inset-top,8px)+0.6rem)] left-1/2 -translate-x-1/2 z-[96] max-w-[calc(100vw-2rem)] px-4 py-2 rounded-full glass-liquid-elevated border border-cyan-400/45 ink-primary text-xs font-bold shadow-lg pointer-events-none truncate"
+              className={`fixed top-[calc(env(safe-area-inset-top,8px)+0.6rem)] left-1/2 -translate-x-1/2 z-[96] max-w-[calc(100vw-2rem)] px-4 py-2 rounded-full glass-liquid-elevated border border-cyan-400/45 ink-primary text-xs font-bold shadow-lg pointer-events-none truncate ${
+                isExiting ? 'motion-toast-out' : 'motion-toast-in'
+              }`}
             >
               {qolToast}
-            </motion.div>
+            </div>
           )}
-        </AnimatePresence>
+        </Presence>
 
-        <AnimatePresence>
-          {agent.unreachableAlert && (
-            <motion.div
-              initial={{ opacity: 0, y: -16, scale: 0.94 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -12, scale: 0.96, transition: { duration: 0.12 } }}
-              transition={SPRING_BUBBLY}
-              className="fixed top-[calc(env(safe-area-inset-top,8px)+0.6rem)] left-1/2 -translate-x-1/2 z-[90] w-[calc(100%-1.5rem)] max-w-lg glass-liquid-elevated border border-rose-500/45 rounded-3xl p-3 flex items-center justify-between gap-3"
+        <Presence show={Boolean(agent.unreachableAlert)} exitMs={130}>
+          {(isExiting) => (
+            <div
+              className={`fixed top-[calc(env(safe-area-inset-top,8px)+0.6rem)] left-1/2 -translate-x-1/2 z-[90] w-[calc(100%-1.5rem)] max-w-lg glass-liquid-elevated border border-rose-500/45 rounded-3xl p-3 flex items-center justify-between gap-3 ${
+                isExiting ? 'motion-toast-out' : 'motion-toast-in'
+              }`}
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-7 h-7 rounded-xl squircle-rose flex items-center justify-center shrink-0">
                   <AlertTriangle className="w-3.5 h-3.5" />
                 </div>
-                <div className="text-xs font-medium leading-snug truncate ink-primary">{agent.unreachableAlert.message}</div>
+                <div className="text-xs font-medium leading-snug truncate ink-primary">{agent.unreachableAlert?.message}</div>
               </div>
               <button
                 onClick={agent.clearUnreachableAlert}
@@ -651,26 +628,24 @@ export default function App() {
               >
                 <X className="w-4 h-4" />
               </button>
-            </motion.div>
+            </div>
           )}
-        </AnimatePresence>
+        </Presence>
 
-        <AnimatePresence>
-          {agent.securityAlert && (
-            <motion.div
-              initial={{ opacity: 0, y: -16, scale: 0.94 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -12, scale: 0.96, transition: { duration: 0.12 } }}
-              transition={SPRING_BUBBLY}
-              className="fixed top-[calc(env(safe-area-inset-top,8px)+3.8rem)] left-1/2 -translate-x-1/2 z-[95] w-[calc(100%-1.5rem)] max-w-lg glass-liquid-elevated border border-amber-500/50 rounded-3xl p-3 flex items-center justify-between gap-3"
+        <Presence show={Boolean(agent.securityAlert)} exitMs={130}>
+          {(isExiting) => (
+            <div
+              className={`fixed top-[calc(env(safe-area-inset-top,8px)+3.8rem)] left-1/2 -translate-x-1/2 z-[95] w-[calc(100%-1.5rem)] max-w-lg glass-liquid-elevated border border-amber-500/50 rounded-3xl p-3 flex items-center justify-between gap-3 ${
+                isExiting ? 'motion-toast-out' : 'motion-toast-in'
+              }`}
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-7 h-7 rounded-xl squircle-amber flex items-center justify-center shrink-0">
                   <ShieldAlert className="w-3.5 h-3.5" />
                 </div>
                 <div className="min-w-0">
-                  <div className="text-xs font-bold ink-primary truncate">{agent.securityAlert.title}</div>
-                  <div className="text-[11px] leading-snug ink-secondary mt-0.5 break-words">{agent.securityAlert.reason}</div>
+                  <div className="text-xs font-bold ink-primary truncate">{agent.securityAlert?.title}</div>
+                  <div className="text-[11px] leading-snug ink-secondary mt-0.5 break-words">{agent.securityAlert?.reason}</div>
                 </div>
               </div>
               <button
@@ -680,124 +655,94 @@ export default function App() {
               >
                 <X className="w-4 h-4" />
               </button>
-            </motion.div>
+            </div>
           )}
-        </AnimatePresence>
+        </Presence>
 
         {/* Scrollable Native App Viewport */}
         <main className="relative z-10 w-full max-w-full flex-1 overflow-y-auto overflow-x-hidden bouncy-scroll">
           <div className="w-full max-w-full ultrawide-canvas mx-auto px-3.5 sm:px-6 lg:px-8 pt-3.5 pb-[calc(env(safe-area-inset-bottom,8px)+5.8rem)] landscape-compact-shell min-h-full flex flex-col">
-            <AnimatePresence mode="wait" initial={false}>
-              {activeTab === 'fleet' && (
-                <motion.div
-                  key="fleet"
-                  variants={TAB_VIEW_VARIANTS}
-                  initial="initial"
-                  animate="animate"
-                  exit="exit"
-                  className="flex-1 flex flex-col"
-                >
-                  <FleetDashboard
+            {activeTab === 'fleet' && (
+              <div key="fleet" className="flex-1 flex flex-col motion-tab-in">
+                <FleetDashboard
+                  hosts={fleet.hosts}
+                  selectedTarget={fleet.selectedTarget}
+                  onSelectHost={handleSelectHost}
+                  quarantinedHosts={agent.quarantinedHosts}
+                  circuitTrippedHosts={agent.circuitTrippedHosts}
+                  onPanicKill={agent.panicKillAll}
+                  onSelectHostForCommand={handleSelectHostTerminal}
+                  onInspectWolPacket={handleInspectWol}
+                  onWakeHost={fleet.sendWolPacket}
+                  onSendCommand={handleQuickSystemCommand}
+                  onSendInputOpcode={agent.sendInputOpcode}
+                  onViewScreen={handleViewScreen}
+                  onRescan={fleet.scanMdns}
+                  isScanning={fleet.isScanning}
+                  isNetworkDisconnected={agent.isReconnecting}
+                  onReconnectNetwork={agent.reconnectNow}
+                  onToast={triggerToast}
+                />
+              </div>
+            )}
+
+            {activeTab === 'terminal' && (
+              <div key="terminal" className="flex-1 flex flex-col motion-tab-in">
+                <React.Suspense fallback={<TabLoadingFallback />}>
+                  <CommandTerminal
                     hosts={fleet.hosts}
                     selectedTarget={fleet.selectedTarget}
-                    onSelectHost={handleSelectHost}
-                    quarantinedHosts={agent.quarantinedHosts}
-                    circuitTrippedHosts={agent.circuitTrippedHosts}
-                    onPanicKill={agent.panicKillAll}
-                    onSelectHostForCommand={handleSelectHostTerminal}
-                    onInspectWolPacket={handleInspectWol}
-                    onWakeHost={fleet.sendWolPacket}
-                    onSendCommand={handleQuickSystemCommand}
-                    onSendInputOpcode={agent.sendInputOpcode}
+                    onSelectTarget={fleet.setSelectedTarget}
+                    onSendCommand={agent.sendCommand}
+                    isExecuting={agent.isSendingCommand}
+                    lastExecutionResult={agent.lastExecutionResult}
                     onViewScreen={handleViewScreen}
-                    onRescan={fleet.scanMdns}
-                    isScanning={fleet.isScanning}
-                    isNetworkDisconnected={agent.isReconnecting}
-                    onReconnectNetwork={agent.reconnectNow}
-                    onToast={triggerToast}
+                    onRefreshScreen={agent.requestScreenRefresh}
+                    isCapturingScreen={agent.isCapturingScreen}
                   />
-                </motion.div>
-              )}
+                </React.Suspense>
+              </div>
+            )}
 
-              {activeTab === 'terminal' && (
-                <motion.div
-                  key="terminal"
-                  variants={TAB_VIEW_VARIANTS}
-                  initial="initial"
-                  animate="animate"
-                  exit="exit"
-                  className="flex-1 flex flex-col"
-                >
-                  <React.Suspense fallback={<TabLoadingFallback />}>
-                    <CommandTerminal
-                      hosts={fleet.hosts}
-                      selectedTarget={fleet.selectedTarget}
-                      onSelectTarget={fleet.setSelectedTarget}
-                      onSendCommand={agent.sendCommand}
-                      isExecuting={agent.isSendingCommand}
-                      lastExecutionResult={agent.lastExecutionResult}
-                      onViewScreen={handleViewScreen}
-                      onRefreshScreen={agent.requestScreenRefresh}
-                      isCapturingScreen={agent.isCapturingScreen}
-                    />
-                  </React.Suspense>
-                </motion.div>
-              )}
+            {activeTab === 'chat' && (
+              <div key="chat" className="flex-1 flex flex-col motion-tab-in">
+                <React.Suspense fallback={<TabLoadingFallback />}>
+                  <AiCompanionTab
+                    hosts={fleet.hosts}
+                    selectedTarget={fleet.selectedTarget}
+                    onSendWol={handleInspectWol}
+                    onSelectHost={handleSelectHost}
+                    onToast={triggerToast}
+                    wolSchedules={fleet.wolSchedules}
+                  />
+                </React.Suspense>
+              </div>
+            )}
 
-              {activeTab === 'chat' && (
-                <motion.div
-                  key="chat"
-                  variants={TAB_VIEW_VARIANTS}
-                  initial="initial"
-                  animate="animate"
-                  exit="exit"
-                  className="flex-1 flex flex-col"
-                >
-                  <React.Suspense fallback={<TabLoadingFallback />}>
-                    <AiCompanionTab
-                      hosts={fleet.hosts}
-                      selectedTarget={fleet.selectedTarget}
-                      onSendWol={handleInspectWol}
-                      onSelectHost={handleSelectHost}
-                      onToast={triggerToast}
-                      wolSchedules={fleet.wolSchedules}
-                    />
-                  </React.Suspense>
-                </motion.div>
-              )}
-
-              {activeTab === 'settings' && (
-                <motion.div
-                  key="settings"
-                  variants={TAB_VIEW_VARIANTS}
-                  initial="initial"
-                  animate="animate"
-                  exit="exit"
-                  className="flex-1 flex flex-col"
-                >
-                  <React.Suspense fallback={<TabLoadingFallback />}>
-                    <SettingsScreen
-                      onOpenPersistentInstructions={handleOpenMemory}
-                      onOpenCodeViewer={handleOpenCode}
-                      onOpenWsConfig={handleOpenWs}
-                      onOpenTerminalLogs={handleOpenTerminal}
-                      onOpenUpdateCenter={handleOpenUpdate}
-                      onOpenWolScheduler={handleOpenWolScheduler}
-                      activeWolSchedulesCount={fleet.activeWolSchedulesCount}
-                      wolSchedules={fleet.wolSchedules}
-                      hostsCount={fleet.hosts.length}
-                      hosts={fleet.hosts}
-                      onSendWolPacket={fleet.sendWolPacket}
-                      executionLogs={settingsExecutionLogs}
-                    />
-                  </React.Suspense>
-                </motion.div>
-              )}
-            </AnimatePresence>
+            {activeTab === 'settings' && (
+              <div key="settings" className="flex-1 flex flex-col motion-tab-in">
+                <React.Suspense fallback={<TabLoadingFallback />}>
+                  <SettingsScreen
+                    onOpenPersistentInstructions={handleOpenMemory}
+                    onOpenCodeViewer={handleOpenCode}
+                    onOpenWsConfig={handleOpenWs}
+                    onOpenTerminalLogs={handleOpenTerminal}
+                    onOpenUpdateCenter={handleOpenUpdate}
+                    onOpenWolScheduler={handleOpenWolScheduler}
+                    activeWolSchedulesCount={fleet.activeWolSchedulesCount}
+                    wolSchedules={fleet.wolSchedules}
+                    hostsCount={fleet.hosts.length}
+                    hosts={fleet.hosts}
+                    onSendWolPacket={fleet.sendWolPacket}
+                    executionLogs={settingsExecutionLogs}
+                  />
+                </React.Suspense>
+              </div>
+            )}
           </div>
         </main>
 
-        {/* Native Android Bottom Navigation Bar */}
+        {/* Bottom Navigation Bar */}
         <FloatingPillNav
           activeTab={activeTab}
           onChangeTab={setActiveTab}
@@ -808,30 +753,31 @@ export default function App() {
         />
 
         {/* Spotlight Command Palette */}
-        <CommandOmnibar
-          hosts={fleet.hosts}
-          selectedTarget={fleet.selectedTarget}
-          onSelectHost={handleSelectHostTerminal}
-          onSendCommand={agent.sendCommand}
-          onSendWolDirect={handleInspectWol}
-          onRescanMdns={fleet.scanMdns}
-        />
+        {isOmnibarOpen && (
+          <React.Suspense fallback={null}>
+            <CommandOmnibar
+              hosts={fleet.hosts}
+              selectedTarget={fleet.selectedTarget}
+              onSelectHost={handleSelectHostTerminal}
+              onSendCommand={agent.sendCommand}
+              onSendWolDirect={handleInspectWol}
+              onRescanMdns={fleet.scanMdns}
+            />
+          </React.Suspense>
+        )}
 
-        <AnimatePresence>
-          {lanAuthRequired && (
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
+        <Presence show={lanAuthRequired}>
+          {(isExiting) => (
+            <div
               style={{ backgroundColor: 'var(--backdrop-scrim)' }}
-              className="fixed inset-0 z-[105] flex items-center justify-center p-4 backdrop-blur-md modal-backdrop-scrim"
+              className={`fixed inset-0 z-[105] flex items-center justify-center p-4 backdrop-blur-md modal-backdrop-scrim ${
+                isExiting ? 'motion-fade-out' : 'motion-fade-in'
+              }`}
             >
-              <motion.div
-                initial={{ opacity: 0, scale: 0.92, y: 16 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.94, y: 12 }}
-                transition={SPRING_BUBBLY}
-                className="w-full max-w-md rounded-[2rem] glass-liquid-modal p-6 space-y-4"
+              <div
+                className={`w-full max-w-md rounded-[2rem] glass-liquid-modal p-6 space-y-4 ${
+                  isExiting ? 'motion-modal-out' : 'motion-modal-in'
+                }`}
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3">
@@ -897,59 +843,66 @@ export default function App() {
                     </button>
                   </div>
                 </form>
-              </motion.div>
-            </motion.div>
+              </div>
+            </div>
           )}
-        </AnimatePresence>
+        </Presence>
 
-        <HitlApprovalModal
-          event={agent.activeHitlEvent}
-          isOpen={!!agent.activeHitlEvent}
-          onDecision={agent.resolveHitl}
-        />
+        {!!agent.activeHitlEvent && (
+          <React.Suspense fallback={null}>
+            <HitlApprovalModal
+              event={agent.activeHitlEvent}
+              isOpen={!!agent.activeHitlEvent}
+              onDecision={agent.resolveHitl}
+            />
+          </React.Suspense>
+        )}
 
-        <ModalManager
-          hosts={fleet.hosts}
-          wolSchedules={fleet.wolSchedules}
-          onSendWolPacket={fleet.sendWolPacket}
-          onTriggerSchedule={fleet.triggerSchedule}
-          onUpdateSchedules={fleet.updateSchedules}
-          onUpdateHostInstructions={fleet.updateHostInstructions}
-          onAddHost={handleAddHost}
-          onEditHost={fleet.editHost}
-          onDeleteHost={fleet.deleteHost}
-          isCapturingScreen={agent.isCapturingScreen}
-          onRequestScreenRefresh={agent.requestScreenRefresh}
-          availableDisplays={agent.availableDisplays}
-          activeDisplayIndex={agent.activeDisplayIndex}
-          lastHostClipboard={agent.lastHostClipboard}
-          isVaultEncrypted={agent.isVaultEncrypted}
-          wsUrl={agent.wsUrl}
-          setWsUrl={agent.setWsUrl}
-          isConnected={agent.isConnected}
-          isConnecting={agent.isConnecting}
-          heartbeatStatus={agent.heartbeatStatus}
-          latency={agent.latency}
-          heartbeatMetrics={agent.heartbeatMetrics}
-          quarantinedHosts={agent.quarantinedHosts}
-          onToggleQuarantine={agent.toggleQuarantine}
-          circuitTrippedHosts={agent.circuitTrippedHosts}
-          onResetCircuit={agent.resetHostCircuit}
-          onConnectWs={agent.connect}
-          onDisconnectWs={agent.disconnect}
-          onSelectTarget={handleSelectHostTerminal}
-          onViewScreen={handleViewScreen}
-          onSendInputOpcode={agent.sendInputOpcode}
-          onSendBinaryInput={agent.sendBinaryInput}
-          onAttachOffscreenCanvas={agent.attachOffscreenCanvas}
-          onDetachOffscreenCanvas={agent.detachOffscreenCanvas}
-          onSendFrameAck={agent.sendFrameAckFromMain}
-          onCaptureOffscreenSnapshot={agent.captureOffscreenSnapshot}
-          onRescanMdns={fleet.scanMdns}
-          onToast={triggerToast}
-        />
+        {activeModal !== 'none' && (
+          <React.Suspense fallback={null}>
+            <ModalManager
+              hosts={fleet.hosts}
+              wolSchedules={fleet.wolSchedules}
+              onSendWolPacket={fleet.sendWolPacket}
+              onTriggerSchedule={fleet.triggerSchedule}
+              onUpdateSchedules={fleet.updateSchedules}
+              onUpdateHostInstructions={fleet.updateHostInstructions}
+              onAddHost={handleAddHost}
+              onEditHost={fleet.editHost}
+              onDeleteHost={fleet.deleteHost}
+              isCapturingScreen={agent.isCapturingScreen}
+              onRequestScreenRefresh={agent.requestScreenRefresh}
+              availableDisplays={agent.availableDisplays}
+              activeDisplayIndex={agent.activeDisplayIndex}
+              lastHostClipboard={agent.lastHostClipboard}
+              isVaultEncrypted={agent.isVaultEncrypted}
+              wsUrl={agent.wsUrl}
+              setWsUrl={agent.setWsUrl}
+              isConnected={agent.isConnected}
+              isConnecting={agent.isConnecting}
+              heartbeatStatus={agent.heartbeatStatus}
+              latency={agent.latency}
+              heartbeatMetrics={agent.heartbeatMetrics}
+              quarantinedHosts={agent.quarantinedHosts}
+              onToggleQuarantine={agent.toggleQuarantine}
+              circuitTrippedHosts={agent.circuitTrippedHosts}
+              onResetCircuit={agent.resetHostCircuit}
+              onConnectWs={agent.connect}
+              onDisconnectWs={agent.disconnect}
+              onSelectTarget={handleSelectHostTerminal}
+              onViewScreen={handleViewScreen}
+              onSendInputOpcode={agent.sendInputOpcode}
+              onSendBinaryInput={agent.sendBinaryInput}
+              onAttachOffscreenCanvas={agent.attachOffscreenCanvas}
+              onDetachOffscreenCanvas={agent.detachOffscreenCanvas}
+              onSendFrameAck={agent.sendFrameAckFromMain}
+              onCaptureOffscreenSnapshot={agent.captureOffscreenSnapshot}
+              onRescanMdns={fleet.scanMdns}
+              onToast={triggerToast}
+            />
+          </React.Suspense>
+        )}
       </div>
     </GlobalErrorBoundary>
-    </MotionConfig>
   );
 }

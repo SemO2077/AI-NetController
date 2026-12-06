@@ -42,31 +42,6 @@ export const LiquidGlassDefs: React.FC = () => (
           yChannelSelector="G"
         />
       </filter>
-
-      <filter
-        id="liquid-lens-refraction"
-        x="-10%"
-        y="-10%"
-        width="120%"
-        height="120%"
-        colorInterpolationFilters="sRGB"
-      >
-        <feTurbulence
-          type="fractalNoise"
-          baseFrequency="0.016 0.022"
-          numOctaves="2"
-          seed="19"
-          result="lensNoise"
-        />
-        <feGaussianBlur in="lensNoise" stdDeviation="1.8" result="smoothLens" />
-        <feDisplacementMap
-          in="SourceGraphic"
-          in2="smoothLens"
-          scale="7"
-          xChannelSelector="R"
-          yChannelSelector="B"
-        />
-      </filter>
     </defs>
   </svg>
 );

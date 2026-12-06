@@ -27,14 +27,11 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { HostDevice } from '../../types';
-import { motion, AnimatePresence } from 'motion/react';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { copyToClipboard } from '../../utils/clipboard';
 import { buildHostWsUri } from '../../services/securityService';
 import { getLatencyConfig, FleetSortMode } from './FleetDashboard';
 import { useTranslation, Language } from '../../i18n/useTranslation';
 import { clampPercentage } from '../../utils/viewportScale';
-import { SPRING_BUBBLY, SPRING_POP } from '../../utils/springPhysics';
 
 export interface HostCardProps {
   host: HostDevice;
@@ -243,7 +240,6 @@ const HostCardComponent: React.FC<HostCardProps> = ({
   const handleCopyMac = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!host.mac) return;
-    triggerHapticFeedback('light');
     const ok = await copyToClipboard(host.mac);
     if (ok) {
       setCopiedMac(true);
@@ -255,7 +251,6 @@ const HostCardComponent: React.FC<HostCardProps> = ({
   const handleCopyIp = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!host.ip) return;
-    triggerHapticFeedback('light');
     const ok = await copyToClipboard(host.ip);
     if (ok) {
       setCopiedIp(true);
@@ -268,7 +263,6 @@ const HostCardComponent: React.FC<HostCardProps> = ({
 
   const handleCopyUri = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    triggerHapticFeedback('light');
     const ok = await copyToClipboard(connectionUri);
     if (ok) {
       setCopiedUri(true);
@@ -280,13 +274,11 @@ const HostCardComponent: React.FC<HostCardProps> = ({
   const handleQuickAction = (e: React.MouseEvent, actionId: string, command: string) => {
     e.stopPropagation();
     if (actionId === 'restart' && !confirmRestart) {
-      triggerHapticFeedback('warning');
       setConfirmRestart(true);
       scheduleTimer(() => setConfirmRestart(false), 3500);
       return;
     }
     setConfirmRestart(false);
-    triggerHapticFeedback('medium');
     if (actionId === 'lock' && onSendInputOpcode && isSelected) {
       const sent = onSendInputOpcode(0x09, { type: 'lock_pc' });
       if (sent) {
@@ -423,18 +415,14 @@ const HostCardComponent: React.FC<HostCardProps> = ({
         {/* Top Header Row: Device Badge + Generous Title + Non-Redundant Action Controls */}
         <div className="flex items-center justify-between gap-2.5 relative z-[1]">
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.07, rotate: -3 }}
-              whileTap={{ scale: 0.9 }}
-              transition={SPRING_POP}
               onClick={() => {
-                triggerHapticFeedback('light');
                 onSelect(host.id);
                 onToggleExpand(host.id);
               }}
               className={`
-                w-10 h-10 squircle-badge flex items-center justify-center shrink-0 relative cursor-pointer
+                motion-btn w-10 h-10 squircle-badge flex items-center justify-center shrink-0 relative cursor-pointer hover:rotate-[-3deg]
                 ${
                   isOffline
                     ? remainingWakeSeconds !== undefined
@@ -455,14 +443,13 @@ const HostCardComponent: React.FC<HostCardProps> = ({
                   isOffline ? 'bg-amber-400' : 'bg-emerald-400'
                 }`}
               />
-            </motion.button>
+            </button>
 
             <div className="flex flex-col min-w-0 flex-1">
               <div className="flex items-center gap-1.5 min-w-0">
                 <button
                   type="button"
                   onClick={() => {
-                    triggerHapticFeedback('light');
                     onSelect(host.id);
                     onToggleExpand(host.id);
                   }}
@@ -501,13 +488,10 @@ const HostCardComponent: React.FC<HostCardProps> = ({
                     <span>{remainingWakeSeconds}s</span>
                   </div>
                 ) : (
-                  <motion.button
+                  <button
                     type="button"
-                    whileHover={{ scale: 1.06, y: -1 }}
-                    whileTap={{ scale: 0.9 }}
-                    transition={SPRING_POP}
                     onClick={(e) => onWakeClick(e, host)}
-                    className="h-9 px-3 rounded-full squircle-amber preserve-white flex items-center gap-1.5 text-xs font-bold cursor-pointer"
+                    className="motion-btn h-9 px-3 rounded-full squircle-amber preserve-white flex items-center gap-1.5 text-xs font-bold cursor-pointer"
                     title={t('host_wake_tooltip')}
                     aria-label={t('host_wake_tooltip')}
                   >
@@ -515,76 +499,61 @@ const HostCardComponent: React.FC<HostCardProps> = ({
                     <span className="hidden xs:inline">
                       {currentLang === 'bg' ? 'Събуди' : 'Wake'}
                     </span>
-                  </motion.button>
+                  </button>
                 )
               ) : (
                 <>
                   {onAskAiHost && (
-                    <motion.button
+                    <button
                       type="button"
-                      whileHover={{ scale: 1.08, y: -1 }}
-                      whileTap={{ scale: 0.88 }}
-                      transition={SPRING_POP}
                       onClick={(e) => {
                         e.stopPropagation();
-                        triggerHapticFeedback('light');
                         onAskAiHost(host);
                       }}
-                      className="w-9 h-9 rounded-full liquid-control-pill text-violet-400 flex items-center justify-center cursor-pointer"
+                      className="motion-btn-lg w-9 h-9 rounded-full liquid-control-pill text-violet-400 flex items-center justify-center cursor-pointer"
                       title={currentLang === 'bg' ? `Попитай AI за ${host.name}` : `Ask AI Companion about ${host.name}`}
                       aria-label={currentLang === 'bg' ? `Попитай AI за ${host.name}` : `Ask AI Companion about ${host.name}`}
                     >
                       <Sparkles className="w-4 h-4" />
-                    </motion.button>
+                    </button>
                   )}
 
-                  <motion.button
+                  <button
                     type="button"
-                    whileHover={{ scale: 1.08, y: -1 }}
-                    whileTap={{ scale: 0.88 }}
-                    transition={SPRING_POP}
                     onClick={(e) => {
                       e.stopPropagation();
-                      triggerHapticFeedback('light');
                       onSelectForCommand?.(host.id);
                     }}
-                    className="w-9 h-9 rounded-full liquid-control-pill text-cyan-400 flex items-center justify-center cursor-pointer"
+                    className="motion-btn-lg w-9 h-9 rounded-full liquid-control-pill text-cyan-400 flex items-center justify-center cursor-pointer"
                     title={t('host_terminal_tooltip')}
                     aria-label={t('host_terminal_tooltip')}
                   >
                     <TerminalSquare className="w-4 h-4" />
-                  </motion.button>
+                  </button>
 
-                  <motion.button
+                  <button
                     type="button"
-                    whileHover={{ scale: 1.08, y: -1 }}
-                    whileTap={{ scale: 0.88 }}
-                    transition={SPRING_POP}
                     onClick={(e) => {
                       e.stopPropagation();
-                      triggerHapticFeedback('light');
                       onViewScreen(host);
                     }}
-                    className="w-9 h-9 rounded-full squircle-sky preserve-white flex items-center justify-center cursor-pointer"
+                    className="motion-btn-lg w-9 h-9 rounded-full squircle-sky preserve-white flex items-center justify-center cursor-pointer"
                     title={t('host_screen_tooltip')}
                     aria-label={t('host_screen_tooltip')}
                   >
                     <ScanEye className="w-4 h-4" />
-                  </motion.button>
+                  </button>
                 </>
               ))}
 
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.08 }}
-              whileTap={{ scale: 0.88 }}
-              transition={SPRING_POP}
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleExpand(host.id);
               }}
               aria-expanded={isExpanded}
-              className={`w-9 h-9 rounded-full flex items-center justify-center cursor-pointer ${
+              className={`motion-btn-lg w-9 h-9 rounded-full flex items-center justify-center cursor-pointer ${
                 isExpanded
                   ? 'liquid-hero-btn'
                   : 'liquid-control-pill ink-secondary hover:ink-primary'
@@ -597,7 +566,7 @@ const HostCardComponent: React.FC<HostCardProps> = ({
                   isExpanded ? 'rotate-180' : ''
                 }`}
               />
-            </motion.button>
+            </button>
           </div>
         </div>
 
@@ -669,17 +638,13 @@ const HostCardComponent: React.FC<HostCardProps> = ({
           )}
 
           {onTogglePin && (
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.1 }}
-              whileTap={{ scale: 0.88 }}
-              transition={SPRING_POP}
               onClick={(e) => {
                 e.stopPropagation();
-                triggerHapticFeedback('selection');
                 onTogglePin(host.id);
               }}
-              className={`ml-auto min-w-[32px] h-7 px-2 rounded-full border inline-flex items-center justify-center transition shrink-0 cursor-pointer ${
+              className={`motion-btn-lg ml-auto min-w-[32px] h-7 px-2 rounded-full border inline-flex items-center justify-center transition shrink-0 cursor-pointer ${
                 isPinned
                   ? 'bg-amber-500/15 border-amber-500/40 text-amber-400'
                   : 'liquid-control-pill ink-muted hover:text-amber-400'
@@ -691,7 +656,7 @@ const HostCardComponent: React.FC<HostCardProps> = ({
               <Star
                 className={`w-3.5 h-3.5 ${isPinned ? 'fill-amber-400 text-amber-400' : ''}`}
               />
-            </motion.button>
+            </button>
           )}
         </div>
 
@@ -805,113 +770,92 @@ const HostCardComponent: React.FC<HostCardProps> = ({
                       : `High load (${cpuVal}% CPU / ${ramVal}% RAM)`}
                   </span>
                 </span>
-                <motion.button
+                <button
                   type="button"
-                  whileHover={{ scale: 1.06 }}
-                  whileTap={{ scale: 0.91 }}
-                  transition={SPRING_POP}
                   onClick={(e) => {
                     e.stopPropagation();
-                    triggerHapticFeedback('medium');
                     onDiagnoseHost?.(host);
                   }}
-                  className="px-3 py-1 rounded-full squircle-violet preserve-white text-[10.5px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                  className="motion-btn px-3 py-1 rounded-full squircle-violet preserve-white text-[10.5px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
                 >
                   <Sparkles className="w-3 h-3" />
                   <span>{currentLang === 'bg' ? 'AI Анализ' : 'AI Diagnose'}</span>
-                </motion.button>
+                </button>
               </div>
             )}
           </div>
         )}
 
         {/* Expanded Control & Telemetry Drawer */}
-        <AnimatePresence initial={false}>
-          {isExpanded && (
-            <motion.div
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: 'auto' }}
-              exit={{ opacity: 0, height: 0 }}
-              transition={SPRING_BUBBLY}
-              className="overflow-hidden relative z-[1]"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="mt-3.5 pt-3.5 border-t border-white/[0.08] space-y-3">
-                {/* Primary Remote Control Actions */}
-                <div className="grid grid-cols-3 gap-2">
-                  <motion.button
-                    type="button"
-                    whileHover={{ scale: 1.03, y: -1 }}
-                    whileTap={{ scale: 0.92 }}
-                    transition={SPRING_POP}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      triggerHapticFeedback('medium');
-                      if (host.isOnline) {
-                        onViewScreen(host);
-                      } else {
-                        onWakeClick(e, host);
-                      }
-                    }}
-                    className={`min-h-[40px] px-2.5 py-2 rounded-full text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-                      host.isOnline
-                        ? 'squircle-sky preserve-white'
-                        : 'squircle-amber preserve-white'
-                    }`}
-                  >
-                    {host.isOnline ? (
-                      <>
-                        <ScanEye className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">
-                          {currentLang === 'bg' ? 'Екран' : 'Screen'}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <Power className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">
-                          {currentLang === 'bg' ? 'Събуди' : 'Wake PC'}
-                        </span>
-                      </>
-                    )}
-                  </motion.button>
+        {isExpanded && (
+          <div
+            className="overflow-hidden relative z-[1] motion-fade-in"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mt-3.5 pt-3.5 border-t border-white/[0.08] space-y-3">
+              {/* Primary Remote Control Actions */}
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (host.isOnline) {
+                      onViewScreen(host);
+                    } else {
+                      onWakeClick(e, host);
+                    }
+                  }}
+                  className={`motion-btn-sm min-h-[40px] px-2.5 py-2 rounded-full text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
+                    host.isOnline
+                      ? 'squircle-sky preserve-white'
+                      : 'squircle-amber preserve-white'
+                  }`}
+                >
+                  {host.isOnline ? (
+                    <>
+                      <ScanEye className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {currentLang === 'bg' ? 'Екран' : 'Screen'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Power className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {currentLang === 'bg' ? 'Събуди' : 'Wake PC'}
+                      </span>
+                    </>
+                  )}
+                </button>
 
-                  <motion.button
-                    type="button"
-                    whileHover={{ scale: 1.03, y: -1 }}
-                    whileTap={{ scale: 0.92 }}
-                    transition={SPRING_POP}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      triggerHapticFeedback('light');
-                      onSelectForCommand?.(host.id);
-                    }}
-                    className="min-h-[40px] px-2.5 py-2 rounded-full liquid-control-pill text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <TerminalSquare className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                    <span className="truncate">
-                      {currentLang === 'bg' ? 'Терминал' : 'Terminal'}
-                    </span>
-                  </motion.button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectForCommand?.(host.id);
+                  }}
+                  className="motion-btn-sm min-h-[40px] px-2.5 py-2 rounded-full liquid-control-pill text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <TerminalSquare className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <span className="truncate">
+                    {currentLang === 'bg' ? 'Терминал' : 'Terminal'}
+                  </span>
+                </button>
 
-                  <motion.button
-                    type="button"
-                    whileHover={{ scale: 1.03, y: -1 }}
-                    whileTap={{ scale: 0.92 }}
-                    transition={SPRING_POP}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      triggerHapticFeedback('light');
-                      onOpenDetailsModal(host);
-                    }}
-                    className="min-h-[40px] px-2.5 py-2 rounded-full liquid-control-pill text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Info className="w-3.5 h-3.5 text-violet-400 shrink-0" />
-                    <span className="truncate">
-                      {currentLang === 'bg' ? 'Детайли' : 'Details'}
-                    </span>
-                  </motion.button>
-                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenDetailsModal(host);
+                  }}
+                  className="motion-btn-sm min-h-[40px] px-2.5 py-2 rounded-full liquid-control-pill text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Info className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                  <span className="truncate">
+                    {currentLang === 'bg' ? 'Детайли' : 'Details'}
+                  </span>
+                </button>
+              </div>
 
                 {/* 1-Tap Quick OS Actions */}
                 <div className="rounded-2xl glass-liquid-subtle p-3">
@@ -940,14 +884,11 @@ const HostCardComponent: React.FC<HostCardProps> = ({
                         const isDispatched = dispatchedAction === act.id;
                         const isWarning = act.variant === 'warning';
                         return (
-                          <motion.button
+                          <button
                             key={act.id}
                             type="button"
-                            whileHover={{ scale: 1.03 }}
-                            whileTap={{ scale: 0.94 }}
-                            transition={SPRING_POP}
                             onClick={(e) => handleQuickAction(e, act.id, act.command)}
-                            className={`min-h-[38px] px-2.5 py-1.5 rounded-xl border text-left transition flex items-center gap-2 cursor-pointer ${
+                            className={`motion-btn-sm min-h-[38px] px-2.5 py-1.5 rounded-xl border text-left transition flex items-center gap-2 cursor-pointer ${
                               isDispatched
                                 ? 'squircle-emerald preserve-white border-white/40'
                                 : isWarning
@@ -967,7 +908,7 @@ const HostCardComponent: React.FC<HostCardProps> = ({
                                   : 'Sent'
                                 : act.label}
                             </span>
-                          </motion.button>
+                          </button>
                         );
                       })}
                     </div>
@@ -1050,9 +991,8 @@ const HostCardComponent: React.FC<HostCardProps> = ({
                   </div>
                 </div>
               </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+            </div>
+        )}
       </div>
     </div>
   );

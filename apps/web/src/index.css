@@ -1613,6 +1613,112 @@ button:disabled, [role="button"]:disabled {
   }
 }
 
+/* ============================================================================
+   LIGHTWEIGHT CSS MOTION PRIMITIVES (ZERO JS ANIMATION RUNTIME)
+   ============================================================================ */
+@keyframes motion-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes motion-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes motion-modal-in {
+  from { opacity: 0; transform: translate3d(0, 20px, 0) scale(0.94); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes motion-modal-out {
+  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(0, 14px, 0) scale(0.95); }
+}
+@keyframes motion-popover-in {
+  from { opacity: 0; transform: translate3d(0, -8px, 0) scale(0.92); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes motion-popover-out {
+  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(0, -5px, 0) scale(0.95); }
+}
+@keyframes motion-sheet-in {
+  from { opacity: 0.6; transform: translate3d(0, 100%, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes motion-sheet-out {
+  from { opacity: 1; transform: translate3d(0, 0, 0); }
+  to { opacity: 0; transform: translate3d(0, 100%, 0); }
+}
+@keyframes motion-tab-in {
+  from { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.985); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes motion-pill-pop {
+  from { opacity: 0.6; transform: scale(0.92); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes motion-toast-in {
+  from { opacity: 0; transform: translate3d(0, -14px, 0) scale(0.92); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes motion-toast-out {
+  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(0, -10px, 0) scale(0.95); }
+}
+@keyframes motion-spin-pop {
+  from { opacity: 0.4; transform: rotate(-45deg) scale(0.72); }
+  to { opacity: 1; transform: rotate(0deg) scale(1); }
+}
+@keyframes topology-dash-flow {
+  from { stroke-dashoffset: 24; }
+  to { stroke-dashoffset: 0; }
+}
+
+.motion-fade-in { animation: motion-fade-in 0.16s ease-out both; }
+.motion-fade-out { animation: motion-fade-out 0.14s ease-in both; pointer-events: none; }
+.motion-modal-in { animation: motion-modal-in 0.24s var(--ease-bubbly) both; }
+.motion-modal-out { animation: motion-modal-out 0.14s ease-in both; pointer-events: none; }
+.motion-popover-in { animation: motion-popover-in 0.20s var(--ease-bubbly) both; }
+.motion-popover-out { animation: motion-popover-out 0.12s ease-in both; pointer-events: none; }
+.motion-sheet-in { animation: motion-sheet-in 0.24s var(--ease-fluid) both; }
+.motion-sheet-out { animation: motion-sheet-out 0.15s ease-in both; pointer-events: none; }
+.motion-tab-in { animation: motion-tab-in 0.22s var(--ease-fluid) both; }
+.motion-pill-pop { animation: motion-pill-pop 0.22s var(--ease-bubbly) both; }
+.motion-toast-in { animation: motion-toast-in 0.20s var(--ease-bubbly) both; }
+.motion-toast-out { animation: motion-toast-out 0.13s ease-in both; pointer-events: none; }
+.motion-spin-pop { animation: motion-spin-pop 0.22s var(--ease-bubbly) both; }
+.topology-pulse-line { animation: topology-dash-flow 1.25s linear infinite; }
+:root[data-page-hidden="true"] .topology-pulse-line { animation-play-state: paused !important; }
+
+.motion-btn,
+.motion-btn-sm,
+.motion-btn-lg {
+  transition: transform 0.22s var(--ease-bubbly), background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.22s ease, opacity 0.18s ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .motion-btn:hover:not(:disabled) { transform: translate3d(0, -1px, 0) scale(1.04); }
+  .motion-btn-sm:hover:not(:disabled) { transform: scale(1.02); }
+  .motion-btn-lg:hover:not(:disabled) { transform: translate3d(0, -1px, 0) scale(1.08); }
+}
+.motion-btn:active:not(:disabled) { transform: scale(0.92); transition-duration: 0.08s; }
+.motion-btn-sm:active:not(:disabled) { transform: scale(0.96); transition-duration: 0.08s; }
+.motion-btn-lg:active:not(:disabled) { transform: scale(0.88); transition-duration: 0.08s; }
+
+@keyframes screen-hold-ring {
+  from { stroke-dashoffset: 164; }
+  to { stroke-dashoffset: 0; }
+}
+.screen-hold-ring {
+  animation: screen-hold-ring 1s linear forwards;
+}
+
+@keyframes screen-ripple {
+  from { opacity: 0.95; transform: scale(0.4); }
+  to { opacity: 0; transform: scale(2.1); }
+}
+.screen-ripple {
+  animation: screen-ripple 0.75s ease-out forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after {
     animation-duration: 0.01ms !important;
@@ -1633,6 +1739,7 @@ button:disabled, [role="button"]:disabled {
   .beacon-pulse-emerald,
   .beacon-pulse-cyan,
   .beacon-pulse-amber,
+  .topology-pulse-line,
   .iridescent-active-rim::before {
     animation: none !important;
     will-change: auto !important;

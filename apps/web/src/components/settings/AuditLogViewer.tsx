@@ -1,5 +1,4 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import {
   ShieldCheck,
   Terminal,
@@ -21,9 +20,7 @@ import {
 } from 'lucide-react';
 import { useLogs, logStore } from '../../store/logStore';
 import { useTranslation } from '../../i18n/useTranslation';
-import { triggerHapticFeedback } from '../../services/hapticService';
 import { copyToClipboard } from '../../utils/clipboard';
-import { SPRING_JELLY, SPRING_POP } from '../../utils/springPhysics';
 
 export interface ExecutionAuditEntry {
   id: string;
@@ -272,7 +269,6 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
   }, [items, categoryFilter, searchQuery]);
 
   const handleExport = (format: 'json' | 'csv') => {
-    triggerHapticFeedback('light');
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
     if (format === 'json') {
       downloadFile(
@@ -302,7 +298,6 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
 
   const handleCopyAllFiltered = () => {
     if (filteredItems.length === 0) return;
-    triggerHapticFeedback('light');
     const summary = filteredItems
       .map(
         (item) =>
@@ -321,7 +316,6 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
   };
 
   const handleCopyEntry = (item: UnifiedAuditItem) => {
-    triggerHapticFeedback('light');
     const text = `[${item.timestamp}] [${item.sourceLabel}] [${item.target}] ${item.title}${
       item.detail ? `\n${item.detail}` : ''
     }`;
@@ -393,29 +387,20 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
         {/* Actions */}
         <div className="flex items-center gap-1.5 flex-wrap">
           {onOpenLiveConsole && (
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.04 }}
-              whileTap={{ scale: 0.92 }}
-              transition={SPRING_POP}
-              onClick={() => {
-                triggerHapticFeedback('light');
-                onOpenLiveConsole();
-              }}
-              className="h-8.5 px-3.5 rounded-full liquid-hero-btn text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              onClick={onOpenLiveConsole}
+              className="motion-btn h-8.5 px-3.5 rounded-full liquid-hero-btn text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             >
               <Terminal className="w-3.5 h-3.5" />
               <span>{isBg ? 'Жива конзола' : 'Live Console'}</span>
               <ExternalLink className="w-3 h-3 opacity-85" />
-            </motion.button>
+            </button>
           )}
 
           <button
             type="button"
-            onClick={() => {
-              triggerHapticFeedback('light');
-              void fetchDaemonAuditLogs();
-            }}
+            onClick={() => void fetchDaemonAuditLogs()}
             className="h-8.5 px-3 rounded-full liquid-control-pill text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer"
             title={isBg ? 'Обнови от PC Демона' : 'Sync PC Daemon logs'}
           >
@@ -471,7 +456,6 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
                   <button
                     type="button"
                     onClick={() => {
-                      triggerHapticFeedback('medium');
                       logStore.clearLogs();
                       setDaemonLogs([]);
                       setConfirmClear(false);
@@ -491,10 +475,7 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    triggerHapticFeedback('light');
-                    setConfirmClear(true);
-                  }}
+                  onClick={() => setConfirmClear(true)}
                   className="h-8.5 px-3 rounded-full bg-rose-500/14 dark:bg-rose-950/75 hover:bg-rose-500/22 dark:hover:bg-rose-900/80 border border-rose-500/35 text-rose-700 dark:text-rose-200 text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -510,10 +491,7 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         <button
           type="button"
-          onClick={() => {
-            triggerHapticFeedback('selection');
-            setCategoryFilter('all');
-          }}
+          onClick={() => setCategoryFilter('all')}
           className={`text-left rounded-2xl liquid-terminal-entry px-3.5 py-2.5 transition cursor-pointer ${
             categoryFilter === 'all' ? 'ring-2 ring-[var(--theme-accent)]/50' : 'hover:border-cyan-400/40'
           }`}
@@ -527,10 +505,7 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
         </button>
         <button
           type="button"
-          onClick={() => {
-            triggerHapticFeedback('selection');
-            setCategoryFilter('command');
-          }}
+          onClick={() => setCategoryFilter('command')}
           className={`text-left rounded-2xl liquid-terminal-entry px-3.5 py-2.5 border border-sky-400/25 transition cursor-pointer ${
             categoryFilter === 'command' ? 'ring-2 ring-sky-400/60' : 'hover:border-sky-400/50'
           }`}
@@ -544,10 +519,7 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
         </button>
         <button
           type="button"
-          onClick={() => {
-            triggerHapticFeedback('selection');
-            setCategoryFilter('security');
-          }}
+          onClick={() => setCategoryFilter('security')}
           className={`text-left rounded-2xl liquid-terminal-entry px-3.5 py-2.5 border border-violet-400/25 transition cursor-pointer ${
             categoryFilter === 'security' ? 'ring-2 ring-violet-400/60' : 'hover:border-violet-400/50'
           }`}
@@ -561,10 +533,7 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
         </button>
         <button
           type="button"
-          onClick={() => {
-            triggerHapticFeedback('selection');
-            setCategoryFilter('error');
-          }}
+          onClick={() => setCategoryFilter('error')}
           className={`text-left rounded-2xl liquid-terminal-entry px-3.5 py-2.5 border border-rose-400/25 transition cursor-pointer ${
             categoryFilter === 'error' ? 'ring-2 ring-rose-400/60' : 'hover:border-rose-400/50'
           }`}
@@ -595,20 +564,13 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => {
-                  triggerHapticFeedback('selection');
-                  setCategoryFilter(tab.id);
-                }}
+                onClick={() => setCategoryFilter(tab.id)}
                 className={`relative h-8 px-3 rounded-full text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                   active ? 'preserve-white' : 'ink-secondary hover:ink-primary'
                 }`}
               >
                 {active && (
-                  <motion.div
-                    layoutId="auditCategoryPill"
-                    transition={SPRING_JELLY}
-                    className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none"
-                  />
+                  <span className="absolute inset-0 rounded-full liquid-hero-btn pointer-events-none motion-pill-pop" />
                 )}
                 <span className="relative z-10">{tab.label}</span>
                 <span
@@ -700,7 +662,6 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
                     type="button"
                     onClick={() => {
                       if (!hasDetail) return;
-                      triggerHapticFeedback('light');
                       setExpandedId(isExpanded ? null : item.id);
                     }}
                     className={`flex items-start gap-2.5 min-w-0 flex-1 text-left ${
@@ -775,23 +736,15 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = React.memo(({
                   </div>
                 </div>
 
-                <AnimatePresence initial={false}>
-                  {isExpanded && hasDetail && (
-                    <motion.div
-                      initial={{ height: 0, opacity: 0 }}
-                      animate={{ height: 'auto', opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }}
-                      transition={{ duration: 0.16 }}
-                      className="overflow-hidden"
-                    >
-                      <div className="px-4 pb-3 pt-1 ml-9">
-                        <pre className="p-3 rounded-2xl glass-liquid-subtle font-mono text-[11px] ink-primary whitespace-pre-wrap break-words overflow-x-auto max-h-48 select-text">
-                          {item.detail || JSON.stringify(item.rawPayload, null, 2)}
-                        </pre>
-                      </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                {isExpanded && hasDetail && (
+                  <div className="overflow-hidden motion-fade-in">
+                    <div className="px-4 pb-3 pt-1 ml-9">
+                      <pre className="p-3 rounded-2xl glass-liquid-subtle font-mono text-[11px] ink-primary whitespace-pre-wrap break-words overflow-x-auto max-h-48 select-text">
+                        {item.detail || JSON.stringify(item.rawPayload, null, 2)}
+                      </pre>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })
