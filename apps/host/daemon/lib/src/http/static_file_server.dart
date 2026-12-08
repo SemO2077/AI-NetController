@@ -1,15 +1,43 @@
-/// Static Asset Server with automatic `.br` (Brotli) and `.gz` (Gzip)
-/// pre-compressed asset negotiation, path-traversal protection, and SPA fallback.
+/// Static Asset Server with startup pre-compressed `.br` (Brotli) / `.gz` (Gzip)
+/// asset indexing, path-traversal protection, and O(1) SPA fallback.
 library;
 
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+class _IndexedAsset {
+  const _IndexedAsset({
+    required this.rawFile,
+    required this.rawLength,
+    required this.contentType,
+    required this.isImmutableAsset,
+    this.brFile,
+    this.brLength,
+    this.gzFile,
+    this.gzLength,
+  });
+
+  final File rawFile;
+  final int rawLength;
+  final String contentType;
+  final bool isImmutableAsset;
+  final File? brFile;
+  final int? brLength;
+  final File? gzFile;
+  final int? gzLength;
+}
+
 class StaticFileServer {
-  StaticFileServer({required this.rootDir});
+  StaticFileServer({required this.rootDir}) {
+    warmIndex();
+  }
 
   final Directory rootDir;
+  String? _canonicalRoot;
+  bool _indexBuilt = false;
+  final Map<String, _IndexedAsset> _assets = <String, _IndexedAsset>{};
+  _IndexedAsset? _indexFallback;
 
   static const Map<String, String> _mimeTypes = <String, String>{
     '.html': 'text/html; charset=utf-8',
@@ -34,11 +62,105 @@ class StaticFileServer {
     '.webmanifest': 'application/manifest+json; charset=utf-8',
   };
 
+  int get indexedAssetCount => _assets.length;
+
+  /// Scans [rootDir] once at startup to cache resolved asset paths, byte
+  /// lengths, MIME types, and `.br` / `.gz` pre-compressed variants.
+  void warmIndex() {
+    _assets.clear();
+    _indexFallback = null;
+    _indexBuilt = false;
+    if (!rootDir.existsSync()) {
+      _canonicalRoot = null;
+      return;
+    }
+
+    final String root = p.canonicalize(rootDir.path);
+    _canonicalRoot = root;
+
+    final Map<String, ({File file, int length})> rawFiles =
+        <String, ({File file, int length})>{};
+    final Map<String, ({File file, int length})> brVariants =
+        <String, ({File file, int length})>{};
+    final Map<String, ({File file, int length})> gzVariants =
+        <String, ({File file, int length})>{};
+
+    for (final FileSystemEntity ent
+        in Directory(root).listSync(recursive: true, followLinks: false)) {
+      if (ent is! File) continue;
+      final String rel = p.relative(ent.path, from: root).replaceAll('\\', '/');
+      final int len = ent.lengthSync();
+      if (rel.endsWith('.br') && rel.length > 3) {
+        brVariants[rel.substring(0, rel.length - 3)] = (file: ent, length: len);
+      } else if (rel.endsWith('.gz') && rel.length > 3) {
+        gzVariants[rel.substring(0, rel.length - 3)] = (file: ent, length: len);
+      } else {
+        rawFiles[rel] = (file: ent, length: len);
+      }
+    }
+
+    for (final MapEntry<String, ({File file, int length})> e
+        in rawFiles.entries) {
+      final String rel = e.key;
+      final String ext = p.extension(rel).toLowerCase();
+      final ({File file, int length})? br = brVariants[rel];
+      final ({File file, int length})? gz = gzVariants[rel];
+      final _IndexedAsset asset = _IndexedAsset(
+        rawFile: e.value.file,
+        rawLength: e.value.length,
+        contentType: _mimeTypes[ext] ?? 'application/octet-stream',
+        isImmutableAsset: rel.startsWith('assets/'),
+        brFile: br?.file,
+        brLength: br?.length,
+        gzFile: gz?.file,
+        gzLength: gz?.length,
+      );
+      _assets[rel] = asset;
+    }
+
+    _indexFallback = _assets['index.html'];
+    _indexBuilt = true;
+  }
+
+  _IndexedAsset? _probeAndCacheMiss(String canonicalRoot, String relPath) {
+    final String candidatePath = p.canonicalize(p.join(canonicalRoot, relPath));
+    if (candidatePath != canonicalRoot &&
+        !p.isWithin(canonicalRoot, candidatePath)) {
+      return null;
+    }
+    final File target = File(candidatePath);
+    if (!target.existsSync() || FileSystemEntity.isDirectorySync(candidatePath)) {
+      return null;
+    }
+    final File brFile = File('$candidatePath.br');
+    final File gzFile = File('$candidatePath.gz');
+    final bool hasBr = brFile.existsSync();
+    final bool hasGz = gzFile.existsSync();
+    final String ext = p.extension(target.path).toLowerCase();
+    final _IndexedAsset asset = _IndexedAsset(
+      rawFile: target,
+      rawLength: target.lengthSync(),
+      contentType: _mimeTypes[ext] ?? 'application/octet-stream',
+      isImmutableAsset: relPath.startsWith('assets/'),
+      brFile: hasBr ? brFile : null,
+      brLength: hasBr ? brFile.lengthSync() : null,
+      gzFile: hasGz ? gzFile : null,
+      gzLength: hasGz ? gzFile.lengthSync() : null,
+    );
+    _assets[relPath] = asset;
+    if (relPath == 'index.html') _indexFallback = asset;
+    return asset;
+  }
+
   /// Serves a static file or SPA `index.html` fallback for [req].
   /// Returns `true` if a response was written, `false` if [rootDir] does not exist.
   Future<bool> serve(HttpRequest req) async {
-    if (!rootDir.existsSync()) return false;
-    final String canonicalRoot = p.canonicalize(rootDir.path);
+    if (!_indexBuilt) {
+      warmIndex();
+    }
+    final String? canonicalRoot = _canonicalRoot;
+    if (canonicalRoot == null) return false;
+
     final String rawPath = req.uri.path;
 
     // Decode & strip leading slashes safely
@@ -67,7 +189,8 @@ class StaticFileServer {
     }
 
     final String candidatePath = p.canonicalize(p.join(canonicalRoot, relPath));
-    if (candidatePath != canonicalRoot && !p.isWithin(canonicalRoot, candidatePath)) {
+    if (candidatePath != canonicalRoot &&
+        !p.isWithin(canonicalRoot, candidatePath)) {
       req.response
         ..statusCode = HttpStatus.forbidden
         ..write('Path traversal blocked');
@@ -75,56 +198,52 @@ class StaticFileServer {
       return true;
     }
 
-    File target = File(candidatePath);
+    _IndexedAsset? asset = _assets[relPath];
+    asset ??= _probeAndCacheMiss(canonicalRoot, relPath);
+
     bool isSpaFallback = false;
-    if (!target.existsSync() || FileSystemEntity.isDirectorySync(candidatePath)) {
-      // Only fall back to index.html for navigation routes (no file extension or .html)
-      final File indexFile = File(p.join(canonicalRoot, 'index.html'));
-      if (!indexFile.existsSync()) {
+    if (asset == null) {
+      final _IndexedAsset? idx =
+          _indexFallback ?? _probeAndCacheMiss(canonicalRoot, 'index.html');
+      if (idx == null) {
         req.response
           ..statusCode = HttpStatus.notFound
           ..write('Not Found');
         await req.response.close();
         return true;
       }
-      target = indexFile;
+      asset = idx;
       isSpaFallback = true;
     }
 
     final String acceptEncoding =
         (req.headers.value('accept-encoding') ?? '').toLowerCase();
-    File toServe = target;
+    File toServe = asset.rawFile;
+    int length = asset.rawLength;
     String? contentEncoding;
 
     // Prefer pre-compressed .br over .gz when client advertises support
-    if (_supportsEncoding(acceptEncoding, 'br')) {
-      final File brFile = File('${target.path}.br');
-      if (brFile.existsSync()) {
-        toServe = brFile;
-        contentEncoding = 'br';
-      }
+    if (asset.brFile != null && _supportsEncoding(acceptEncoding, 'br')) {
+      toServe = asset.brFile!;
+      length = asset.brLength!;
+      contentEncoding = 'br';
+    } else if (asset.gzFile != null &&
+        _supportsEncoding(acceptEncoding, 'gzip')) {
+      toServe = asset.gzFile!;
+      length = asset.gzLength!;
+      contentEncoding = 'gzip';
     }
-    if (contentEncoding == null && _supportsEncoding(acceptEncoding, 'gzip')) {
-      final File gzFile = File('${target.path}.gz');
-      if (gzFile.existsSync()) {
-        toServe = gzFile;
-        contentEncoding = 'gzip';
-      }
-    }
-
-    final String ext = p.extension(target.path).toLowerCase();
-    final String contentType = _mimeTypes[ext] ?? 'application/octet-stream';
-    final int length = toServe.lengthSync();
 
     req.response.statusCode = HttpStatus.ok;
-    req.response.headers.set('Content-Type', contentType);
+    req.response.headers.set('Content-Type', asset.contentType);
     req.response.headers.set('Content-Length', '$length');
     req.response.headers.set('Vary', 'Accept-Encoding');
     if (contentEncoding != null) {
       req.response.headers.set('Content-Encoding', contentEncoding);
     }
-    if (!isSpaFallback && relPath.startsWith('assets/')) {
-      req.response.headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    if (!isSpaFallback && asset.isImmutableAsset) {
+      req.response.headers
+          .set('Cache-Control', 'public, max-age=31536000, immutable');
     } else {
       req.response.headers.set('Cache-Control', 'no-cache');
     }
@@ -147,7 +266,10 @@ class StaticFileServer {
         // Respect explicit q=0 rejection
         for (final String param in pieces.skip(1)) {
           final String norm = param.trim().replaceAll(' ', '');
-          if (norm == 'q=0' || norm == 'q=0.0' || norm == 'q=0.00' || norm == 'q=0.000') {
+          if (norm == 'q=0' ||
+              norm == 'q=0.0' ||
+              norm == 'q=0.00' ||
+              norm == 'q=0.000') {
             return false;
           }
         }

@@ -14,26 +14,29 @@ class UpdatesScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final palette = CyberPalette.of(context);
-    final status = controller.updateStatus;
-    final daemon = controller.daemon;
-    final updateState = controller.effectiveUpdateState;
-    final lastResult = controller.lastUpdateResult;
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final palette = CyberPalette.of(context);
+        final status = controller.updateStatus;
+        final daemon = controller.daemon;
+        final updateState = controller.effectiveUpdateState;
+        final lastResult = controller.lastUpdateResult;
 
-    final currentVersion = status?.agentVersion ??
-        daemon.agentVersion ??
-        (daemon.isRunning ? 'connected (unreported)' : 'offline');
-    final latestTag = (status?.latestTag.isNotEmpty ?? false)
-        ? status!.latestTag
-        : 'Checking...';
-    final verification = status?.verification ?? const UpdateVerification();
-    final isInFlight =
-        controller.applyingUpdate || (updateState?.inFlight ?? false);
-    final canApply = !isInFlight &&
-        !verification.isInvalid &&
-        (status?.agentReachable ?? daemon.isRunning);
+        final currentVersion = status?.agentVersion ??
+            daemon.agentVersion ??
+            (daemon.isRunning ? 'connected (unreported)' : 'offline');
+        final latestTag = (status?.latestTag.isNotEmpty ?? false)
+            ? status!.latestTag
+            : 'Checking...';
+        final verification = status?.verification ?? const UpdateVerification();
+        final isInFlight =
+            controller.applyingUpdate || (updateState?.inFlight ?? false);
+        final canApply = !isInFlight &&
+            !verification.isInvalid &&
+            (status?.agentReachable ?? daemon.isRunning);
 
-    return ListView(
+        return ListView(
       padding: const EdgeInsets.all(20),
       children: <Widget>[
         if (controller.showRollbackBanner) ...<Widget>[
@@ -243,6 +246,8 @@ class UpdatesScreen extends StatelessWidget {
           ),
         ],
       ],
+    );
+      },
     );
   }
 

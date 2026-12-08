@@ -118,6 +118,16 @@ class HostWsServer {
   int _lastObservedClipSeq = -1;
   CaptureSession? _captureSession;
   bool _streamTickInFlight = false;
+  final Stopwatch _streamClock = Stopwatch()..start();
+  int _nextFrameDeadlineUs = 0;
+  int _currentStreamTargetFps = 60;
+  int _activeCapWidth = 0;
+  int _activeCapHeight = 0;
+  int _activeCapFps = 0;
+  int _activeCapCodec = VideoCodec.h264;
+  int _activeCapBitrateBps = 0;
+  int _lastBitrateUpdateMs = 0;
+  final List<ClientSession> _readyScratch = <ClientSession>[];
 
   bool _running = false;
   bool _tlsActive = false;
@@ -3343,51 +3353,126 @@ class HostWsServer {
 
   void _startStreamLoop() {
     _streamTimer?.cancel();
-    _streamTimer = Timer.periodic(
-      const Duration(milliseconds: 16),
-      (_) => unawaited(_streamTick()),
+    _nextFrameDeadlineUs = _streamClock.elapsedMicroseconds;
+    _scheduleNextStreamTick(0);
+  }
+
+  void _scheduleNextStreamTick(int delayUs) {
+    if (!_running) return;
+    _streamTimer?.cancel();
+    _streamTimer = Timer(
+      delayUs <= 0 ? Duration.zero : Duration(microseconds: delayUs),
+      () => unawaited(_streamTick()),
     );
   }
 
   Future<void> _streamTick() async {
-    if (!_running || _streamTickInFlight || config['paused'] == true) return;
-    final List<ClientSession> ready = authenticatedSessions
-        .where((ClientSession s) =>
-            !s.streamPaused &&
-            (!_isAeadRequired() || s.isVaultEstablished) &&
-            (s.vault == null || s.isVaultEstablished))
-        .toList();
-    if (ready.isEmpty) {
+    if (!_running || _streamTickInFlight) return;
+    if (config['paused'] == true || _sessions.isEmpty) {
       _captureFps = 0.0;
+      _nextFrameDeadlineUs = _streamClock.elapsedMicroseconds;
+      _scheduleNextStreamTick(50000);
+      return;
+    }
+
+    _readyScratch.clear();
+    final bool aeadReq = _isAeadRequired();
+    for (final ClientSession s in _sessions.values) {
+      if (s.authenticated &&
+          !s.streamPaused &&
+          (!aeadReq || s.isVaultEstablished) &&
+          (s.vault == null || s.isVaultEstablished)) {
+        _readyScratch.add(s);
+      }
+    }
+    if (_readyScratch.isEmpty) {
+      _captureFps = 0.0;
+      _nextFrameDeadlineUs = _streamClock.elapsedMicroseconds;
+      _scheduleNextStreamTick(50000);
       return;
     }
 
     _streamTickInFlight = true;
+    int nextIntervalUs = 1000000 ~/ _currentStreamTargetFps.clamp(5, 120);
     try {
       final EffectiveStreamTarget target = abrManager.computeEffectiveTarget(
-        ready.map((ClientSession s) => s.id),
+        _readyScratch.map((ClientSession s) => s.id),
         h264Available: _h264Available,
         hevcAvailable: _hevcAvailable,
       );
-      if (target.activeClientCount == 0) return;
+      if (target.activeClientCount == 0) {
+        _scheduleNextStreamTick(50000);
+        return;
+      }
 
-      _captureSession ??= _createCaptureSessionSafe(target);
+      _currentStreamTargetFps = target.fps.clamp(5, 120);
+      nextIntervalUs = 1000000 ~/ _currentStreamTargetFps;
+      final int captureTimeoutMs = (1000 ~/ _currentStreamTargetFps).clamp(4, 24);
+
+      final int wantCodec = target.codecId == FrameCodec.hevcAnnexB
+          ? VideoCodec.hevc
+          : VideoCodec.h264;
+
+      if (_captureSession == null || _captureSession!.isDestroyed) {
+        _captureSession = _createCaptureSessionSafe(target);
+      } else if (_activeCapCodec != wantCodec ||
+          _activeCapWidth != target.width ||
+          _activeCapHeight != target.height ||
+          _activeCapFps != target.fps) {
+        try {
+          _captureSession!.reconfigure(CaptureConfig(
+            monitorIndex: _activeMonitorIndex - 1,
+            targetWidth: target.width,
+            targetHeight: target.height,
+            fps: target.fps,
+            bitrateBps: target.h264BitrateBps,
+            codec: wantCodec,
+          ));
+          _activeCapWidth = target.width;
+          _activeCapHeight = target.height;
+          _activeCapFps = target.fps;
+          _activeCapCodec = wantCodec;
+          _activeCapBitrateBps = target.h264BitrateBps;
+          _lastBitrateUpdateMs = DateTime.now().millisecondsSinceEpoch;
+          for (final ClientSession s in _readyScratch) {
+            s.needsKeyframe = true;
+          }
+        } catch (_) {}
+      } else if (_activeCapBitrateBps > 0) {
+        final int diff = (target.h264BitrateBps - _activeCapBitrateBps).abs();
+        final int nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (diff * 10 >= _activeCapBitrateBps &&
+            (nowMs - _lastBitrateUpdateMs) >= 400) {
+          try {
+            _captureSession!.setBitrate(target.h264BitrateBps);
+            _activeCapBitrateBps = target.h264BitrateBps;
+            _lastBitrateUpdateMs = nowMs;
+          } catch (_) {}
+        }
+      }
+
       final CaptureSession? cap = _captureSession;
       if (cap == null) return;
 
-      final bool anyNeedKey = ready.any((ClientSession s) => s.needsKeyframe);
+      bool anyNeedKey = false;
+      for (final ClientSession s in _readyScratch) {
+        if (s.needsKeyframe) {
+          anyNeedKey = true;
+          break;
+        }
+      }
       if (anyNeedKey) {
         try {
           cap.requestKeyframe();
         } catch (_) {}
       }
 
-      Uint8List? framePayload;
-      int extraFlags = 0;
+      FrameEnvelope? envelope;
+      Uint8List? rawPayload;
 
       if (target.codecId == FrameCodec.h264AnnexB ||
           target.codecId == FrameCodec.hevcAnnexB) {
-        final EncodedPacket? pkt = await cap.encodeNext(timeoutMs: 30);
+        final EncodedPacket? pkt = await cap.encodeNext(timeoutMs: captureTimeoutMs);
         if (pkt != null && pkt.data.isNotEmpty) {
           _activeCodecId = pkt.codec == VideoCodec.hevc
               ? FrameCodec.hevcAnnexB
@@ -3395,23 +3480,22 @@ class HostWsServer {
           if (pkt.backendName.isNotEmpty) _hwEncoderName = pkt.backendName;
           final int frameFlags = pkt.isKeyframe ? FrameFlags.keyframe : 0;
           if (target.useFrameEnvelope) {
-            framePayload = packFrameEnvelope(
+            envelope = FrameEnvelope(
               codecId: _activeCodecId,
               frameFlags: frameFlags,
               width: pkt.width,
               height: pkt.height,
               captureTsUs: pkt.timestampUs,
-              payload: pkt.data,
               quality: target.quality,
             );
-            extraFlags = ProtocolFlags.frameMeta;
-          } else {
-            framePayload = pkt.data;
           }
+          rawPayload = pkt.data;
         }
       } else {
-        final DirtyJpeg? dj =
-            await cap.dirtyJpeg(timeoutMs: 30, quality: target.quality);
+        final DirtyJpeg? dj = await cap.dirtyJpeg(
+          timeoutMs: captureTimeoutMs,
+          quality: target.quality,
+        );
         if (dj != null && dj.jpeg.isNotEmpty) {
           _activeCodecId = FrameCodec.jpeg;
           if (target.useFrameEnvelope) {
@@ -3420,27 +3504,23 @@ class HostWsServer {
                 : (target.useDirtyRects && dj.rects.isNotEmpty
                     ? FrameFlags.dirtyRects
                     : FrameFlags.keyframe);
-            framePayload = packFrameEnvelope(
+            envelope = FrameEnvelope(
               codecId: FrameCodec.jpeg,
               frameFlags: frameFlags,
               width: dj.frameWidth,
               height: dj.frameHeight,
               captureTsUs: dj.timestampUs,
-              payload: dj.jpeg,
-              rectCount:
-                  (frameFlags & FrameFlags.dirtyRects) != 0 ? 1 : 0,
+              rectCount: (frameFlags & FrameFlags.dirtyRects) != 0 ? 1 : 0,
               quality: target.quality,
             );
-            extraFlags = ProtocolFlags.frameMeta;
-          } else {
-            framePayload = dj.jpeg;
           }
+          rawPayload = dj.jpeg;
         }
       }
 
-      if (framePayload == null) return;
+      if (rawPayload == null) return;
 
-      for (final ClientSession s in ready) {
+      for (final ClientSession s in _readyScratch) {
         final ClientCongestionController ctrl = abrManager.getController(s.id);
         final ClientStreamProfile prof = abrManager.getProfile(s.id);
         if (prof.ackCapable && !ctrl.canSendFrame()) {
@@ -3448,15 +3528,14 @@ class HostWsServer {
         }
         s.needsKeyframe = false;
         s.explicitSyncRequested = false;
-        final int sentSeq = await s
-            .sendPacket(
-              BinaryOpcode.frame,
-              framePayload,
-              extraFlags: extraFlags,
-            )
+        final int t0Us = _streamClock.elapsedMicroseconds;
+        final int sentSeq = await (envelope != null
+                ? s.sendFrameEnvelope(envelope, rawPayload)
+                : s.sendPacket(BinaryOpcode.frame, rawPayload))
             .catchError((_) => 0);
+        final double sendDtMs = (_streamClock.elapsedMicroseconds - t0Us) / 1000.0;
         if (sentSeq > 0) {
-          ctrl.onFrameDispatched(sentSeq);
+          ctrl.onFrameDispatched(sentSeq, sendDtMs: sendDtMs);
         }
       }
 
@@ -3479,21 +3558,37 @@ class HostWsServer {
       // Keep stream loop resilient
     } finally {
       _streamTickInFlight = false;
+      if (_running && _readyScratch.isNotEmpty) {
+        final int nowUs = _streamClock.elapsedMicroseconds;
+        _nextFrameDeadlineUs += nextIntervalUs;
+        if (_nextFrameDeadlineUs < nowUs - nextIntervalUs) {
+          _nextFrameDeadlineUs = nowUs;
+        }
+        _scheduleNextStreamTick(_nextFrameDeadlineUs - nowUs);
+      }
     }
   }
 
   CaptureSession? _createCaptureSessionSafe(EffectiveStreamTarget target) {
     try {
-      return nativeApi.createCapture(CaptureConfig(
+      final int codec = target.codecId == FrameCodec.hevcAnnexB
+          ? VideoCodec.hevc
+          : VideoCodec.h264;
+      final CaptureSession cap = nativeApi.createCapture(CaptureConfig(
         monitorIndex: _activeMonitorIndex - 1,
         targetWidth: target.width,
         targetHeight: target.height,
         fps: target.fps,
         bitrateBps: target.h264BitrateBps,
-        codec: target.codecId == FrameCodec.hevcAnnexB
-            ? VideoCodec.hevc
-            : VideoCodec.h264,
+        codec: codec,
       ));
+      _activeCapWidth = target.width;
+      _activeCapHeight = target.height;
+      _activeCapFps = target.fps;
+      _activeCapCodec = codec;
+      _activeCapBitrateBps = target.h264BitrateBps;
+      _lastBitrateUpdateMs = DateTime.now().millisecondsSinceEpoch;
+      return cap;
     } catch (_) {
       return null;
     }
@@ -3560,7 +3655,7 @@ class HostWsServer {
   }
 
   Future<void> _broadcastTelemetry() async {
-    if (!_running) return;
+    if (!_running || _sessions.isEmpty) return;
     final List<ClientSession> targets = authenticatedSessions
         .where((ClientSession s) => !_isAeadRequired() || s.isVaultEstablished)
         .toList();

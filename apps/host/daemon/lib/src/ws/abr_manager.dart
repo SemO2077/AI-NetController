@@ -170,6 +170,9 @@ class ClientCongestionController {
     if (_congestionStreak >= 2 || ewmaAckRttMs > 55.0 || lastQueueDepth >= 3) {
       return 2;
     }
+    if (fps >= 90 && ewmaAckRttMs <= 35.0 && ewmaDecodeMs <= 10.0) {
+      return 6;
+    }
     if (fps >= 45 && ewmaAckRttMs <= 28.0 && ewmaDecodeMs <= 16.0) {
       return 4;
     }
@@ -199,8 +202,7 @@ class ClientCongestionController {
     if (seq > lastSentSeq) lastSentSeq = seq;
     _sentTsBySeq[seq] = now;
     if (_sentTsBySeq.length > 32) {
-      final int oldest = _sentTsBySeq.keys.reduce((int a, int b) => a < b ? a : b);
-      _sentTsBySeq.remove(oldest);
+      _sentTsBySeq.remove(_sentTsBySeq.keys.first);
     }
     lastFrameSentTs = now;
     unackedCount++;
@@ -362,6 +364,7 @@ class StreamAbrManager {
       <String, ClientStreamProfile>{};
   final Map<String, ClientCongestionController> _controllers =
       <String, ClientCongestionController>{};
+  final List<ClientStreamProfile> _liveScratch = <ClientStreamProfile>[];
 
   ClientStreamProfile registerClient(String clientId) {
     return _profiles.putIfAbsent(clientId, () {
@@ -410,14 +413,14 @@ class StreamAbrManager {
     bool hevcAvailable = false,
     bool isSettling = false,
   }) {
-    final List<ClientStreamProfile> live = <ClientStreamProfile>[];
+    _liveScratch.clear();
     for (final String cid in readyClientIds) {
       final ClientStreamProfile p = registerClient(cid);
       if (p.streamEnabled && !p.isSnapshotOnly) {
-        live.add(p);
+        _liveScratch.add(p);
       }
     }
-    if (live.isEmpty) {
+    if (_liveScratch.isEmpty) {
       return EffectiveStreamTarget(
         width: defaultWidth,
         height: defaultHeight,
@@ -432,45 +435,45 @@ class StreamAbrManager {
       );
     }
 
-    int reqW = live.first.targetWidth;
-    int reqH = live.first.targetHeight;
-    int reqFps = live.first.targetFps;
-    for (final ClientStreamProfile p in live.skip(1)) {
+    final ClientStreamProfile first = _liveScratch.first;
+    final ClientCongestionController firstCtrl = _controllers[first.clientId]!;
+    int reqW = first.targetWidth;
+    int reqH = first.targetHeight;
+    int reqFps = first.targetFps;
+    double effScale = firstCtrl.effectiveScale;
+    int effQ = firstCtrl.effectiveQuality;
+    int maxCtrlFps = firstCtrl.effectiveFps;
+    bool useEnvelope = first.frameEnvelope;
+    bool useDirtyRects = first.dirtyRects;
+    bool abrAllows444 = firstCtrl.allowChroma444;
+    bool anyForced420 = first.chroma == '420';
+    bool anySharp = first.chroma == '444' || first.qualityMode == 'sharp';
+    bool blockVideoForSharp = first.qualityMode == 'sharp' && first.chroma == '444';
+
+    for (int i = 1; i < _liveScratch.length; i++) {
+      final ClientStreamProfile p = _liveScratch[i];
+      final ClientCongestionController c = _controllers[p.clientId]!;
       if (p.targetWidth > reqW) reqW = p.targetWidth;
       if (p.targetHeight > reqH) reqH = p.targetHeight;
       if (p.targetFps > reqFps) reqFps = p.targetFps;
+      if (c.effectiveScale > effScale) effScale = c.effectiveScale;
+      if (c.effectiveQuality > effQ) effQ = c.effectiveQuality;
+      if (c.effectiveFps > maxCtrlFps) maxCtrlFps = c.effectiveFps;
+      if (!p.frameEnvelope) useEnvelope = false;
+      if (!p.dirtyRects) useDirtyRects = false;
+      if (!c.allowChroma444) abrAllows444 = false;
+      if (p.chroma == '420') anyForced420 = true;
+      if (p.chroma == '444' || p.qualityMode == 'sharp') anySharp = true;
+      if (p.qualityMode == 'sharp' && p.chroma == '444') blockVideoForSharp = true;
     }
+    useDirtyRects = useEnvelope && useDirtyRects;
 
-    final List<double> scales =
-        live.map((ClientStreamProfile p) => _controllers[p.clientId]!.effectiveScale).toList();
-    final double effScale = scales.length == 1
-        ? scales.first
-        : scales.reduce((double a, double b) => a > b ? a : b);
     final int effW = ((reqW * effScale).round() & ~1)
         .clamp(kMinViewportWidth, kMaxViewportWidth);
     final int effH = ((reqH * effScale).round() & ~1)
         .clamp(kMinViewportHeight, kMaxViewportHeight);
-
-    final List<int> qs =
-        live.map((ClientStreamProfile p) => _controllers[p.clientId]!.effectiveQuality).toList();
-    final int effQ =
-        qs.length == 1 ? qs.first : qs.reduce((int a, int b) => a > b ? a : b);
-
-    final List<int> fpsList =
-        live.map((ClientStreamProfile p) => _controllers[p.clientId]!.effectiveFps).toList();
-    final int maxCtrlFps = fpsList.reduce((int a, int b) => a > b ? a : b);
     final int effFps = reqFps < maxCtrlFps ? reqFps : maxCtrlFps;
 
-    final bool useEnvelope = live.every((ClientStreamProfile p) => p.frameEnvelope);
-    final bool useDirtyRects =
-        useEnvelope && live.every((ClientStreamProfile p) => p.dirtyRects);
-
-    final bool abrAllows444 =
-        live.every((ClientStreamProfile p) => _controllers[p.clientId]!.allowChroma444);
-    final bool anyForced420 =
-        live.any((ClientStreamProfile p) => p.chroma == '420');
-    final bool anySharp = live.any(
-        (ClientStreamProfile p) => p.chroma == '444' || p.qualityMode == 'sharp');
     final bool chroma444 = anyForced420
         ? false
         : anySharp
@@ -479,23 +482,35 @@ class StreamAbrManager {
 
     int codecId = FrameCodec.jpeg;
     if (useEnvelope) {
-      Set<String> common = live.first.codecs.toSet();
-      for (final ClientStreamProfile p in live.skip(1)) {
-        common = common.intersection(p.codecs.toSet());
-      }
-      final bool allowVideo = !live.any(
-          (ClientStreamProfile p) => p.qualityMode == 'sharp' && p.chroma == '444');
-      if (hevcAvailable && common.contains('hevc') && allowVideo && !isSettling) {
-        codecId = FrameCodec.hevcAnnexB;
-      } else if (h264Available &&
-          common.contains('h264') &&
-          allowVideo &&
-          !isSettling) {
-        codecId = FrameCodec.h264AnnexB;
-      } else if (common.contains('jpeg')) {
-        codecId = FrameCodec.jpeg;
-      } else if (common.isNotEmpty) {
-        codecId = FrameCodec.idOf(common.first) ?? FrameCodec.jpeg;
+      final bool allowVideo = !blockVideoForSharp;
+      if (_liveScratch.length == 1) {
+        final List<String> cList = first.codecs;
+        if (hevcAvailable && allowVideo && !isSettling && cList.contains('hevc')) {
+          codecId = FrameCodec.hevcAnnexB;
+        } else if (h264Available && allowVideo && !isSettling && cList.contains('h264')) {
+          codecId = FrameCodec.h264AnnexB;
+        } else if (cList.contains('jpeg')) {
+          codecId = FrameCodec.jpeg;
+        } else if (cList.isNotEmpty) {
+          codecId = FrameCodec.idOf(cList.first) ?? FrameCodec.jpeg;
+        }
+      } else {
+        Set<String> common = first.codecs.toSet();
+        for (int i = 1; i < _liveScratch.length; i++) {
+          common = common.intersection(_liveScratch[i].codecs.toSet());
+        }
+        if (hevcAvailable && common.contains('hevc') && allowVideo && !isSettling) {
+          codecId = FrameCodec.hevcAnnexB;
+        } else if (h264Available &&
+            common.contains('h264') &&
+            allowVideo &&
+            !isSettling) {
+          codecId = FrameCodec.h264AnnexB;
+        } else if (common.contains('jpeg')) {
+          codecId = FrameCodec.jpeg;
+        } else if (common.isNotEmpty) {
+          codecId = FrameCodec.idOf(common.first) ?? FrameCodec.jpeg;
+        }
       }
     }
 
@@ -512,7 +527,7 @@ class StreamAbrManager {
       codecId: codecId,
       useFrameEnvelope: useEnvelope,
       useDirtyRects: useDirtyRects,
-      activeClientCount: live.length,
+      activeClientCount: _liveScratch.length,
       h264BitrateBps: baseBps,
     );
   }

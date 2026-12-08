@@ -39,15 +39,17 @@ class AiHubService {
     required this.nativeApi,
     required this.memoryStore,
     AiProviderClient? providerClient,
-  }) : providerClient = providerClient ?? AiProviderClient() {
-    _loadState();
-  }
+  }) : _providerClientOverride = providerClient;
 
   final Directory appDataDir;
   final NativeApi nativeApi;
   final HostMemoryStore memoryStore;
-  final AiProviderClient providerClient;
+  final AiProviderClient? _providerClientOverride;
+  AiProviderClient? _providerClient;
+  AiProviderClient get providerClient =>
+      _providerClient ??= (_providerClientOverride ?? AiProviderClient());
 
+  bool _loaded = false;
   final Map<AiProviderId, _ProviderConfig> _providers =
       <AiProviderId, _ProviderConfig>{};
   final List<AiModelOption> _customModels = <AiModelOption>[];
@@ -55,6 +57,12 @@ class AiHubService {
   final List<Map<String, dynamic>> _routines = <Map<String, dynamic>>[];
 
   File get _stateFile => File(p.join(appDataDir.path, 'ai_hub_state.json'));
+
+  void _ensureLoaded() {
+    if (_loaded) return;
+    _loaded = true;
+    _loadState();
+  }
 
   void _loadState() {
     // Seed from environment variables
@@ -156,6 +164,7 @@ class AiHubService {
   }
 
   List<Map<String, dynamic>> getPublicProviders() {
+    _ensureLoaded();
     return kDefaultAiProviders.map((AiProviderDescriptor desc) {
       final _ProviderConfig? cfg = _providers[desc.id];
       final bool hasKey = desc.id.isSelfHosted ||
@@ -175,6 +184,7 @@ class AiHubService {
   }
 
   List<Map<String, dynamic>> getAllModelsPublic() {
+    _ensureLoaded();
     final List<AiModelOption> all = <AiModelOption>[
       ...kDefaultBuiltinModels,
       ..._customModels,
@@ -194,6 +204,7 @@ class AiHubService {
   }
 
   AiModelOption resolveModel(String? modelId) {
+    _ensureLoaded();
     final String clean = (modelId ?? '').trim();
     for (final AiModelOption m in <AiModelOption>[
       ..._customModels,
@@ -204,11 +215,15 @@ class AiHubService {
     return kDefaultBuiltinModels.first;
   }
 
-  String getApiKeyForProvider(AiProviderId id) =>
-      _providers[id]?.apiKey.trim() ?? '';
+  String getApiKeyForProvider(AiProviderId id) {
+    _ensureLoaded();
+    return _providers[id]?.apiKey.trim() ?? '';
+  }
 
-  String? getEndpointForProvider(AiProviderId id) =>
-      _providers[id]?.endpointUrl;
+  String? getEndpointForProvider(AiProviderId id) {
+    _ensureLoaded();
+    return _providers[id]?.endpointUrl;
+  }
 
   Future<({bool ok, String? error})> updateProviderConfig(
     String providerKey, {
@@ -217,6 +232,7 @@ class AiHubService {
     String? endpointUrl,
     bool? enabled,
   }) async {
+    _ensureLoaded();
     final AiProviderId pid = AiProviderIdExt.fromKey(providerKey);
     if (endpointUrl != null && endpointUrl.trim().isNotEmpty) {
       final UrlValidationResult check = await validateExternalHttpUrl(
@@ -253,6 +269,7 @@ class AiHubService {
     String? endpointUrl,
     String? apiKey,
   }) async {
+    _ensureLoaded();
     final String cleanId = id.trim();
     final String cleanName = name.trim();
     if (cleanId.isEmpty || cleanName.isEmpty) {
@@ -288,6 +305,7 @@ class AiHubService {
   }
 
   ({bool ok, String? error}) deleteCustomModel(String id) {
+    _ensureLoaded();
     final int before = _customModels.length;
     _customModels.removeWhere((AiModelOption m) => m.id == id);
     if (_customModels.length == before) {
@@ -297,8 +315,10 @@ class AiHubService {
     return (ok: true, error: null);
   }
 
-  List<Map<String, dynamic>> getGroups() =>
-      List<Map<String, dynamic>>.unmodifiable(_groups);
+  List<Map<String, dynamic>> getGroups() {
+    _ensureLoaded();
+    return List<Map<String, dynamic>>.unmodifiable(_groups);
+  }
 
   List<Map<String, dynamic>> saveGroup({
     String? id,
@@ -306,6 +326,7 @@ class AiHubService {
     required List<dynamic> hostIds,
     String? color,
   }) {
+    _ensureLoaded();
     final String gid = (id != null && id.trim().isNotEmpty)
         ? id.trim()
         : 'grp-${Random.secure().nextInt(0xFFFFFF).toRadixString(16)}';
@@ -322,13 +343,16 @@ class AiHubService {
   }
 
   List<Map<String, dynamic>> deleteGroup(String id) {
+    _ensureLoaded();
     _groups.removeWhere((Map<String, dynamic> g) => g['id'] == id);
     _saveState();
     return getGroups();
   }
 
-  List<Map<String, dynamic>> getRoutines() =>
-      List<Map<String, dynamic>>.unmodifiable(_routines);
+  List<Map<String, dynamic>> getRoutines() {
+    _ensureLoaded();
+    return List<Map<String, dynamic>>.unmodifiable(_routines);
+  }
 
   List<Map<String, dynamic>> saveRoutine({
     String? id,
@@ -340,6 +364,7 @@ class AiHubService {
     String? targetGroupId,
     String? icon,
   }) {
+    _ensureLoaded();
     final String rid = (id != null && id.trim().isNotEmpty)
         ? id.trim()
         : 'rtn-${Random.secure().nextInt(0xFFFFFF).toRadixString(16)}';
@@ -361,6 +386,7 @@ class AiHubService {
   }
 
   List<Map<String, dynamic>> deleteRoutine(String id) {
+    _ensureLoaded();
     _routines.removeWhere((Map<String, dynamic> r) => r['id'] == id);
     _saveState();
     return getRoutines();

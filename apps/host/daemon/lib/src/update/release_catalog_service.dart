@@ -72,15 +72,8 @@ class ReleaseCatalogService {
     this.enableRemoteFetch = true,
     http.Client? apiClient,
     UpdateTransport? updateTransport,
-  })  : _apiClient = apiClient ?? http.Client(),
-        _fetcher = MultiMirrorReleaseFetcher(
-          transport: updateTransport ??
-              DefaultHttpUpdateTransport(
-                client: apiClient,
-                timeout: remoteTimeout,
-              ),
-          publicKeyB64: selfUpdater.publicKeyB64,
-        );
+  })  : _apiClientOverride = apiClient,
+        _updateTransportOverride = updateTransport;
 
   final SelfUpdater selfUpdater;
   final Directory? repoRootDir;
@@ -91,8 +84,20 @@ class ReleaseCatalogService {
   final Duration cacheTtl;
   final Duration remoteTimeout;
   final bool enableRemoteFetch;
-  final http.Client _apiClient;
-  final MultiMirrorReleaseFetcher _fetcher;
+  final http.Client? _apiClientOverride;
+  final UpdateTransport? _updateTransportOverride;
+  http.Client? _lazyApiClient;
+  MultiMirrorReleaseFetcher? _lazyFetcher;
+
+  http.Client get _apiClient => _lazyApiClient ??= (_apiClientOverride ?? http.Client());
+  MultiMirrorReleaseFetcher get _fetcher => _lazyFetcher ??= MultiMirrorReleaseFetcher(
+        transport: _updateTransportOverride ??
+            DefaultHttpUpdateTransport(
+              client: _apiClient,
+              timeout: remoteTimeout,
+            ),
+        publicKeyB64: selfUpdater.publicKeyB64,
+      );
 
   String? _githubEtag;
   List<Map<String, dynamic>>? _githubRawReleases;

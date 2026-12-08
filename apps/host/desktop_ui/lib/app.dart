@@ -26,8 +26,8 @@ class HostControlApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: controller,
+    return ListenableBuilder(
+      listenable: controller.themeRevision,
       builder: (context, _) {
         final palette = controller.palette;
         return MaterialApp(
@@ -158,15 +158,13 @@ class _HostShellScreenState extends State<HostShellScreen> {
   Widget build(BuildContext context) {
     final controller = widget.controller;
     final palette = CyberPalette.of(context);
-    final pendingCount = controller.pendingApprovals.length;
-    final hasUpdate = controller.updateStatus?.updateAvailable ?? false;
 
     final screens = <Widget>[
-      TelemetryScreen(controller: controller),
-      PairingScreen(controller: controller),
-      SecurityScreen(controller: controller),
-      UpdatesScreen(controller: controller),
-      SettingsScreen(controller: controller),
+      RepaintBoundary(child: TelemetryScreen(controller: controller)),
+      RepaintBoundary(child: PairingScreen(controller: controller)),
+      RepaintBoundary(child: SecurityScreen(controller: controller)),
+      RepaintBoundary(child: UpdatesScreen(controller: controller)),
+      RepaintBoundary(child: SettingsScreen(controller: controller)),
     ];
 
     return Scaffold(
@@ -174,32 +172,50 @@ class _HostShellScreenState extends State<HostShellScreen> {
         decoration: BoxDecoration(gradient: palette.backgroundGradient),
         child: Row(
           children: <Widget>[
-            _NavRailPanel(
-              selectedIndex: _selectedIndex,
-              pendingHitlCount: pendingCount,
-              hasUpdateBadge: hasUpdate || controller.showRollbackBanner,
-              connected: controller.connected,
-              onSelect: (index) => setState(() => _selectedIndex = index),
+            ListenableBuilder(
+              listenable: controller,
+              builder: (context, _) => RepaintBoundary(
+                child: _NavRailPanel(
+                  selectedIndex: _selectedIndex,
+                  pendingHitlCount: controller.pendingApprovals.length,
+                  hasUpdateBadge:
+                      (controller.updateStatus?.updateAvailable ?? false) ||
+                          controller.showRollbackBanner,
+                  connected: controller.connected,
+                  onSelect: (index) => setState(() => _selectedIndex = index),
+                ),
+              ),
             ),
             VerticalDivider(width: 1, thickness: 1, color: palette.dividerColor),
             Expanded(
               child: Column(
                 children: <Widget>[
-                  _TopControlBar(
-                    controller: controller,
-                    screenTitle: const <String>[
-                      'Live Telemetry',
-                      'QR Pairing',
-                      'Security & HITL',
-                      'Updates',
-                      'Settings',
-                    ][_selectedIndex],
-                  ),
-                  if (controller.connectionError != null)
-                    _ConnectionErrorStrip(
-                      message: controller.connectionError!,
-                      onRetry: () => unawaited(controller.refreshAll()),
+                  ListenableBuilder(
+                    listenable: controller,
+                    builder: (context, _) => RepaintBoundary(
+                      child: _TopControlBar(
+                        controller: controller,
+                        screenTitle: const <String>[
+                          'Live Telemetry',
+                          'QR Pairing',
+                          'Security & HITL',
+                          'Updates',
+                          'Settings',
+                        ][_selectedIndex],
+                      ),
                     ),
+                  ),
+                  ListenableBuilder(
+                    listenable: controller,
+                    builder: (context, _) {
+                      final err = controller.connectionError;
+                      if (err == null) return const SizedBox.shrink();
+                      return _ConnectionErrorStrip(
+                        message: err,
+                        onRetry: () => unawaited(controller.refreshAll()),
+                      );
+                    },
+                  ),
                   Expanded(
                     child: IndexedStack(
                       index: _selectedIndex,

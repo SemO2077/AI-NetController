@@ -4,20 +4,25 @@ library;
 import 'dart:ffi';
 import 'dart:typed_data';
 
-import 'package:ainet_core/crypto.dart' show AeadBackend;
+import 'package:ainet_core/crypto.dart' show ScatterAeadBackend;
 import 'package:ffi/ffi.dart';
 
 import '../native/native_api.dart';
 import 'ainet_native_bindings.dart';
 
 /// Wires `ainet_chacha20_poly1305_encrypt` / `_decrypt` + `ainet_zero_memory`
-/// as an [AeadBackend] for `ainet_core`'s `CryptoVaultSession`.
+/// as a [ScatterAeadBackend] for `ainet_core`'s `CryptoVaultSession`.
 ///
-/// Reuses native heap buffers across calls to avoid per-packet malloc/free churn
-/// during 60fps video streaming, scrubbing key/data buffers with `ainet_zero_memory`
-/// on [dispose].
-class NativeAeadBackend implements AeadBackend {
-  NativeAeadBackend(this._bindings);
+/// Uses a single shared native scratch buffer (`_ioBuf`) for in-place SIMD
+/// encryption/decryption and caches native `Uint8List` views across calls to
+/// eliminate per-frame native heap churn and `ExternalTypedData` wrapper
+/// allocations on 60/120fps `OP_FRAME` TX.
+class NativeAeadBackend implements ScatterAeadBackend {
+  NativeAeadBackend(this._bindings) {
+    _keyView = _keyBuf.asTypedList(32);
+    _nonceView = _nonceBuf.asTypedList(12);
+    _tagView = _tagBuf.asTypedList(16);
+  }
 
   final AinetNativeBindings _bindings;
   bool _disposed = false;
@@ -26,14 +31,17 @@ class NativeAeadBackend implements AeadBackend {
   Pointer<Uint8> _nonceBuf = calloc<Uint8>(12);
   Pointer<Uint8> _tagBuf = calloc<Uint8>(16);
 
+  late Uint8List _keyView;
+  late Uint8List _nonceView;
+  late Uint8List _tagView;
+
   Pointer<Uint8> _aadBuf = nullptr;
   int _aadCap = 0;
+  Uint8List? _aadView;
 
-  Pointer<Uint8> _inBuf = nullptr;
-  int _inCap = 0;
-
-  Pointer<Uint8> _outBuf = nullptr;
-  int _outCap = 0;
+  Pointer<Uint8> _ioBuf = nullptr;
+  int _ioCap = 0;
+  Uint8List? _ioView;
 
   @override
   String get backendName => 'ainet_native_simd_chacha20_poly1305';
@@ -46,22 +54,16 @@ class NativeAeadBackend implements AeadBackend {
       }
       _aadCap = aadLen < 64 ? 64 : aadLen;
       _aadBuf = calloc<Uint8>(_aadCap);
+      _aadView = _aadBuf.asTypedList(_aadCap);
     }
-    if (dataLen > _inCap) {
-      if (_inBuf != nullptr) {
-        _bindings.zeroMemory(_inBuf.cast<Void>(), _inCap);
-        calloc.free(_inBuf);
+    if (dataLen > _ioCap) {
+      if (_ioBuf != nullptr) {
+        _bindings.zeroMemory(_ioBuf.cast<Void>(), _ioCap);
+        calloc.free(_ioBuf);
       }
-      _inCap = dataLen < 4096 ? 4096 : dataLen;
-      _inBuf = calloc<Uint8>(_inCap);
-    }
-    if (dataLen > _outCap) {
-      if (_outBuf != nullptr) {
-        _bindings.zeroMemory(_outBuf.cast<Void>(), _outCap);
-        calloc.free(_outBuf);
-      }
-      _outCap = dataLen < 4096 ? 4096 : dataLen;
-      _outBuf = calloc<Uint8>(_outCap);
+      _ioCap = dataLen < 4096 ? 4096 : dataLen;
+      _ioBuf = calloc<Uint8>(_ioCap);
+      _ioView = _ioBuf.asTypedList(_ioCap);
     }
   }
 
@@ -89,13 +91,13 @@ class NativeAeadBackend implements AeadBackend {
     final int aadLen = aad?.length ?? 0;
     _ensureCapacity(aadLen, ptLen);
 
-    _keyBuf.asTypedList(32).setAll(0, key);
-    _nonceBuf.asTypedList(12).setAll(0, nonce);
+    _keyView.setRange(0, 32, key);
+    _nonceView.setRange(0, 12, nonce);
     if (aadLen > 0) {
-      _aadBuf.asTypedList(aadLen).setAll(0, aad!);
+      _aadView!.setRange(0, aadLen, aad!);
     }
     if (ptLen > 0) {
-      _inBuf.asTypedList(ptLen).setAll(0, plaintext);
+      _ioView!.setRange(0, ptLen, plaintext);
     }
 
     final int st = _bindings.chacha20Poly1305Encrypt(
@@ -103,9 +105,9 @@ class NativeAeadBackend implements AeadBackend {
       _nonceBuf,
       aadLen > 0 ? _aadBuf : nullptr,
       aadLen,
-      ptLen > 0 ? _inBuf : nullptr,
+      ptLen > 0 ? _ioBuf : nullptr,
       ptLen,
-      ptLen > 0 ? _outBuf : nullptr,
+      ptLen > 0 ? _ioBuf : nullptr,
       _tagBuf,
     );
 
@@ -117,9 +119,71 @@ class NativeAeadBackend implements AeadBackend {
     }
 
     if (ptLen > 0) {
-      out.setRange(outOffset, outOffset + ptLen, _outBuf.asTypedList(ptLen));
+      out.setRange(outOffset, outOffset + ptLen, _ioView!);
     }
-    out.setRange(outOffset + ptLen, outOffset + ptLen + 16, _tagBuf.asTypedList(16));
+    out.setRange(outOffset + ptLen, outOffset + ptLen + 16, _tagView);
+  }
+
+  @override
+  void encryptPartsInto(
+    Uint8List key,
+    Uint8List nonce,
+    Uint8List prefix,
+    Uint8List payload,
+    Uint8List out,
+    int outOffset, {
+    Uint8List? aad,
+  }) {
+    if (_disposed) throw StateError('NativeAeadBackend has been disposed');
+    if (key.length != 32) {
+      throw ArgumentError.value(key.length, 'key', 'Must be 32 bytes');
+    }
+    if (nonce.length != 12) {
+      throw ArgumentError.value(nonce.length, 'nonce', 'Must be 12 bytes');
+    }
+    final int prefixLen = prefix.length;
+    final int payloadLen = payload.length;
+    final int totalLen = prefixLen + payloadLen;
+    if (outOffset < 0 || outOffset + totalLen + 16 > out.length) {
+      throw RangeError('Output buffer too small for ciphertext + 16B tag');
+    }
+
+    final int aadLen = aad?.length ?? 0;
+    _ensureCapacity(aadLen, totalLen);
+
+    _keyView.setRange(0, 32, key);
+    _nonceView.setRange(0, 12, nonce);
+    if (aadLen > 0) {
+      _aadView!.setRange(0, aadLen, aad!);
+    }
+    if (prefixLen > 0) {
+      _ioView!.setRange(0, prefixLen, prefix);
+    }
+    if (payloadLen > 0) {
+      _ioView!.setRange(prefixLen, totalLen, payload);
+    }
+
+    final int st = _bindings.chacha20Poly1305Encrypt(
+      _keyBuf,
+      _nonceBuf,
+      aadLen > 0 ? _aadBuf : nullptr,
+      aadLen,
+      totalLen > 0 ? _ioBuf : nullptr,
+      totalLen,
+      totalLen > 0 ? _ioBuf : nullptr,
+      _tagBuf,
+    );
+
+    _bindings.zeroMemory(_keyBuf.cast<Void>(), 32);
+
+    if (st != NativeStatus.ok) {
+      throw NativeException(st, 'Native ChaCha20-Poly1305 encrypt failed ($st)');
+    }
+
+    if (totalLen > 0) {
+      out.setRange(outOffset, outOffset + totalLen, _ioView!);
+    }
+    out.setRange(outOffset + totalLen, outOffset + totalLen + 16, _tagView);
   }
 
   @override
@@ -150,39 +214,39 @@ class NativeAeadBackend implements AeadBackend {
     final int aadLen = aad?.length ?? 0;
     _ensureCapacity(aadLen, ctLen);
 
-    _keyBuf.asTypedList(32).setAll(0, key);
-    _nonceBuf.asTypedList(12).setAll(0, nonce);
+    _keyView.setRange(0, 32, key);
+    _nonceView.setRange(0, 12, nonce);
     if (aadLen > 0) {
-      _aadBuf.asTypedList(aadLen).setAll(0, aad!);
+      _aadView!.setRange(0, aadLen, aad!);
     }
     if (ctLen > 0) {
-      _inBuf.asTypedList(ctLen).setRange(0, ctLen, ciphertextAndTag);
+      _ioView!.setRange(0, ctLen, ciphertextAndTag);
     }
-    _tagBuf.asTypedList(16).setRange(0, 16, ciphertextAndTag, ctLen);
+    _tagView.setRange(0, 16, ciphertextAndTag, ctLen);
 
     final int st = _bindings.chacha20Poly1305Decrypt(
       _keyBuf,
       _nonceBuf,
       aadLen > 0 ? _aadBuf : nullptr,
       aadLen,
-      ctLen > 0 ? _inBuf : nullptr,
+      ctLen > 0 ? _ioBuf : nullptr,
       ctLen,
       _tagBuf,
-      ctLen > 0 ? _outBuf : nullptr,
+      ctLen > 0 ? _ioBuf : nullptr,
     );
 
     _bindings.zeroMemory(_keyBuf.cast<Void>(), 32);
 
     if (st != NativeStatus.ok) {
       if (ctLen > 0) {
-        _bindings.zeroMemory(_outBuf.cast<Void>(), ctLen);
+        _bindings.zeroMemory(_ioBuf.cast<Void>(), ctLen);
       }
       return null;
     }
 
     final Uint8List result = Uint8List(ctLen);
     if (ctLen > 0) {
-      result.setRange(0, ctLen, _outBuf.asTypedList(ctLen));
+      result.setRange(0, ctLen, _ioView!);
     }
     return result;
   }
@@ -206,18 +270,14 @@ class NativeAeadBackend implements AeadBackend {
       calloc.free(_aadBuf);
       _aadBuf = nullptr;
       _aadCap = 0;
+      _aadView = null;
     }
-    if (_inBuf != nullptr) {
-      _bindings.zeroMemory(_inBuf.cast<Void>(), _inCap);
-      calloc.free(_inBuf);
-      _inBuf = nullptr;
-      _inCap = 0;
-    }
-    if (_outBuf != nullptr) {
-      _bindings.zeroMemory(_outBuf.cast<Void>(), _outCap);
-      calloc.free(_outBuf);
-      _outBuf = nullptr;
-      _outCap = 0;
+    if (_ioBuf != nullptr) {
+      _bindings.zeroMemory(_ioBuf.cast<Void>(), _ioCap);
+      calloc.free(_ioBuf);
+      _ioBuf = nullptr;
+      _ioCap = 0;
+      _ioView = null;
     }
   }
 }

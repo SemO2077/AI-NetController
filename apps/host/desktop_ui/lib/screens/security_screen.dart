@@ -14,11 +14,14 @@ class SecurityScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final palette = CyberPalette.of(context);
-    final d = controller.daemon;
-    final pending = controller.pendingApprovals;
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final palette = CyberPalette.of(context);
+        final d = controller.daemon;
+        final pending = controller.pendingApprovals;
 
-    return ListView(
+        return ListView(
       padding: const EdgeInsets.all(20),
       children: <Widget>[
         if (pending.isNotEmpty) ...<Widget>[
@@ -258,6 +261,8 @@ class SecurityScreen extends StatelessWidget {
           ),
         ),
       ],
+    );
+      },
     );
   }
 }
