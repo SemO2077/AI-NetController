@@ -91,7 +91,13 @@ void main() {
         expect(execRes.timedOut, isFalse);
         expect(execRes.stdout.trim(), contains('ainet-ffi-exec-ok'));
 
-        // 5. MOTW Zone.Identifier ADS
+        // 5. System metrics + lock_workstation symbol export check (do NOT invoke LockWorkStation in CI!)
+        final SystemMetrics? sys = api.getSystemMetrics();
+        expect(sys, isNotNull);
+        expect(sys!.ramTotalGb, greaterThan(0.0));
+        expect(api.bindings.lockWorkstation, isA<int Function()>());
+
+        // 6. MOTW Zone.Identifier ADS
         final Directory tmpDir = Directory.systemTemp.createTempSync('ainet_motw_');
         try {
           final File f = File(p.join(tmpDir.path, 'sample.txt'))..writeAsStringSync('hello');

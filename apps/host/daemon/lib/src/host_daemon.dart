@@ -21,8 +21,10 @@ import 'http/ai_hub_service.dart';
 import 'http/http_control_server.dart';
 import 'native/fake_native_api.dart';
 import 'native/native_api.dart';
+import 'update/release_catalog_service.dart';
 import 'update/self_updater.dart';
 import 'ws/hitl_manager.dart';
+import 'ws/remote_agent_rpc.dart';
 import 'ws/ws_server.dart';
 
 class HostDaemonOptions {
@@ -47,6 +49,7 @@ class HostDaemonOptions {
     this.enableTelemetryLoop = true,
     this.enableStreamLoop = true,
     this.enableWolScheduler = true,
+    this.enableRemoteReleaseFetch = true,
     this.appVersion = kDefaultAppVersion,
   });
 
@@ -70,6 +73,7 @@ class HostDaemonOptions {
   final bool enableTelemetryLoop;
   final bool enableStreamLoop;
   final bool enableWolScheduler;
+  final bool enableRemoteReleaseFetch;
   final String appVersion;
 }
 
@@ -79,6 +83,8 @@ class HostDaemon {
     NativeApi? nativeApiOverride,
     AiProviderClient? aiProviderClient,
     WolBroadcaster? wolBroadcasterOverride,
+    RemoteAgentRpc? remoteRpcOverride,
+    ReleaseCatalogService? releaseCatalogOverride,
     void Function(int exitCode)? onRequestExit,
   }) : options = options {
     nativeApi = nativeApiOverride ??
@@ -146,6 +152,14 @@ class HostDaemon {
       aiHub: aiHub,
       wolBroadcaster: wolBroadcaster,
       wolScheduleEngine: wolScheduleEngine,
+      remoteRpc: remoteRpcOverride,
+      releaseCatalog: releaseCatalogOverride ??
+          ReleaseCatalogService(
+            selfUpdater: selfUpdater,
+            repoRootDir: options.repoRootDir,
+            appVersion: options.appVersion,
+            enableRemoteFetch: options.enableRemoteReleaseFetch,
+          ),
       bindHost: options.httpHost,
       port: options.httpPort,
       allowLanWeb: options.allowLanWeb,

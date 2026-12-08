@@ -299,13 +299,30 @@ class HostWsServer {
       } catch (_) {}
     }
 
-    // Echo-free host clipboard monitor: polls sequence number only while clients
-    // are authenticated (avoids win_os.cpp:758 ainet_clipboard_watch_start mutex deadlock).
+    // Echo-free host clipboard monitor: prefer native WM_CLIPBOARDUPDATE listener
+    // when FfiNativeApi is active, falling back to 750ms polling on error.
     if (nativeApi.isAvailable) {
-      _clipboardPollTimer = Timer.periodic(
-        const Duration(milliseconds: 750),
-        (_) => _pollHostClipboardOnce(),
-      );
+      bool watchStarted = false;
+      try {
+        nativeApi.clipboardWatchStart((String text, int seq) {
+          if (!_running ||
+              authenticatedSessions.isEmpty ||
+              config['clipboard_sync_allowed'] == false) {
+            return;
+          }
+          _lastObservedClipSeq = seq;
+          _onHostClipboardChanged(text, seq);
+        });
+        watchStarted = true;
+      } catch (e) {
+        addLog('WARN', 'Native clipboard watcher failed ($e); falling back to 750ms polling.');
+      }
+      if (!watchStarted) {
+        _clipboardPollTimer = Timer.periodic(
+          const Duration(milliseconds: 750),
+          (_) => _pollHostClipboardOnce(),
+        );
+      }
     }
 
     // Write --health-file once listener is bound & ready for launcher_shim
@@ -604,6 +621,9 @@ class HostWsServer {
     if (wasAuthed &&
         config['auto_lock_on_disconnect'] == true &&
         authenticatedSessions.isEmpty) {
+      try {
+        nativeApi.lockWorkstation();
+      } catch (_) {}
       addLog('SECURITY', 'Auto-lock triggered after last authenticated client disconnected.');
     }
   }
@@ -1932,6 +1952,11 @@ class HostWsServer {
             final String cmd = (data['command'] ?? '').toString().toLowerCase();
             if (cmd.isNotEmpty) _executeMediaAction(cmd, 1);
           }
+        case 'lock_pc':
+        case 'lock':
+          if (config['audio_control_enabled'] != false) {
+            _executeMediaAction('lock_pc', 1);
+          }
         case 'move':
           if (data['nx'] is num && data['ny'] is num) {
             final (int x, int y) =
@@ -2149,13 +2174,22 @@ class HostWsServer {
   }
 
   void _executeMediaAction(String action, int steps) {
+    final String normalized = action.trim().toLowerCase();
+    if (normalized == 'lock_pc' || normalized == 'lock') {
+      try {
+        nativeApi.lockWorkstation();
+      } catch (_) {}
+      return;
+    }
     final int repeats = steps.clamp(1, 10);
-    final ({int vk, bool extended})? mapped = lookupVirtualKey(action);
+    final ({int vk, bool extended})? mapped = lookupVirtualKey(normalized);
     if (mapped != null) {
-      final int count =
-          (action == 'volume_up' || action == 'vol_up' || action == 'volume_down' || action == 'vol_down')
-              ? repeats
-              : 1;
+      final int count = (normalized == 'volume_up' ||
+              normalized == 'vol_up' ||
+              normalized == 'volume_down' ||
+              normalized == 'vol_down')
+          ? repeats
+          : 1;
       for (int i = 0; i < count; i++) {
         try {
           nativeApi.sendKey(KeyInput(
@@ -2703,6 +2737,18 @@ class HostWsServer {
     Uint8List payload,
     int seq,
   ) async {
+    if (payload.length > 4 * 1024 * 1024) {
+      await session.sendPacket(
+        BinaryOpcode.llmStream,
+        utf8.encode(jsonEncode(<String, dynamic>{
+          'error': 'Prompt payload exceeds 4 MiB limit',
+          'done': true,
+        })),
+        seq: seq,
+      );
+      return;
+    }
+
     Map<String, dynamic> data;
     try {
       final Object? obj = jsonDecode(utf8.decode(payload, allowMalformed: true));
@@ -2712,48 +2758,141 @@ class HostWsServer {
       return;
     }
 
-    const Set<int> allowedPorts = <int>{11434, 1234, 8080, 8000};
-    final int port =
-        (data['port'] is num ? (data['port'] as num).toInt() : 11434);
-    if (!allowedPorts.contains(port)) {
+    String reqId = (data['req_id'] ?? '').toString().trim();
+    if (reqId.length > 64) reqId = reqId.substring(0, 64);
+
+    Future<void> sendLlmError(String msg) async {
       await session.sendPacket(
         BinaryOpcode.llmStream,
         utf8.encode(jsonEncode(<String, dynamic>{
-          'error': 'Disallowed local LLM port $port (SSRF guard)',
+          if (reqId.isNotEmpty) 'req_id': reqId,
+          'error': msg,
           'done': true,
         })),
         seq: seq,
       );
-      return;
     }
 
-    final String action = (data['action'] ?? '').toString().toLowerCase();
+    final Set<int> allowedPorts = <int>{11434, 1234, 8080, 8000};
+    final Object? cfgPort = config['ollama_port'] ??
+        (config['_extra'] is Map
+            ? (config['_extra'] as Map)['ollama_port']
+            : null);
+    if (cfgPort is int && cfgPort >= 1024 && cfgPort <= 65535) {
+      allowedPorts.add(cfgPort);
+    }
+    final String envAllowed = Platform.environment['AI_LLM_ALLOWED_PORTS'] ?? '';
+    for (final String part in envAllowed.split(',')) {
+      final int? pVal = int.tryParse(part.trim());
+      if (pVal != null && pVal >= 1024 && pVal <= 65535) {
+        allowedPorts.add(pVal);
+      }
+    }
+    final String envOllama = (Platform.environment['OLLAMA_HOST'] ?? '').trim();
+    if (envOllama.isNotEmpty) {
+      final Uri? parsedEnv =
+          Uri.tryParse(envOllama.contains('://') ? envOllama : 'http://$envOllama');
+      final String hn = parsedEnv?.host.toLowerCase() ?? '';
+      if (parsedEnv != null &&
+          (hn == '127.0.0.1' || hn == 'localhost' || hn == '::1') &&
+          parsedEnv.hasPort &&
+          parsedEnv.port >= 1024 &&
+          parsedEnv.port <= 65535) {
+        allowedPorts.add(parsedEnv.port);
+      }
+    }
+
+    final String action =
+        (data['action'] ?? 'generate').toString().trim().toLowerCase();
+    final String backend =
+        (data['backend'] ?? '').toString().trim().toLowerCase();
+
+    final Object? rawPort = data['port'];
+    int port;
+    if (rawPort != null) {
+      if (rawPort is! int || !allowedPorts.contains(rawPort)) {
+        await sendLlmError('Disallowed local LLM port $rawPort (SSRF guard)');
+        return;
+      }
+      port = rawPort;
+    } else {
+      port = backend == 'lmstudio'
+          ? 1234
+          : ((backend == 'llamacpp' || backend == 'openai_local')
+              ? 8080
+              : (cfgPort is int && allowedPorts.contains(cfgPort)
+                  ? cfgPort
+                  : 11434));
+    }
+
     final http.Client client = http.Client();
     try {
       if (action == 'list_models') {
         final List<Map<String, dynamic>> models = <Map<String, dynamic>>[];
+        final int ollamaPort =
+            (rawPort is int && backend == 'ollama') ? rawPort : 11434;
         try {
           final http.Response r = await client
-              .get(Uri.parse('http://127.0.0.1:11434/api/tags'))
-              .timeout(const Duration(seconds: 2));
+              .get(Uri.parse('http://127.0.0.1:$ollamaPort/api/tags'))
+              .timeout(const Duration(milliseconds: 1500));
           if (r.statusCode == 200) {
             final Object? dec = jsonDecode(r.body);
             if (dec is Map && dec['models'] is List) {
               for (final Object? m in dec['models'] as List) {
-                if (m is Map && m['name'] != null) {
-                  models.add(<String, dynamic>{
-                    'name': m['name'].toString(),
-                    'backend': 'ollama',
-                    'port': 11434,
-                  });
+                if (m is Map) {
+                  final String mid = (m['name'] ?? m['model'] ?? '').toString().trim();
+                  if (mid.isNotEmpty) {
+                    models.add(<String, dynamic>{
+                      'id': mid,
+                      'name': mid,
+                      'backend': 'ollama',
+                      'port': ollamaPort,
+                    });
+                  }
                 }
               }
             }
           }
         } catch (_) {}
+
+        final List<int> oaiPorts = <int>[
+          1234,
+          8080,
+          8000,
+          if (rawPort is int && rawPort != 11434 && !const <int>{1234, 8080, 8000}.contains(rawPort))
+            rawPort,
+        ];
+        for (final int pNum in oaiPorts) {
+          try {
+            final http.Response r = await client
+                .get(Uri.parse('http://127.0.0.1:$pNum/v1/models'))
+                .timeout(const Duration(milliseconds: 1000));
+            if (r.statusCode == 200) {
+              final Object? dec = jsonDecode(r.body);
+              if (dec is Map && dec['data'] is List) {
+                for (final Object? m in dec['data'] as List) {
+                  if (m is Map) {
+                    final String mid = (m['id'] ?? '').toString().trim();
+                    if (mid.isNotEmpty) {
+                      models.add(<String, dynamic>{
+                        'id': mid,
+                        'name': mid,
+                        'backend': pNum == 1234 ? 'lmstudio' : 'openai_local',
+                        'port': pNum,
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          } catch (_) {}
+        }
+
         await session.sendPacket(
           BinaryOpcode.llmStream,
           utf8.encode(jsonEncode(<String, dynamic>{
+            if (reqId.isNotEmpty) 'req_id': reqId,
+            'action': 'list_models',
             'event': 'LLM_MODELS',
             'models': models,
             'done': true,
@@ -2763,65 +2902,197 @@ class HostWsServer {
         return;
       }
 
-      final String model = (data['model'] ?? '').toString().trim();
-      final Uri uri = action == 'chat'
-          ? Uri.parse('http://127.0.0.1:$port/api/chat')
-          : Uri.parse('http://127.0.0.1:$port/api/generate');
-      final Map<String, dynamic> reqBody = action == 'chat'
-          ? <String, dynamic>{
-              'model': model,
-              'messages': data['messages'] ?? const <dynamic>[],
-              'stream': false,
-            }
-          : <String, dynamic>{
-              'model': model,
-              'prompt': (data['prompt'] ?? '').toString(),
-              'stream': false,
-            };
-      final http.Response r = await client
-          .post(
-            uri,
-            headers: const <String, String>{'Content-Type': 'application/json'},
-            body: jsonEncode(reqBody),
-          )
-          .timeout(const Duration(seconds: 30));
-      if (r.statusCode != 200) {
-        await session.sendPacket(
-          BinaryOpcode.llmStream,
-          utf8.encode(jsonEncode(<String, dynamic>{
-            'error': 'Local LLM HTTP ${r.statusCode}',
-            'done': true,
-          })),
-          seq: seq,
-        );
+      final String model =
+          (data['model'] ?? 'qwen2.5-coder:latest').toString().trim();
+      if (!RegExp(r'^[A-Za-z0-9._:/@-]{1,160}$').hasMatch(model)) {
+        await sendLlmError('Invalid local LLM model identifier');
         return;
       }
-      final Object? parsed = jsonDecode(r.body);
-      String text = '';
-      if (parsed is Map) {
-        text = (parsed['response'] ??
-                (parsed['message'] is Map ? (parsed['message'] as Map)['content'] : '') ??
-                '')
-            .toString();
+
+      final bool useOpenAiSse = backend == 'lmstudio' ||
+          backend == 'llamacpp' ||
+          backend == 'openai_local' ||
+          (backend.isEmpty && (port == 1234 || port == 8080 || port == 8000));
+
+      late final Uri uri;
+      late final Map<String, dynamic> reqBody;
+
+      if (action == 'chat') {
+        final Object? rawMsgs = data['messages'];
+        if (rawMsgs is! List || rawMsgs.isEmpty) {
+          await sendLlmError('messages list is required for chat');
+          return;
+        }
+        final List<Map<String, dynamic>> msgs = <Map<String, dynamic>>[];
+        final int startIdx = rawMsgs.length > 24 ? rawMsgs.length - 24 : 0;
+        for (int i = startIdx; i < rawMsgs.length; i++) {
+          final Object? item = rawMsgs[i];
+          if (item is! Map) continue;
+          String role = (item['role'] ?? 'user').toString();
+          if (role != 'system' && role != 'user' && role != 'assistant') {
+            role = role == 'model' ? 'assistant' : 'user';
+          }
+          String content = (item['content'] ?? '').toString();
+          if (content.length > 32768) content = content.substring(0, 32768);
+          final Map<String, dynamic> entry = <String, dynamic>{
+            'role': role,
+            'content': content,
+          };
+          if (!useOpenAiSse && item['images'] is List && (item['images'] as List).isNotEmpty) {
+            entry['images'] = (item['images'] as List)
+                .whereType<String>()
+                .where((String img) => img.length <= 2 * 1024 * 1024)
+                .take(4)
+                .toList();
+          }
+          msgs.add(entry);
+        }
+
+        if (useOpenAiSse) {
+          uri = Uri.parse('http://127.0.0.1:$port/v1/chat/completions');
+        } else {
+          uri = Uri.parse('http://127.0.0.1:$port/api/chat');
+        }
+        reqBody = <String, dynamic>{
+          'model': model,
+          'messages': msgs,
+          'stream': true,
+        };
+      } else {
+        final String prompt = (data['prompt'] ?? '').toString();
+        if (utf8.encode(prompt).length > 32768) {
+          await sendLlmError('Prompt exceeds 32 KiB limit');
+          return;
+        }
+        if (useOpenAiSse) {
+          uri = Uri.parse('http://127.0.0.1:$port/v1/chat/completions');
+          reqBody = <String, dynamic>{
+            'model': model,
+            'messages': <Map<String, dynamic>>[
+              <String, dynamic>{'role': 'user', 'content': prompt},
+            ],
+            'stream': true,
+          };
+        } else {
+          uri = Uri.parse('http://127.0.0.1:$port/api/generate');
+          reqBody = <String, dynamic>{
+            'model': model,
+            'prompt': prompt,
+            'stream': true,
+          };
+        }
       }
-      await session.sendPacket(
-        BinaryOpcode.llmStream,
-        utf8.encode(jsonEncode(<String, dynamic>{
-          'token': text,
-          'response': text,
+
+      final http.Request req = http.Request('POST', uri)
+        ..followRedirects = false
+        ..headers['Content-Type'] = 'application/json'
+        ..body = jsonEncode(reqBody);
+      final http.StreamedResponse resp =
+          await client.send(req).timeout(const Duration(seconds: 30));
+      if (resp.statusCode != 200) {
+        await sendLlmError('Local LLM HTTP ${resp.statusCode}');
+        return;
+      }
+
+      const int maxStreamBytes = 2 * 1024 * 1024;
+      int totalStreamed = 0;
+      bool sentDone = false;
+
+      Future<void> emitToken(String token) async {
+        if (token.isEmpty || !_running || session.isClosed) return;
+        final List<int> pktBytes = reqId.isNotEmpty
+            ? utf8.encode(jsonEncode(<String, dynamic>{
+                'req_id': reqId,
+                'token': token,
+              }))
+            : utf8.encode(token);
+        if (totalStreamed + pktBytes.length > maxStreamBytes) return;
+        totalStreamed += pktBytes.length;
+        await session.sendPacket(BinaryOpcode.llmStream, pktBytes, seq: seq);
+      }
+
+      Future<void> emitDone() async {
+        if (sentDone || !_running || session.isClosed) return;
+        sentDone = true;
+        final List<int> eofBytes = utf8.encode(jsonEncode(<String, dynamic>{
+          if (reqId.isNotEmpty) 'req_id': reqId,
           'done': true,
-        })),
-        seq: seq,
-      );
+        }));
+        await session.sendPacket(BinaryOpcode.llmStream, eofBytes, seq: seq);
+      }
+
+      await for (final String rawLine in resp.stream
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .timeout(const Duration(seconds: 45))) {
+        if (!_running || session.isClosed) break;
+        final String line = rawLine.trim();
+        if (line.isEmpty) continue;
+
+        if (line.startsWith('data:')) {
+          final String dataPart = line.substring(5).trim();
+          if (dataPart == '[DONE]') {
+            await emitDone();
+            break;
+          }
+          try {
+            final Object? parsed = jsonDecode(dataPart);
+            if (parsed is Map) {
+              if (parsed['error'] != null) {
+                await sendLlmError(parsed['error'].toString());
+                sentDone = true;
+                break;
+              }
+              String delta = '';
+              final Object? choices = parsed['choices'];
+              if (choices is List && choices.isNotEmpty && choices.first is Map) {
+                final Map<dynamic, dynamic> c0 = choices.first as Map;
+                if (c0['delta'] is Map && (c0['delta'] as Map)['content'] != null) {
+                  delta = (c0['delta'] as Map)['content'].toString();
+                } else if (c0['text'] != null) {
+                  delta = c0['text'].toString();
+                }
+              }
+              if (delta.isNotEmpty) {
+                await emitToken(delta);
+                if (totalStreamed >= maxStreamBytes) break;
+              }
+            }
+          } catch (_) {}
+          continue;
+        }
+
+        try {
+          final Object? parsed = jsonDecode(line);
+          if (parsed is Map) {
+            if (parsed['error'] != null) {
+              await sendLlmError(parsed['error'].toString());
+              sentDone = true;
+              break;
+            }
+            final String token = ((parsed['message'] is Map
+                        ? (parsed['message'] as Map)['content']
+                        : null) ??
+                    parsed['response'] ??
+                    '')
+                .toString();
+            if (token.isNotEmpty) {
+              await emitToken(token);
+              if (totalStreamed >= maxStreamBytes) break;
+            }
+            if (parsed['done'] == true) {
+              await emitDone();
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (!sentDone && _running && !session.isClosed) {
+        await emitDone();
+      }
     } catch (e) {
-      await session.sendPacket(
-        BinaryOpcode.llmStream,
-        utf8.encode(jsonEncode(<String, dynamic>{
-          'error': '$e',
-          'done': true,
-        })),
-        seq: seq,
-      );
+      await sendLlmError('$e');
     } finally {
       client.close();
     }
@@ -3251,6 +3522,43 @@ class HostWsServer {
     return nativeApi.isAvailable ? null : Uint8List.fromList(kMinimalValidJpeg);
   }
 
+  /// Samples real OS CPU, RAM, and Disk counters when native DLL is loaded,
+  /// falling back gracefully to process RSS when headless/fake.
+  ({double cpuPercent, double ramTotalGb, double ramUsedGb, double ramPercent, double diskPercent})
+      sampleSystemMetrics() {
+    final double rssGb = double.parse(
+        (ProcessInfo.currentRss / (1024 * 1024 * 1024)).toStringAsFixed(3));
+    SystemMetrics? sys;
+    try {
+      sys = nativeApi.getSystemMetrics();
+    } catch (_) {}
+    if (sys == null) {
+      return (
+        cpuPercent: 0.0,
+        ramTotalGb: 0.0,
+        ramUsedGb: rssGb,
+        ramPercent: 0.0,
+        diskPercent: 0.0,
+      );
+    }
+    final double cpu = double.parse(sys.cpuPercent.clamp(0.0, 100.0).toStringAsFixed(1));
+    final double ramTotal = double.parse(sys.ramTotalGb.clamp(0.0, 1048576.0).toStringAsFixed(2));
+    final double ramUsed = ramTotal > 0
+        ? double.parse(sys.ramUsedGb.clamp(0.0, ramTotal).toStringAsFixed(2))
+        : rssGb;
+    final double ramPct = ramTotal > 0
+        ? double.parse(((ramUsed / ramTotal) * 100.0).clamp(0.0, 100.0).toStringAsFixed(1))
+        : 0.0;
+    final double diskPct = double.parse(sys.diskPercent.clamp(0.0, 100.0).toStringAsFixed(1));
+    return (
+      cpuPercent: cpu,
+      ramTotalGb: ramTotal,
+      ramUsedGb: ramUsed,
+      ramPercent: ramPct,
+      diskPercent: diskPct,
+    );
+  }
+
   Future<void> _broadcastTelemetry() async {
     if (!_running) return;
     final List<ClientSession> targets = authenticatedSessions
@@ -3258,6 +3566,7 @@ class HostWsServer {
         .toList();
     if (targets.isEmpty) return;
 
+    final metrics = sampleSystemMetrics();
     final List<String> codecs = <String>[
       if (_h264Available) 'h264',
       if (_hevcAvailable) 'hevc',
@@ -3265,13 +3574,12 @@ class HostWsServer {
     ];
     final Map<String, dynamic> telemetry = <String, dynamic>{
       'hostname': Platform.localHostname,
-      'cpu_percent': 0.0,
+      'cpu_percent': metrics.cpuPercent,
       'cpu_cores': Platform.numberOfProcessors,
-      'ram_percent': 0.0,
-      'ram_used_gb':
-          double.parse((ProcessInfo.currentRss / (1024 * 1024 * 1024)).toStringAsFixed(3)),
-      'ram_total_gb': 0.0,
-      'disk_percent': 0.0,
+      'ram_percent': metrics.ramPercent,
+      'ram_used_gb': metrics.ramUsedGb,
+      'ram_total_gb': metrics.ramTotalGb,
+      'disk_percent': metrics.diskPercent,
       'capture_fps': _captureFps,
       'target_fps': config['target_fps'] ?? 60,
       'jpeg_quality': abrManager.defaultQuality,
@@ -3578,6 +3886,9 @@ class HostWsServer {
         final String cmd =
             (actionPayload['command'] ?? 'play_pause').toString().toLowerCase();
         _executeMediaAction(cmd, 1);
+      case 'lock_pc':
+      case 'lock':
+        _executeMediaAction('lock_pc', 1);
     }
   }
 
@@ -3600,6 +3911,9 @@ class HostWsServer {
     _clipboardPollTimer = null;
 
     if (nativeApi.isAvailable) {
+      try {
+        nativeApi.clipboardWatchStop();
+      } catch (_) {}
       try {
         nativeApi.trayStop();
       } catch (_) {}

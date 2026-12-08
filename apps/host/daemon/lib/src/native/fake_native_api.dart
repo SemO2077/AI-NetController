@@ -151,6 +151,7 @@ class FakeNativeApi implements NativeApi {
     this.headlessFallback = false,
     this.simulateDpapi = false,
     this.emitFakeFrames = true,
+    this.systemMetrics,
     Future<ExecResult> Function(ExecOptions options)? execHandler,
     List<MonitorInfo>? monitors,
   })  : _execHandler = execHandler,
@@ -173,8 +174,10 @@ class FakeNativeApi implements NativeApi {
   final bool headlessFallback;
   final bool simulateDpapi;
   final bool emitFakeFrames;
+  SystemMetrics? systemMetrics;
   final Future<ExecResult> Function(ExecOptions options)? _execHandler;
   final List<MonitorInfo> _monitors;
+  int lockWorkstationCalls = 0;
 
   final PureDartChaCha20Poly1305Backend _aead = PureDartChaCha20Poly1305Backend();
 
@@ -389,6 +392,15 @@ class FakeNativeApi implements NativeApi {
   @override
   void trayStop() {
     _trayMenuCb = null;
+  }
+
+  @override
+  SystemMetrics? getSystemMetrics() => systemMetrics;
+
+  @override
+  bool lockWorkstation() {
+    lockWorkstationCalls++;
+    return true;
   }
 
   @override
