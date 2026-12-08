@@ -224,9 +224,12 @@ void main() {
       final Map<String, dynamic> summary = Map<String, dynamic>.from(
         jsonDecode(out.toString()) as Map,
       );
+      final bool hasHostDaemon = File(
+        p.join(repoRoot.path, 'apps', 'host', 'daemon', 'pubspec.yaml'),
+      ).existsSync();
       expect(summary['ok'], isTrue);
-      expect(summary['passed'], 2);
-      expect(summary['skipped'], 1); // host-daemon absent in this branch
+      expect(summary['passed'], hasHostDaemon ? 3 : 2);
+      expect(summary['skipped'], hasHostDaemon ? 0 : 1);
     });
   });
 }
