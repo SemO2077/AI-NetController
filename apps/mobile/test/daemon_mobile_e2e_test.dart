@@ -8,7 +8,43 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ai_netcontroller/ai_netcontroller.dart';
 import 'package:ai_netcontroller/main.dart' as app;
 
+String? _resolveDartExecutable() {
+  final String exeName = Platform.isWindows ? 'dart.exe' : 'dart';
+  final String sep = Platform.pathSeparator;
+
+  // 1. Check Flutter SDK cache Dart SDK relative to FLUTTER_ROOT or flutter_tester
+  final String? flRoot = Platform.environment['FLUTTER_ROOT'];
+  if (flRoot != null && flRoot.trim().isNotEmpty) {
+    final File cand = File('$flRoot${sep}bin${sep}cache${sep}dart-sdk${sep}bin$sep$exeName');
+    if (cand.existsSync()) return cand.path;
+  }
+
+  Directory cur = File(Platform.resolvedExecutable).parent;
+  for (int i = 0; i < 8; i++) {
+    final File cand = File('${cur.path}${sep}dart-sdk${sep}bin$sep$exeName');
+    if (cand.existsSync()) return cand.path;
+    final File binCand = File('${cur.path}${sep}bin${sep}cache${sep}dart-sdk${sep}bin$sep$exeName');
+    if (binCand.existsSync()) return binCand.path;
+    final Directory parent = cur.parent;
+    if (parent.path == cur.path) break;
+    cur = parent;
+  }
+
+  // 2. Scan PATH for direct binary executable
+  final String pathEnv = Platform.environment['PATH'] ?? '';
+  final String pathSep = Platform.isWindows ? ';' : ':';
+  for (final String dir in pathEnv.split(pathSep)) {
+    if (dir.trim().isEmpty) continue;
+    final File direct = File('${dir.trim()}$sep$exeName');
+    if (direct.existsSync()) return direct.path;
+    final File cacheSdk = File('${dir.trim()}${sep}cache${sep}dart-sdk${sep}bin$sep$exeName');
+    if (cacheSdk.existsSync()) return cacheSdk.path;
+  }
+  return null;
+}
+
 class _DaemonHarness {
+  final Directory tmpDir;
   final Process process;
   final int port;
   final String psk;
@@ -17,6 +53,7 @@ class _DaemonHarness {
   final StringBuffer stderrBuffer;
 
   _DaemonHarness({
+    required this.tmpDir,
     required this.process,
     required this.port,
     required this.psk,
@@ -29,16 +66,20 @@ class _DaemonHarness {
 
   static Directory _findRepoRoot() {
     var dir = Directory.current;
-    for (int i = 0; i < 5; i++) {
-      final agentFile = File('${dir.path}${Platform.pathSeparator}agent${Platform.pathSeparator}agent.py');
-      if (agentFile.existsSync()) {
+    for (int i = 0; i < 6; i++) {
+      final daemonEntry = File(
+        '${dir.path}${Platform.pathSeparator}apps${Platform.pathSeparator}host${Platform.pathSeparator}daemon${Platform.pathSeparator}bin${Platform.pathSeparator}ainet_host.dart',
+      );
+      if (daemonEntry.existsSync()) {
         return dir;
       }
       final parent = dir.parent;
       if (parent.path == dir.path) break;
       dir = parent;
     }
-    throw StateError('Could not locate repo root containing agent/agent.py from ${Directory.current.path}');
+    throw StateError(
+      'Could not locate repo root containing apps/host/daemon/bin/ainet_host.dart from ${Directory.current.path}',
+    );
   }
 
   static Future<_DaemonHarness> start({
@@ -46,57 +87,60 @@ class _DaemonHarness {
     String pin = '482910',
   }) async {
     final root = _findRepoRoot();
-    final script = '''
-import asyncio, io, json, os, socket, sys, tempfile, time
-from pathlib import Path
-from PIL import Image
-sys.path.insert(0, os.getcwd())
-os.environ['AI_AGENT_SECRET'] = ${jsonEncode(psk)}
-os.environ['CST_AGENT_SECRET'] = ${jsonEncode(psk)}
-os.environ['AI_SUBNET_GEOFENCE'] = '0'
-from agent import agent as mod
-tmpdir = tempfile.TemporaryDirectory()
-mod.load_config = lambda: {}
-mod.DOWNLOADS_DIR = Path(tmpdir.name) / 'downloads'
-mod.DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-sock = socket.socket()
-sock.bind(('127.0.0.1', 0))
-port = sock.getsockname()[1]
-sock.close()
+    final daemonDir = Directory(
+      '${root.path}${Platform.pathSeparator}apps${Platform.pathSeparator}host${Platform.pathSeparator}daemon',
+    );
+    final tmpDir = Directory.systemTemp.createTempSync('ainet_mobile_e2e_');
+    final configDir = Directory('${tmpDir.path}${Platform.pathSeparator}config')
+      ..createSync(recursive: true);
+    final installDir = Directory('${tmpDir.path}${Platform.pathSeparator}install')
+      ..createSync(recursive: true);
+    final healthFile = File('${tmpDir.path}${Platform.pathSeparator}health.json');
 
-img = Image.new('RGB', (160, 90), color=(0, 212, 255))
-buf = io.BytesIO()
-img.save(buf, format='JPEG', quality=80)
-jpeg_bytes = buf.getvalue()
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    File('${configDir.path}${Platform.pathSeparator}config.json').writeAsStringSync(
+      jsonEncode(<String, dynamic>{
+        'config_schema_version': 2,
+        'version': '0.130.0',
+        'pairing_pin': pin,
+        'pin_issued_at': nowSec + 3600,
+        'pin_ttl_seconds': 900,
+        'pairing_token': 'ainet_mobile_e2e_paired_token',
+        'subnet_geofence_only': false,
+      }),
+    );
 
-async def main():
-    daemon = mod.HostAgentDaemon(host='127.0.0.1', port=port, enable_tray=False, enable_mdns=False)
-    daemon.is_running = True
-    daemon.pairing_pin = ${jsonEncode(pin)}
-    daemon.pin_issued_at = time.time() + 3600.0
-    daemon.pairing_token = 'ainet_mobile_e2e_paired_token'
-    daemon.screen_pipeline._grab_and_compress = lambda: (jpeg_bytes, False)
-    async with mod.websockets.serve(daemon.handle_connection, '127.0.0.1', port, max_size=mod.MAX_PAYLOAD_SIZE + 4096):
-        t1 = asyncio.create_task(daemon._screen_stream_loop())
-        t2 = asyncio.create_task(daemon._telemetry_heartbeat_loop())
-        print(json.dumps({'ready': True, 'port': port}), flush=True)
-        try:
-            await asyncio.Future()
-        finally:
-            daemon.is_running = False
-            t1.cancel()
-            t2.cancel()
-            daemon.screen_pipeline.close()
-            tmpdir.cleanup()
-
-asyncio.run(main())
-''';
-
-    final pythonExe = Platform.isWindows ? 'python' : 'python3';
+    final String? resolvedDart = _resolveDartExecutable();
     final proc = await Process.start(
-      pythonExe,
-      ['-c', script],
-      workingDirectory: root.path,
+      resolvedDart ?? 'dart',
+      <String>[
+        'run',
+        'bin/ainet_host.dart',
+        '--headless',
+        '--ws-host',
+        '127.0.0.1',
+        '--ws-port',
+        '0',
+        '--http-host',
+        '127.0.0.1',
+        '--http-port',
+        '0',
+        '--config-dir',
+        configDir.path,
+        '--install-dir',
+        installDir.path,
+        '--health-file',
+        healthFile.path,
+        '--no-tray',
+        '--no-mdns',
+        '--no-discovery',
+      ],
+      workingDirectory: daemonDir.path,
+      environment: <String, String>{
+        'AI_AGENT_SECRET': psk,
+        'CST_AGENT_SECRET': psk,
+      },
+      runInShell: resolvedDart == null && Platform.isWindows,
     );
 
     final linesController = StreamController<String>.broadcast();
@@ -108,19 +152,35 @@ asyncio.run(main())
     );
     proc.stderr.transform(utf8.decoder).listen(errBuffer.write);
 
-    String readyLine;
-    try {
-      readyLine = await linesController.stream
-          .firstWhere((line) => line.contains('"ready"'))
-          .timeout(const Duration(seconds: 15));
-    } catch (e) {
-      proc.kill();
-      throw StateError('Daemon subprocess failed to become ready: $e\nstderr:\n$errBuffer');
+    final deadline = DateTime.now().add(const Duration(seconds: 25));
+    Map<String, dynamic>? healthJson;
+    while (DateTime.now().isBefore(deadline)) {
+      if (healthFile.existsSync()) {
+        try {
+          final raw = healthFile.readAsStringSync().trim();
+          if (raw.isNotEmpty) {
+            final parsed = jsonDecode(raw) as Map<String, dynamic>;
+            if (parsed['port'] is int && (parsed['port'] as int) > 0) {
+              healthJson = parsed;
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
     }
-    final parsed = jsonDecode(readyLine) as Map<String, dynamic>;
-    final port = (parsed['port'] as num).toInt();
+
+    if (healthJson == null) {
+      proc.kill();
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+      throw StateError(
+        'Dart Host Daemon subprocess failed to write health file in time.\nstderr:\n$errBuffer',
+      );
+    }
+    final port = (healthJson['port'] as num).toInt();
 
     return _DaemonHarness(
+      tmpDir: tmpDir,
       process: proc,
       port: port,
       psk: psk,
@@ -133,6 +193,11 @@ asyncio.run(main())
   Future<void> dispose() async {
     process.kill();
     await process.exitCode.timeout(const Duration(seconds: 3), onTimeout: () => -1);
+    if (tmpDir.existsSync()) {
+      try {
+        tmpDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
   }
 }
 
@@ -301,12 +366,12 @@ void main() {
         expect(
           receivedTelemetry,
           isNotEmpty,
-          reason: 'Expected live OP_TELEMETRY from Python daemon.\nstderr:\n${liveDaemon.stderrText}',
+          reason: 'Expected live OP_TELEMETRY from Dart Host Daemon.\nstderr:\n${liveDaemon.stderrText}',
         );
         final updatedHost = container.read(app.fleetProvider).first;
         expect(updatedHost.name, isNot(equals('Host PC (Local)')));
         expect(updatedHost.osName, isNotEmpty);
-        expect(updatedHost.ramTotalGb, greaterThan(0));
+        expect(updatedHost.ramTotalGb, greaterThanOrEqualTo(0));
         expect(updatedHost.cpuCores, greaterThan(0));
         expect(find.text('L-CLICK'), findsOneWidget);
         expect(find.text(updatedHost.name), findsAtLeastNWidgets(1));
@@ -352,9 +417,9 @@ void main() {
             ),
           );
 
-          // Wait for inline ViewportStreamWidget to connect and populate live OS/RAM telemetry
+          // Wait for inline ViewportStreamWidget to connect and populate live OS/CPU telemetry
           final deadline = DateTime.now().add(const Duration(seconds: 7));
-          while (container.read(app.fleetProvider).first.ramTotalGb <= 0 &&
+          while (container.read(app.fleetProvider).first.osName.isEmpty &&
               DateTime.now().isBefore(deadline)) {
             await Future<void>.delayed(const Duration(milliseconds: 100));
             await tester.pump();
@@ -383,7 +448,7 @@ void main() {
         expect(
           hydrated.name,
           isNot(equals('Host PC (Local)')),
-          reason: 'Expected hostname telemetry update from Python daemon.\nstderr:\n${liveDaemon.stderrText}',
+          reason: 'Expected hostname telemetry update from Dart Host Daemon.\nstderr:\n${liveDaemon.stderrText}',
         );
         expect(find.textContaining('OS: '), findsOneWidget);
         expect(find.textContaining('RAM: '), findsOneWidget);

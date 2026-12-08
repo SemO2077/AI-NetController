@@ -15,47 +15,89 @@ permissions:
   contents: read
 
 jobs:
-  build-windows-agent:
-    name: Build Windows Host Agent
-    runs-on: windows-latest
-    timeout-minutes: 25
-    env:
-      PYTHONFAULTHANDLER: "1"
+  build-web:
+    name: Build Embedded Web SPA
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v7
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: agent/requirements.txt
+          node-version: 22
+          cache: npm
 
-      - name: Install dependencies
+      - name: Install, test, and build Web SPA
         run: |
-          python -m pip install --upgrade pip
-          pip install -r agent/requirements.txt
+          npm ci
+          npm run lint
+          npm test
+          npm run build
 
-      - name: Verify single-source version synchronization
-        run: python scripts/sync_version.py --check
+      - name: Upload web dist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-dist-release
+          path: apps/web/dist/
+          if-no-files-found: error
 
-      - name: Run agent unit and security tests
-        run: python -m unittest discover -s agent/tests -v
+  build-windows-agent:
+    name: Build Windows Host Daemon, Native DLL & Desktop UI
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Build and test Windows A/B launcher shim
+      - name: Setup Dart SDK
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Setup MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Resolve Dart packages and verify version sync
+        run: |
+          dart pub get --directory=packages/ainet_core
+          dart pub get --directory=packages/ainet_cli
+          dart pub get --directory=apps/host/daemon
+          dart run packages/ainet_cli/bin/ainet.dart sync-version --check
+
+      - name: Run Dart Core, CLI, and Host Daemon tests
         shell: pwsh
         run: |
-          cmake -S native/win/launcher_shim -B native/win/launcher_shim/build
+          foreach ($dir in @('packages/ainet_core', 'packages/ainet_cli', 'apps/host/daemon')) {
+            Push-Location $dir
+            dart test
+            $code = $LASTEXITCODE
+            Pop-Location
+            if ($code -ne 0) { exit $code }
+          }
+
+      - name: Build and test C++20 native targets (ainet_native & launcher_shim)
+        shell: pwsh
+        run: |
+          dart run packages/ainet_cli/bin/ainet.dart build --host-native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build native/win/launcher_shim/build --config Release
+          ctest --test-dir native/win/ainet_native/build --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir native/win/launcher_shim/build -C Release --output-on-failure
+          ctest --test-dir native/win/launcher_shim/build --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Windows Host Agent bundle (aligned portable ZIP + standalone EXE)
+      - name: Build Windows Host Daemon & Desktop UI
         shell: pwsh
         env:
           RELEASE_TAG_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
@@ -66,7 +108,8 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG_INPUT
           if (-not $tag -or $tag -eq "main") {
-            $tag = python -c "import sys; sys.path.insert(0, '.'); from scripts._release_common import get_release_tag; print(get_release_tag())"
+            $ver = (Get-Content VERSION.json -Raw | ConvertFrom-Json).semver
+            $tag = "v$ver"
           }
           if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
             Write-Error "Invalid release tag format: $tag"
@@ -76,27 +119,26 @@ jobs:
             $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:AI_CODESIGN_PFX_B64))
             $env:AI_CODESIGN_PFX = $pfxPath
-            $env:AI_STRICT_CODESIGN = "1"
-          } elseif ($env:AI_CODESIGN_THUMBPRINT) {
-            $env:AI_STRICT_CODESIGN = "1"
-          } else {
-            Write-Output "::warning::Neither AI_CODESIGN_THUMBPRINT nor AI_CODESIGN_PFX_B64 configured; signing with persistent self-signed dev cert."
           }
-          python scripts/build_release_binaries.py --exe-only --tag "$tag" --fast
+          dart run packages/ainet_cli/bin/ainet.dart build --host --desktop-ui --tag "$tag"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $relDir = "public/releases/$tag"
-          Copy-Item "$relDir/AI_NetController_HostAgent_${tag}_win64_portable.zip" "." -Force
-          if (Test-Path "$relDir/AI_NetController_HostAgent_${tag}_win64.exe") {
-            Copy-Item "$relDir/AI_NetController_HostAgent_${tag}_win64.exe" "." -Force
+          $exePath = "$relDir/AI_NetController_HostAgent_${tag}_win64.exe"
+          if ($env:AI_CODESIGN_THUMBPRINT -or $env:AI_CODESIGN_PFX) {
+            dart run packages/ainet_cli/bin/ainet.dart sign $exePath --timestamp-url "$env:AI_CODESIGN_TIMESTAMP_URL"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Output "::warning::Neither AI_CODESIGN_THUMBPRINT nor AI_CODESIGN_PFX_B64 configured; signing with persistent self-signed dev cert."
+            dart run packages/ainet_cli/bin/ainet.dart sign $exePath --allow-self-signed --skip-timestamp
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          Copy-Item $exePath "." -Force
 
-      - name: Upload Windows Agent artifacts
+      - name: Upload Windows Host Daemon artifacts
         uses: actions/upload-artifact@v7
         with:
           name: windows-agent-release
-          path: |
-            AI_NetController_HostAgent_*_win64_portable.zip
-            AI_NetController_HostAgent_*_win64.exe
+          path: AI_NetController_HostAgent_*_win64.exe
           if-no-files-found: error
 
   build-android-apk:
@@ -109,22 +151,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Python 3.12 (for live daemon E2E test)
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: agent/requirements.txt
-
-      - name: Install agent Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r agent/requirements.txt
-
-      - name: Verify single-source version synchronization
-        run: python scripts/sync_version.py --check
-
-      - name: Setup Java 17 (LTS for Android Gradle Plugin 9.3.1 & Gradle 9.5.0)
+      - name: Setup Java 17 (LTS for Android Gradle Plugin)
         uses: actions/setup-java@v6
         with:
           distribution: "temurin"
@@ -137,13 +164,20 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Resolve Dart packages and verify version sync
+        run: |
+          dart pub get --directory=packages/ainet_core
+          dart pub get --directory=packages/ainet_cli
+          dart pub get --directory=apps/host/daemon
+          dart run packages/ainet_cli/bin/ainet.dart sync-version --check
+
       - name: Install Flutter packages, analyze, and test
         working-directory: apps/mobile
         run: |
           flutter config --jdk-dir="$JAVA_HOME"
           flutter pub get
-          flutter analyze --no-fatal-infos
-          flutter test test/
+          flutter analyze --no-pub --no-fatal-infos
+          flutter test --no-pub test/
 
       - name: Build and verify signed release Android APKs (arm64-v8a + Universal)
         env:
@@ -156,7 +190,7 @@ jobs:
           set -euo pipefail
           TAG="$RELEASE_TAG_INPUT"
           if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then
-            TAG="$(python3 -c 'from scripts._release_common import get_release_tag; print(get_release_tag())')"
+            TAG="v$(node -e "console.log(JSON.parse(require('fs').readFileSync('VERSION.json','utf8')).semver)")"
           fi
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "Invalid release tag format: $TAG" >&2
@@ -175,7 +209,7 @@ jobs:
             echo "::warning::AI_ANDROID_KEYSTORE_B64 not configured for manual dispatch; falling back to debug signing."
           fi
 
-          python3 scripts/build_android_app.py --setup-gradle-only
+          dart run packages/ainet_cli/bin/ainet.dart build --setup-gradle-only
           pushd apps/mobile >/dev/null
           flutter config --jdk-dir="$JAVA_HOME"
           flutter build apk --release --split-per-abi
@@ -215,7 +249,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub & GitLab Releases
-    needs: [build-windows-agent, build-android-apk]
+    needs: [build-web, build-windows-agent, build-android-apk]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -226,13 +260,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v7
+      - name: Setup Dart SDK
+        uses: dart-lang/setup-dart@v1
         with:
-          python-version: "3.12"
+          sdk: stable
 
-      - name: Install cryptography for Ed25519 manifest signing
-        run: python -m pip install --no-cache-dir cryptography
+      - name: Resolve Dart CLI packages
+        run: |
+          dart pub get --directory=packages/ainet_core
+          dart pub get --directory=packages/ainet_cli
 
       - name: Resolve target release tag
         id: meta
@@ -242,7 +278,7 @@ jobs:
           set -euo pipefail
           TAG="$RELEASE_TAG_INPUT"
           if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then
-            TAG="$(python3 -c 'from scripts._release_common import get_release_tag; print(get_release_tag())')"
+            TAG="v$(node -e "console.log(JSON.parse(require('fs').readFileSync('VERSION.json','utf8')).semver)")"
           fi
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "Invalid release tag format: $TAG" >&2
@@ -269,7 +305,7 @@ jobs:
           if [ -n "${AI_MANIFEST_ED25519_KEY_B64:-}" ]; then
             REQ_SIG="--require-signature"
           fi
-          python3 scripts/update_release_manifest.py --tag "$RELEASE_TAG" $REQ_SIG
+          dart run packages/ainet_cli/bin/ainet.dart manifest --tag "$RELEASE_TAG" $REQ_SIG
 
       - name: Publish GitHub Release
         env:
@@ -277,7 +313,7 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          python3 scripts/publish_github_release.py --tag "$RELEASE_TAG"
+          dart run packages/ainet_cli/bin/ainet.dart publish --platform github --tag "$RELEASE_TAG"
 
       - name: Mirror release to GitLab (when GITLAB_TOKEN is configured)
         env:
@@ -286,7 +322,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$GITLAB_TOKEN" ]; then
-            python3 scripts/publish_gitlab_release.py --tag "$RELEASE_TAG"
+            dart run packages/ainet_cli/bin/ainet.dart publish --platform gitlab --tag "$RELEASE_TAG"
           else
             echo "GITLAB_TOKEN secret not configured; skipping GitLab release mirror from GitHub Actions."
           fi

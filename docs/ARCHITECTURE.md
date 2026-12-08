@@ -1,64 +1,68 @@
 # System Architecture
 
-AI NetController connects three runtime tiers over local-area networks using four focused languages: **Python** (Host Agent + cross-platform CLI tooling), **TypeScript** (Web Console & Control Server), **Dart** (Flutter Mobile Companion), and minimal **Kotlin** (`MainActivity.kt` Android Keystore & platform bridge).
+AI NetController connects three runtime tiers over local-area networks using three focused languages: **Dart** (`ainet_core`, `ainet_host` Host Daemon, `ainet_cli`, Flutter Desktop UI & Mobile Companion), **C++20** (`ainet_native.dll` Windows OS/GPU engine & `launcher_shim` A/B updater), and **TypeScript** (slim React 19 static Web Console SPA) plus minimal **Kotlin** (`MainActivity.kt` Android Keystore & platform bridge).
 
 ```text
-  Android Companion (apps/mobile/)           Web Console (apps/web/)
-  - Flutter / Dart, Riverpod, Hive           - React 19 + TypeScript + Tailwind
-  - Keystore AES-GCM secret vault            - Vite SPA + Express control server
+  Android Companion (apps/mobile/)           Slim Web Console SPA (apps/web/dist/)
+  - Flutter / Dart, Riverpod, Hive           - React 19 + TypeScript + Tailwind v4
+  - Keystore AES-GCM secret vault            - Pre-compressed .br/.gz static assets
   - X25519 + ChaCha20-Poly1305 client        - Binary DataView framer & WoL UI
                   \                                       /
-                   \    mDNS (_cst-agent._tcp.local)     /
-                    \   ws:// or wss:// (port 8765)     /
+                   \    mDNS (_cst-agent._tcp.local)     /  HTTP /api/* + Static SPA (:3000)
+                    \   ws:// or wss:// (port 8765)     /   served by ainet_host (127.0.0.1)
                      v                                 v
-                  +---------------------------------------+
-                  | Host Agent Daemon (agent/agent.py)    |
-                  | - Pre-auth firewall & IP rate limit   |
-                  | - CommandASTFirewall + Job Object     |
-                  | - Adaptive TurboJPEG / MSS capture    |
-                  | - AI Host Companion (OP_AI_CONTROL)   |
-                  | - Cyber Glass Desktop GUI & Tray      |
-                  +---------------------------------------+
+                  +-------------------------------------------+
+                  | Unified Host Daemon (apps/host/daemon/)   |
+                  | - Dart AOT executable (ainet_host.exe)    |
+                  | - CommandAstFirewall + HITL approval      |
+                  | - WS/WSS :8765 + HTTP Control API :3000   |
+                  | - AI Hub, WoL Scheduler & A/B SelfUpdater |
+                  +-------------------------------------------+
+                     | FFI (dart:ffi)               ^ HTTP (:3000)
+                     v                              |
+        +-------------------------------+   +------------------------------+
+        | native/win/ainet_native.dll   |   | apps/host/desktop_ui/        |
+        | - DXGI capture & MF H.264/HEVC|   | - Flutter Windows Control UI |
+        | - SendInput, Clipboard, Tray  |   | - Telemetry, QR Pairing, HITL|
+        | - DPAPI, Job Object, MOTW     |   +------------------------------+
+        +-------------------------------+
 ```
 
-## 1. Host Agent (`agent/`)
+## 1. Shared Core (`packages/ainet_core/`)
+
+Single authoritative pure-Dart library shared by `apps/host/daemon`, `packages/ainet_cli`, and `apps/mobile`:
 
 | Module | Responsibility |
 | :--- | :--- |
-| [`agent/agent.py`](../agent/agent.py) | WebSocket server (`websockets`), mDNS & UDP `8766` discovery, pre-auth firewall, protocol dispatch (`0x01`–`0xEE`), adaptive desktop capture, input injection, tray lifecycle |
-| [`agent/agent_daemon.py`](../agent/agent_daemon.py) | Managed daemon supervisor, configuration watcher, and IPC control wrapper |
-| [`agent/ai_host_companion.py`](../agent/ai_host_companion.py) | Zero-shell application discovery & launch with disambiguation, per-PC persistent memory, clipboard helpers, and structured health snapshots (`OP_AI_CONTROL` / `0x0F`) |
-| [`agent/agent_gui.py`](../agent/agent_gui.py) & [`agent/cyber_ui_theme.py`](../agent/cyber_ui_theme.py) | Cyber Glass desktop control panel with live client telemetry, QR pairing card (ISO/IEC 18004 vector renderer), PIN TTL countdown, and HITL confirmation dialog |
-| [`agent/command_ast_firewall.py`](../agent/command_ast_firewall.py) | Command normalization (Unicode NFKC, Windows caret/quote stripping), LOLBin/cradle filtering, three-tier risk classification (`SAFE`, `REQUIRES_BIOMETRIC`, `BLOCKED`), bounded `OrderedDict` cache, and escalating process teardown |
-| [`agent/crypto_vault.py`](../agent/crypto_vault.py) & [`agent/crypto_handshake.py`](../agent/crypto_handshake.py) | X25519 key agreement, HKDF-SHA256 directional session keys, ChaCha20-Poly1305 AEAD, RFC 6479 sliding-window anti-replay, memory zeroization |
-| [`agent/tls_manager.py`](../agent/tls_manager.py) | SAN-bound ECDSA P-256 certificate generator and SHA-256 pinning export |
-| [`agent/daemon_config.py`](../agent/daemon_config.py) | Thread-safe atomic config store (`%LOCALAPPDATA%\AI NetController\config.json` / `~/.ai_netcontroller/config.json`) with Windows DPAPI secret sealing |
-| [`agent/host_file_writer.py`](../agent/host_file_writer.py) | Chrooted `Downloads` file writer (`OP_FILE_TRANSFER`), disk space reservation, streaming SHA-256 checks, Windows Mark-of-the-Web ADS tagging |
-| [`agent/multi_monitor_streamer.py`](../agent/multi_monitor_streamer.py) | Multi-display enumeration and switching (`OP_DISPLAY_ENUM`) |
-| [`agent/packaging.py`](../agent/packaging.py) | Pure-Python Windows PyInstaller orchestration, Authenticode signing (`signtool.exe`), Defender verification, and MSIX packaging (`makeappx.exe`) |
-| [`agent/windows_integration.py`](../agent/windows_integration.py) | Native Win32 COM shortcut and startup task integration |
+| `crypto` | X25519 key agreement, HKDF-SHA256, pure-Dart ChaCha20-Poly1305 AEAD, Ed25519 signature verification, RFC 6479 128-bit sliding-window anti-replay, constant-time byte comparisons |
+| `protocol` | Binary Wire Protocol v2/v3 (`0xC5 0x71`, opcodes `0x01`–`0xEE`), 18B `FrameEnvelope`, 12B `DirtyRectTile`, `PacketReassembler`, `OP_FRAME_ACK` v2 (`!IIHH`) |
+| `security` | `CommandAstFirewall` (Unicode NFKC normalization, caret/quote/escape de-obfuscation, LOLBin/cradle filtering, three-tier risk classification: `SAFE`, `REQUIRES_BIOMETRIC`, `BLOCKED`) |
+| `ai` | `HostMemoryStore` (per-PC persistent defaults & facts), `AiProviderClient` (Gemini, OpenAI, Anthropic, OpenRouter, Groq, HuggingFace, DeepSeek, Ollama, LM Studio, llama.cpp), `AppCandidate` |
+| `wol` | IEEE 802.3 102B/108B Wake-on-LAN magic packet broadcaster (`WolBroadcaster`) & persistent weekday cron scheduler (`WolScheduleEngine`) |
+| `updater` | `HostConfigStore` (Schema v2 migration, `_extra` key preservation, `.bak` snapshots), `MultiMirrorReleaseFetcher` (GitHub/GitLab), canonical manifest JSON & Ed25519 `.sig` verification |
 
-### Process & Filesystem Containment
+## 2. Unified Host Daemon & Native Layer (`apps/host/daemon/`, `native/win/`)
 
-On Windows, child shell processes are bound to a single `WindowsJobSupervisor` Job Object enforcing a 256 MB memory cap and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, closing process handles immediately after assignment. All shell executions enforce strict timeouts with escalating termination (`SIGINT` -> `SIGTERM` -> `SIGKILL` / `TerminateProcess`).
+| Component | Responsibility |
+| :--- | :--- |
+| `apps/host/daemon` (`ainet_host.exe`) | Single Dart AOT executable hosting `HostWsServer` (`:8765`, `ws://`/`wss://`, mDNS `_cst-agent._tcp.local`, UDP `8766` discovery, `OP_HELLO` v3, `OP_LLM_STREAM` NDJSON/SSE, `OP_AI_CONTROL`, `OP_UPDATE_TRIGGER`, chrooted `HostFileWriter`, `StreamAbrManager`) and `HttpControlServer` (`127.0.0.1:3000`, `/api/*` REST API, `RemoteAgentRpc` LAN relay, `ReleaseCatalogService` ETag/TTL cache, pre-compressed `.br`/`.gz` static SPA server) |
+| `native/win/ainet_native` (`ainet_native.dll`) | C++20 native Windows DLL loaded via `dart:ffi` providing DXGI Desktop Duplication, WIC/Media Foundation H.264/HEVC encoding, Win32 `SendInput`, echo-free clipboard watch, Windows Job Object (`256 MB` / `KILL_ON_JOB_CLOSE`) sandboxed process execution, DPAPI sealing (`dpapi_v1:`), Mark-of-the-Web ADS tagging, system tray icon, `LockWorkStation`, and OS CPU/RAM/Disk metrics (with `FakeNativeApi` headless/CI fallback) |
+| `native/win/launcher_shim` (`AI_NetController.exe`) | C++20 A/B self-updating Windows launcher managing `current`/`next`/`previous` release slots, `--health-file` verification, exit code `42` update restart, and automatic rollback |
+| `apps/host/desktop_ui` | Lightweight Flutter Windows Desktop Control Center polling `ainet_host` over `127.0.0.1:3000` for live telemetry, pure-Dart ISO/IEC 18004 QR pairing card, PIN rotation, and high-contrast HITL approval modal |
 
-## 2. Mobile Companion (`apps/mobile/`)
+## 3. Mobile Companion (`apps/mobile/`)
 
 | Module Group | Responsibility |
 | :--- | :--- |
-| `lib/security/` | `SecureSecretStore` (Android Keystore hardware AES-GCM via `MainActivity.kt` `MethodChannel` with automatic legacy migration), `CryptoEngine`, `CryptoChannel`, `BiometricSecurityGate`, `NetworkValidators` |
+| `lib/security/` | `SecureSecretStore` (Android Keystore hardware AES-GCM via `MainActivity.kt` `MethodChannel`), `CryptoEngine`, `CryptoChannel`, `BiometricSecurityGate`, `NetworkValidators` |
 | `lib/protocol/` | `BinaryProtocol` (`0xC5 0x71`, opcodes `0x01`–`0xEE`), synchronous `NetworkFramer` broadcast, bounded `PacketReassembler` |
-| `lib/services/` | `HostConnectionClient` (`wss://` cert pinning, `INIT_ECDH_VAULT_M`, `PAIR_INIT`/`PAIR_FINISH`), `AiCompanionController` & `AiProviderClient`, `AppPreferencesNotifier` (Hive-backed persistent theme palette, FPS, TLS preference, command history), `ZeroGcVideoPipeline`, `FrameDecryptIsolate`, `FileTransferEngine`, `ThermalGovernor`, `OsIntegrationsManager` |
-| `lib/theme/` & `lib/ui/` | Dynamic `CyberPalette` theming (`fluid_theme.dart`), responsive compact/medium/expanded scaffolds (`adaptive_layout_builder.dart`), hardware-accelerated stream viewer with 16 ms coalesced `OP_INPUT`, PiP viewer, `AiCompanionTab`, onboarding sheet |
+| `lib/services/` | `HostConnectionClient` (`wss://` cert pinning, `INIT_ECDH_VAULT_M`, `PAIR_INIT`/`PAIR_FINISH`, `OP_HELLO` v3), `AiCompanionController` & `AiProviderClient`, `AppPreferencesNotifier` (Hive-backed preferences), `ZeroGcVideoPipeline`, `FrameDecryptIsolate`, `FileTransferEngine`, `ThermalGovernor`, `OsIntegrationsManager` |
+| `lib/theme/` & `lib/ui/` | Dynamic `CyberPalette` theming (`fluid_theme.dart`), responsive compact/medium/expanded scaffolds (`adaptive_layout_builder.dart`), hardware-accelerated stream viewer with coalesced `OP_INPUT`, PiP viewer, `AiCompanionTab`, onboarding sheet |
 
-## 3. Control Server & Web Console (`apps/web/`)
+## 4. Slim Web Console SPA (`apps/web/`)
 
-- **Server (`apps/web/server.ts`, `apps/web/aiCompanionService.ts`)**: Binds `127.0.0.1` by default (optional `ALLOW_LAN_WEB` opt-in), authenticates control/state API routes, streams local agent binaries/manifests (`/api/releases`), serves whitelisted source exports (`/api/source-files`), generates host launcher scripts, and orchestrates local Ollama or cloud AI Companion plans/tools.
-- **Web App (`apps/web/src/`)**: React 19 UI with Zustand + `nativeStorage.ts` persistence, `binaryFramer.ts` (`DataView` framing), Wake-on-LAN orchestrator (`wolService.ts`), WebSocket screen viewer, `AiCompanionTab.tsx`, and client-side command pre-flight classification (`securityService.ts`).
+- **Static SPA (`apps/web/src/`, `apps/web/dist/`)**: Pure React 19 + TypeScript + Tailwind v4 + Zustand client bundle compiled by Vite with pre-compressed `.br` and `.gz` sidecar files. Contains zero Node runtime dependencies (`express`, `dotenv`, `@google/genai` removed) and communicates directly with `ainet_host` over `/api/*` (`127.0.0.1:3000`) and WebSocket (`ws://`/`wss://` `:8765`, using `WebCryptoVault` 26-bit limb ChaCha20-Poly1305 AEAD, `OffscreenCanvas`, and `WebCodecs VideoDecoder`).
 
-## 4. Packaging & Verification Pipeline (`scripts/`)
+## 5. Typed Build, Signing & Release CLI (`packages/ainet_cli/`)
 
-- **Unified CLI (`scripts/ainet.py`)**: Cross-platform Python entrypoint (`start`, `test`, `verify`, `build`, `sign`, `msix`, `publish`, `manifest`, `benchmark`) also wired into `package.json` `npm run` commands.
-- **Windows Host Agent (`scripts/build_release_binaries.py` + `agent/packaging.py`)**: Builds `--onedir` + standalone launcher artifacts via PyInstaller (`upx=False`), embeds manifests and icons, performs pure-Python Authenticode signing and MSIX packaging, and writes `SHA256SUMS.txt` and `RELEASE_MANIFEST.json`.
-- **Android APK (`scripts/build_android_app.py`)**: Compiles and signs native Flutter split/universal APKs aligned across version code `1200` (`0.120.00-beta`) with embedded 3D Cyber-Glass launcher mipmaps.
-- **Automated Tests**: Independently verified suites across Node/TypeScript (`npm test`, `npm run lint`), Python unittest (`agent/tests/`), and Flutter (`apps/mobile/test/`, including live Python daemon E2E loopback tests).
+- **`ainet` (`packages/ainet_cli/bin/ainet.dart`)**: Single cross-platform Dart CLI providing `sync-version`, `manifest` (canonical JSON + pure-Dart Ed25519 `.sig`), `sign` (Ed25519, PKCS#12 keystore setup, Windows Authenticode `signtool.exe` + Defender scan), `verify`, `build` (`--host-native`, `--host`, `--desktop-ui`, `--android`, `--web`, `--all`), `publish` (streaming HTTP uploads to GitHub Releases & GitLab Generic Packages/Releases), `benchmark` (binary sizes, cold start, RSS, LOC census, `ainet_core` microbenchmarks), and `test` (repository suite runner).

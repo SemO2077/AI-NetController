@@ -1,4 +1,4 @@
-// GENERATED FILE - DO NOT EDIT MANUALLY. Run `python scripts/sync_version.py`.
+// GENERATED FILE - DO NOT EDIT MANUALLY. Run `dart run packages/ainet_cli/bin/ainet.dart sync-version`.
 // ignore_for_file: constant_identifier_names
 
 const String kAppVersion = '0.130.0';

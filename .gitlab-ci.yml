@@ -38,41 +38,30 @@ web:test:
     paths:
       - apps/web/dist/
 
-agent:test:
+dart:test:
   stage: test
-  image: python:3.12-slim
+  image: dart:stable
   timeout: 10m
-  variables:
-    PYTHONFAULTHANDLER: "1"
-  cache:
-    key:
-      files:
-        - agent/requirements.txt
-    paths:
-      - .cache/pip/
   before_script:
-    - apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0
-    - pip install --cache-dir .cache/pip -r agent/requirements.txt
+    - dart pub get --directory=packages/ainet_core
+    - dart pub get --directory=packages/ainet_cli
+    - dart pub get --directory=apps/host/daemon
   script:
-    - python scripts/sync_version.py --check
-    - python -c "import glob, py_compile; [py_compile.compile(p, doraise=True) for p in sorted(glob.glob('scripts/*.py'))]"
-    - python -m unittest discover -s agent/tests -v
+    - dart run packages/ainet_cli/bin/ainet.dart sync-version --check
+    - cd packages/ainet_core && dart analyze && dart test && cd ../..
+    - cd packages/ainet_cli && dart analyze && dart test && cd ../..
+    - cd apps/host/daemon && dart analyze && dart test && cd ../../..
 
-mobile:test:
+flutter:test:
   stage: test
   image: ghcr.io/cirruslabs/flutter:stable
   timeout: 15m
   before_script:
-    - apt-get update && apt-get install -y --no-install-recommends python3 python3-venv python3-pip
-    - python3 -m venv /tmp/agent-venv
-    - /tmp/agent-venv/bin/pip install --no-cache-dir -r agent/requirements.txt
-    - export PATH="/tmp/agent-venv/bin:$PATH"
+    - dart pub get --directory=packages/ainet_core
+    - dart pub get --directory=apps/host/daemon
   script:
-    - export PATH="/tmp/agent-venv/bin:$PATH"
-    - cd apps/mobile
-    - flutter pub get
-    - flutter analyze --no-fatal-infos
-    - flutter test test/
+    - cd apps/host/desktop_ui && flutter pub get && flutter analyze --no-pub --no-fatal-infos && flutter test --no-pub && cd ../../..
+    - cd apps/mobile && flutter pub get && flutter analyze --no-pub --no-fatal-infos && flutter test --no-pub test/
 
 windows:build:
   stage: build
@@ -80,7 +69,7 @@ windows:build:
     - saas-windows-medium-amd64
   timeout: 25m
   needs:
-    - agent:test
+    - dart:test
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/
     - if: $CI_PIPELINE_SOURCE == "web"
@@ -88,35 +77,39 @@ windows:build:
   script:
     - |
       $ErrorActionPreference = "Stop"
-      python -m pip install --upgrade pip
-      pip install -r agent/requirements.txt
-      python scripts/sync_version.py --check
-      cmake -S native/win/launcher_shim -B native/win/launcher_shim/build
-      cmake --build native/win/launcher_shim/build --config Release
-      ctest --test-dir native/win/launcher_shim/build -C Release --output-on-failure
-      $tag = if ($env:CI_COMMIT_TAG) { $env:CI_COMMIT_TAG } else { python -c "from scripts._release_common import get_release_tag; print(get_release_tag())" }
+      dart pub get --directory=packages/ainet_core
+      dart pub get --directory=packages/ainet_cli
+      dart pub get --directory=apps/host/daemon
+      dart run packages/ainet_cli/bin/ainet.dart sync-version --check
+      dart run packages/ainet_cli/bin/ainet.dart build --host-native
+      ctest --test-dir native/win/ainet_native/build --output-on-failure
+      ctest --test-dir native/win/launcher_shim/build --output-on-failure
+      $ver = (Get-Content VERSION.json -Raw | ConvertFrom-Json).semver
+      $tag = if ($env:CI_COMMIT_TAG) { $env:CI_COMMIT_TAG } else { "v$ver" }
+      dart run packages/ainet_cli/bin/ainet.dart build --host --tag "$tag"
+      $exePath = "public/releases/$tag/AI_NetController_HostAgent_${tag}_win64.exe"
       if ($env:AI_CODESIGN_PFX_B64) {
         $pfxPath = Join-Path $env:TEMP "codesign.pfx"
         [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:AI_CODESIGN_PFX_B64))
         $env:AI_CODESIGN_PFX = $pfxPath
-        $env:AI_STRICT_CODESIGN = "1"
+        dart run packages/ainet_cli/bin/ainet.dart sign $exePath
       } elseif ($env:AI_CODESIGN_THUMBPRINT) {
-        $env:AI_STRICT_CODESIGN = "1"
+        dart run packages/ainet_cli/bin/ainet.dart sign $exePath
+      } else {
+        dart run packages/ainet_cli/bin/ainet.dart sign $exePath --allow-self-signed --skip-timestamp
       }
-      python scripts/build_release_binaries.py --exe-only --tag "$tag" --fast
   artifacts:
     name: "windows-agent-$CI_COMMIT_REF_SLUG"
     expire_in: 30 days
     paths:
       - public/releases/*/AI_NetController_HostAgent_*_win64.exe
-      - public/releases/*/AI_NetController_HostAgent_*_win64_portable.zip
 
 android:build:
   stage: build
   image: ghcr.io/cirruslabs/flutter:stable
   timeout: 20m
   needs:
-    - mobile:test
+    - flutter:test
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/
     - if: $CI_PIPELINE_SOURCE == "web"
@@ -124,6 +117,8 @@ android:build:
   script:
     - |
       set -euo pipefail
+      dart pub get --directory=packages/ainet_core
+      dart pub get --directory=packages/ainet_cli
       if [ -n "${AI_ANDROID_KEYSTORE_B64:-}" ]; then
         KS_PATH="/tmp/android_release.p12"
         echo "$AI_ANDROID_KEYSTORE_B64" | base64 --decode > "$KS_PATH"
@@ -134,7 +129,7 @@ android:build:
         echo "ERROR: AI_ANDROID_KEYSTORE_B64 is required for tagged release builds." >&2
         exit 1
       fi
-      python3 scripts/build_android_app.py --setup-gradle-only
+      dart run packages/ainet_cli/bin/ainet.dart build --setup-gradle-only
       cd apps/mobile
       flutter pub get
       flutter build apk --release --split-per-abi
@@ -147,17 +142,18 @@ android:build:
 
 package:upload:
   stage: release
-  image: python:3.12-slim
+  image: dart:stable
   timeout: 10m
   needs:
     - web:test
-    - agent:test
+    - dart:test
     - windows:build
     - android:build
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/
   before_script:
-    - pip install --no-cache-dir cryptography
+    - dart pub get --directory=packages/ainet_core
+    - dart pub get --directory=packages/ainet_cli
   script:
     - |
       set -euo pipefail
@@ -172,8 +168,8 @@ package:upload:
       if [ -n "${AI_MANIFEST_ED25519_KEY_B64:-}" ]; then
         REQ_SIG="--require-signature"
       fi
-      python3 scripts/update_release_manifest.py --tag "$CI_COMMIT_TAG" $REQ_SIG
-      python3 scripts/publish_gitlab_release.py --tag "$CI_COMMIT_TAG" --packages-only
+      dart run packages/ainet_cli/bin/ainet.dart manifest --tag "$CI_COMMIT_TAG" $REQ_SIG
+      dart run packages/ainet_cli/bin/ainet.dart publish --platform gitlab --tag "$CI_COMMIT_TAG" --packages-only
   artifacts:
     name: "release-manifest-$CI_COMMIT_REF_SLUG"
     expire_in: 30 days
@@ -200,9 +196,6 @@ release:publish:
       links:
         - name: "Windows Host Agent (Standalone .EXE)"
           url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_HostAgent_${CI_COMMIT_TAG}_win64.exe"
-          link_type: package
-        - name: "Windows Host Agent (Portable .ZIP)"
-          url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_HostAgent_${CI_COMMIT_TAG}_win64_portable.zip"
           link_type: package
         - name: "Android Universal Companion (.APK)"
           url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_${CI_COMMIT_TAG}.apk"

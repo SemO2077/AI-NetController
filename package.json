@@ -17,10 +17,10 @@
   },
   "type": "module",
   "scripts": {
-    "dev": "tsx apps/web/server.ts",
-    "dev:all": "npm run ainet -- start",
-    "start": "node -e \"const { spawnSync } = require('node:child_process'); const res = spawnSync(process.execPath, [require.resolve('tsx/cli'), 'apps/web/server.ts'], { stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production' } }); process.exit(res.error ? 1 : (res.status ?? 1));\"",
-    "ainet": "node -e \"const fs = require('node:fs'), path = require('node:path'), { spawnSync } = require('node:child_process'); const venvPy = process.platform === 'win32' ? path.join('.venv', 'Scripts', 'python.exe') : path.join('.venv', 'bin', 'python'); const py = fs.existsSync(venvPy) ? venvPy : (process.platform === 'win32' ? 'python' : 'python3'); const res = spawnSync(py, ['scripts/ainet.py', ...process.argv.slice(1)], { stdio: 'inherit' }); process.exit(res.error ? 1 : (res.status ?? 1));\" --",
+    "dev": "vite --config apps/web/vite.config.ts apps/web",
+    "dev:all": "dart run apps/host/daemon/bin/ainet_host.dart",
+    "start": "dart run apps/host/daemon/bin/ainet_host.dart",
+    "ainet": "dart run packages/ainet_cli/bin/ainet.dart --",
     "build": "vite build --config apps/web/vite.config.ts apps/web",
     "build:exe": "npm run ainet -- build --exe",
     "build:apk": "npm run ainet -- build --apk",
@@ -33,25 +33,21 @@
     "test": "tsx apps/web/src/tests/verifyPillars.ts && tsx apps/web/src/tests/stressTest.ts && tsx apps/web/src/tests/verifyCryptoAndSecurity.ts && tsx apps/web/src/tests/verifyAiCompanion.ts && tsx apps/web/src/tests/verifyStreamingPipeline.ts"
   },
   "dependencies": {
-    "@google/genai": "^3.3.0",
-    "dotenv": "^18.0.10",
-    "express": "^5.3.0",
     "lucide-react": "^1.73.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "tsx": "^4.23.15",
     "zustand": "^5.1.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
     "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
   }

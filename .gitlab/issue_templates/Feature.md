@@ -1,8 +1,9 @@
 ## Target Component
-- [ ] Host Agent (`agent/`)
-- [ ] Web Console / Server (`apps/web/`)
+- [ ] Host Daemon / Native (`apps/host/daemon/`, `native/win/`)
+- [ ] Desktop Control Center (`apps/host/desktop_ui/`)
+- [ ] Web Console SPA (`apps/web/`)
 - [ ] Mobile Companion (`apps/mobile/`)
-- [ ] Wire Protocol / Security (`docs/PROTOCOL.md`)
+- [ ] Wire Protocol / Security (`docs/PROTOCOL.md`, `packages/ainet_core/`)
 
 ## Problem Statement
 Describe the workflow limitation or missing capability.

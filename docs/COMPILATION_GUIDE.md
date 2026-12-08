@@ -1,10 +1,17 @@
 # Compilation & Release Packaging Guide
 
-Instructions for building the **AI NetController** (`v0.120.0` / Beta `0.120.00`) web bundle, Windows Host Agent binaries, and Android APKs from source using the unified pure-Python toolchain (`scripts/ainet.py` and `agent/packaging.py`).
+Instructions for building **AI NetController** (`v0.130.0` / Beta `0.130.00`) across C++20 native targets, the Dart Host Daemon, Flutter Desktop UI, Android APKs, and the slim Web Console SPA using the typed Dart CLI (`packages/ainet_cli/bin/ainet.dart`).
 
-## 1. Web Production Bundle (`apps/web/`)
+## 1. Prerequisites
 
-Prerequisites: Node.js `>= 22.0`, npm `>= 10.0`.
+| Target | Required Tooling |
+| :--- | :--- |
+| **Dart Core, Host Daemon & CLI** | Dart SDK `>= 3.5.0` |
+| **Windows C++20 Native (`ainet_native`, `launcher_shim`)** | Visual Studio 2022+ (`vcvars64.bat`, MSVC C++20), CMake, Ninja, Windows 10/11 SDK (`signtool.exe`) |
+| **Flutter Desktop UI & Android APK** | Flutter `>= 3.29`, JDK 17+ (`JAVA_HOME`), Android SDK (`ANDROID_HOME`) |
+| **Slim Web Console SPA** | Node.js `>= 22.0`, npm `>= 10.0` |
+
+## 2. Slim Web Console SPA (`apps/web/`)
 
 ```bash
 npm install
@@ -13,88 +20,83 @@ npm test
 npm run build
 ```
 
-Compiled static files are emitted to `apps/web/dist/` and served automatically by `npm start`.
+Compiled static files plus pre-compressed `.br` and `.gz` sidecars are emitted to `apps/web/dist/` and served automatically by `ainet_host` (`--web-dist apps/web/dist`).
 
-## 2. Windows Host Agent (`agent/`)
+## 3. Windows C++20 Native Targets (`native/win/`)
 
-Prerequisites: Windows 10/11 x64, Python 3.11+, Visual C++ Redistributable.
-
-### Automated EXE, Signing & MSIX Builders
+Builds `native/win/ainet_native/build/Release/ainet_native.dll` and `native/win/launcher_shim/build/Release/AI_NetController.exe` with `/W4 /WX`:
 
 ```bash
-# Instant Windows EXE & Portable ZIP builder
-python scripts/ainet.py build --exe
-# or via npm (forwards flags cleanly after `--`)
-npm run build:exe
-npm run build:exe -- --fast --onedir-only
-
-# Direct pure-Python signing & MSIX packaging (agent/packaging.py)
-python scripts/ainet.py sign agent/dist/AI_NetController_HostAgent
-python scripts/ainet.py msix
+dart run packages/ainet_cli/bin/ainet.dart build --host-native
 ```
 
-This packages the agent via PyInstaller (`agent/build_agent.spec`, warm incremental cache by default, `--onedir` + standalone EXE, `upx=False`, PerMonitorV2 manifest, 3D Cyber-Glass icons, and incremental Authenticode signing via `agent/packaging.py`), outputs `AI_NetController_HostAgent_v0.120.0_win64.exe` and `AI_NetController_HostAgent_v0.120.0_win64_portable.zip` to `public/releases/v0.120.0/`, and updates `SHA256SUMS.txt` and `RELEASE_MANIFEST.json`. Pass `--onedir-only` or `--fast` for rapid local dev iteration, or `--clean` to rebuild from a cold PyInstaller cache.
+Run C++20 unit tests:
 
-## 3. Android Companion Application (`apps/mobile/`)
+```powershell
+ctest --test-dir native/win/ainet_native/build --output-on-failure
+ctest --test-dir native/win/launcher_shim/build --output-on-failure
+```
 
-### Native Flutter APK Builder
+*(If Windows Smart App Control blocks unsigned test binaries locally, sign them with your persistent dev certificate using `ainet sign <path> --allow-self-signed --skip-timestamp --skip-defender`.)*
 
-Prerequisites: Flutter 3.29+ (`Dart 3.7+`), JDK 17+ (auto-detected from `JAVA_HOME`, Temurin 17/21, or Android Studio JBR), and Android SDK (`%LOCALAPPDATA%\Android\Sdk` / `ANDROID_HOME`).
+## 4. Dart Host Daemon & Flutter Desktop UI (`apps/host/`)
 
 ```bash
-# Full Split-ABI + Universal Release APK build (warm Gradle cache)
-python scripts/ainet.py build --apk
+# Compile standalone AOT Host Daemon executable (stages to public/releases/<tag>/ on Windows)
+dart run packages/ainet_cli/bin/ainet.dart build --host
+
+# Build Flutter Windows Desktop Control Center
+dart run packages/ainet_cli/bin/ainet.dart build --desktop-ui
+```
+
+To Authenticode-sign Windows executables/DLLs:
+
+```bash
+# Initialize persistent local signing keys outside git (Ed25519 + Android PKCS#12 + Windows PFX)
+dart run packages/ainet_cli/bin/ainet.dart sign --setup-keys
+
+# Sign with configured cert (AI_CODESIGN_THUMBPRINT / --pfx) or local dev cert
+dart run packages/ainet_cli/bin/ainet.dart sign apps/host/daemon/build/ainet_host.exe --allow-self-signed --skip-timestamp
+```
+
+## 5. Android Companion Application (`apps/mobile/`)
+
+```bash
+# Full Split-ABI + Universal Release APK build
+dart run packages/ainet_cli/bin/ainet.dart build --android
 # or via npm
 npm run build:apk
 
-# Fast arm64-v8a-only build (+ optional automatic ADB install to connected phone)
-python scripts/ainet.py build --apk --fast --install
-npm run build:apk -- --fast --install
+# Fast arm64-v8a-only build (+ optional ADB install to connected phone)
+dart run packages/ainet_cli/bin/ainet.dart build --android --fast --install
 ```
 
-Generated APKs are placed under `apps/mobile/build/app/outputs/flutter-apk/` and staged to `public/releases/v0.120.0/AI_NetController_v0.120.0_arm64-v8a.apk` and `public/releases/v0.120.0/AI_NetController_v0.120.0.apk` with updated `SHA256SUMS.txt` and `RELEASE_MANIFEST.json`.
+Generated APKs are placed under `apps/mobile/build/app/outputs/flutter-apk/` and staged to `public/releases/<tag>/` (gitignored) alongside updated `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and `RELEASE_MANIFEST.json.sig`.
 
-## 4. Unified Daemon Launcher & Live E2E Test Orchestrator
-
-To provision configuration, TLS certificates, Private LAN firewall rules (TCP `8765`, UDP `8766` `CST_DISCOVER_V1` LAN discovery, TCP `3000`, UDP `9` WoL), ADB reverse bridges, run automated tests, launch the Host Agent Daemon, and verify live WebSocket AEAD + UDP discovery readiness:
+## 6. Version Synchronization, Verification & Benchmarks
 
 ```bash
-# Launch daemon + test suite + live E2E probe + Web Console
-python scripts/ainet.py test
-npm run launch:test
+# Check or sync all 5 versioned files from root VERSION.json
+dart run packages/ainet_cli/bin/ainet.dart sync-version --check
+dart run packages/ainet_cli/bin/ainet.dart sync-version
 
-# Headless non-interactive self-test & live daemon verification (CI / smoke test)
-python scripts/ainet.py verify
-npm run verify:daemon
+# Verify version sync, Ed25519 manifest signature, and SHA256SUMS.txt
+dart run packages/ainet_cli/bin/ainet.dart verify
+
+# Run all repository test suites
+dart run packages/ainet_cli/bin/ainet.dart test
+
+# Generate binary size, cold start, RSS, LOC census, and ainet_core microbenchmark report
+dart run packages/ainet_cli/bin/ainet.dart benchmark --json bench.json --markdown bench.md
 ```
 
-## 5. Checksum Verification
-
-Verify release artifact integrity against `public/releases/v0.120.0/SHA256SUMS.txt`:
-
-```powershell
-Get-FileHash public\releases\v0.120.0\* -Algorithm SHA256
-```
-
-```bash
-sha256sum -c public/releases/v0.120.0/SHA256SUMS.txt
-```
-
-## 6. Publishing Releases (GitHub & GitLab)
-
-Publish SHA-256 verified release artifacts and checksums from `public/releases/<tag>/` to both mirrors using the unified CLI:
+## 7. Publishing Releases (GitHub & GitLab)
 
 ```bash
 # Preview release artifacts, checksums, and metadata without uploading
-python scripts/ainet.py publish --platform all --dry-run
+dart run packages/ainet_cli/bin/ainet.dart publish --platform all --dry-run
 
-# Publish to both GitHub Releases and GitLab Releases + Generic Packages
-python scripts/ainet.py publish --platform all --tag v0.120.0
-```
-
-You can also target a single mirror directly:
-
-```bash
-python scripts/publish_github_release.py --tag v0.120.0
-python scripts/publish_gitlab_release.py --tag v0.120.0
+# Regenerate signed schema-v2 manifest and publish to GitHub + GitLab
+dart run packages/ainet_cli/bin/ainet.dart manifest --tag v0.130.0 --require-signature
+dart run packages/ainet_cli/bin/ainet.dart publish --platform all --tag v0.130.0
 ```

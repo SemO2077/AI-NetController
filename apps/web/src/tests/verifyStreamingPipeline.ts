@@ -3,9 +3,7 @@
  */
 
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import {
   chacha20Poly1305Encrypt,
   chacha20Poly1305Decrypt,
@@ -89,15 +87,6 @@ function buildDirtyTile(x: number, y: number, w: number, h: number, data: Uint8A
   return out;
 }
 
-function resolvePythonBin(): string | null {
-  const repoRoot = process.cwd();
-  const winVenv = path.join(repoRoot, '.venv', 'Scripts', 'python.exe');
-  if (fs.existsSync(winVenv)) return winVenv;
-  const posixVenv = path.join(repoRoot, '.venv', 'bin', 'python');
-  if (fs.existsSync(posixVenv)) return posixVenv;
-  return process.platform === 'win32' ? 'python' : 'python3';
-}
-
 console.log('================================================================');
 console.log('  AI NetController - Streaming Protocol v2 & Crypto Verification');
 console.log('================================================================\n');
@@ -167,33 +156,20 @@ console.log('================================================================\n'
     `Decrypted ${iters} x 200KB frames in ${elapsedMs.toFixed(2)}ms (${perFrameMs.toFixed(2)} ms/frame, ${mbPerSec.toFixed(1)} MB/s)`
   );
 
-  // Python cryptography interoperability on Protocol v2 FLAG_FRAME_META (0x10) header
-  const pyBin = resolvePythonBin();
-  if (pyBin) {
-    const pyCheck = spawnSync(
-      pyBin,
-      [
-        '-c',
-        'import base64,json,sys; from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305; req=json.loads(sys.stdin.read()); c=ChaCha20Poly1305(base64.b64decode(req["k"])); pt=c.decrypt(base64.b64decode(req["n"]), base64.b64decode(req["ct"]), base64.b64decode(req["aad"])); print(len(pt))',
-      ],
-      {
-        input: JSON.stringify({
-          k: Buffer.from(key).toString('base64'),
-          n: Buffer.from(nonce).toString('base64'),
-          ct: Buffer.from(ct200k).toString('base64'),
-          aad: Buffer.from(aad).toString('base64'),
-        }),
-        encoding: 'utf-8',
-        timeout: 6000,
-      }
+  // Node OpenSSL ChaCha20-Poly1305 interoperability on Protocol v2 FLAG_FRAME_META (0x10) header
+  {
+    const decipher = crypto.createDecipheriv('chacha20-poly1305', key, nonce, { authTagLength: 16 });
+    decipher.setAAD(aad);
+    decipher.setAuthTag(ct200k.subarray(ct200k.length - 16));
+    const pt = Buffer.concat([
+      decipher.update(ct200k.subarray(0, ct200k.length - 16)),
+      decipher.final(),
+    ]);
+    check(
+      pt.length === frame200k.length && pt[0] === frame200k[0],
+      '26-bit Poly1305 <-> OpenSSL ChaCha20Poly1305',
+      `Node OpenSSL ChaCha20Poly1305 verified 200KB TS ciphertext & tag (${pt.length}B)`
     );
-    if (pyCheck.status === 0) {
-      check(
-        Number(pyCheck.stdout.trim()) === frame200k.length,
-        '26-bit Poly1305 <-> Python ChaCha20Poly1305',
-        `Python C-accelerated ChaCha20Poly1305 verified 200KB TS ciphertext & tag (${pyCheck.stdout.trim()}B)`
-      );
-    }
   }
 }
 

@@ -21,9 +21,6 @@ String _bytesToHex(List<int> bytes) => bytes
     .join();
 
 void main() {
-  final Directory repoRoot = resolveRepoRoot();
-  final String? pyBin = which('python') ?? which('python3');
-
   group('Ed25519Signer RFC 8032 vectors & PEM codec', () {
     test('RFC 8032 Section 7.1 test vector 1 (empty message)', () {
       final Uint8List seed = _hexToBytes(
@@ -74,40 +71,24 @@ void main() {
       );
     });
 
-    test('PKCS#8 PEM round-trip works in Dart and Python cryptography', () async {
+    test('PKCS#8 PEM round-trip preserves Ed25519 seed and public key', () {
       final Uint8List seed = Ed25519Signer.generateSeed();
       final String pem = Ed25519Signer.encodePkcs8Pem(seed);
       final Uint8List parsed = Ed25519Signer.parsePrivateKeyBytes(
         Uint8List.fromList(utf8.encode(pem)),
       );
       expect(parsed, equals(seed));
-
-      final String pubB64 = base64Encode(Ed25519Signer.publicKeyFromSeed(seed));
-      if (pyBin != null) {
-        final ProcessResult res = await Process.run(
-          pyBin,
-          <String>[
-            '-c',
-            '''
-import base64
-from cryptography.hazmat.primitives import serialization
-k = serialization.load_pem_private_key(${jsonEncode(pem)}.encode("ascii"), password=None)
-pub = k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-assert base64.b64encode(pub).decode("ascii") == ${jsonEncode(pubB64)}
-print("OK")
-''',
-          ],
-        );
-        expect(res.exitCode, 0, reason: '${res.stderr}${res.stdout}');
-        expect(res.stdout.toString().trim(), 'OK');
-      }
+      expect(
+        Ed25519Signer.publicKeyFromSeed(parsed),
+        equals(Ed25519Signer.publicKeyFromSeed(seed)),
+      );
     });
   });
 
-  group('Manifest canonical JSON & Ed25519 parity with scripts/ and ainet_core', () {
-    test('Dart manifest + signature are byte-identical to Python and verify in both ainet_core and Python', () async {
+  group('Manifest canonical JSON & Ed25519 verification with ainet_core', () {
+    test('Dart manifest + signature are deterministic and verify in ainet_core and ainet verify', () async {
       final Directory tmpDir =
-          Directory.systemTemp.createTempSync('ainet_manifest_parity_');
+          Directory.systemTemp.createTempSync('ainet_manifest_test_');
       addTearDown(() {
         if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
       });
@@ -122,9 +103,8 @@ print("OK")
       const String fakeCertSha =
           '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
-      // Prepare two identical fake repo roots (one for Dart, one for Python)
-      final Directory dartFakeRoot = Directory(p.join(tmpDir.path, 'dart_root'));
-      final Directory pyFakeRoot = Directory(p.join(tmpDir.path, 'py_root'));
+      final Directory fakeRootA = Directory(p.join(tmpDir.path, 'root_a'));
+      final Directory fakeRootB = Directory(p.join(tmpDir.path, 'root_b'));
 
       final Map<String, dynamic> versionJson = <String, dynamic>{
         'semver': '0.130.0',
@@ -137,7 +117,7 @@ print("OK")
         'releaseManifestEd25519PubkeyB64': pubB64,
       };
 
-      for (final Directory r in <Directory>[dartFakeRoot, pyFakeRoot]) {
+      for (final Directory r in <Directory>[fakeRootA, fakeRootB]) {
         r.createSync(recursive: true);
         File(p.join(r.path, 'VERSION.json'))
             .writeAsStringSync('${prettyJsonEncode(versionJson)}\n');
@@ -152,9 +132,9 @@ print("OK")
             .writeAsBytesSync(utf8.encode('PK_UNIVERSAL_APK_PAYLOAD'));
       }
 
-      // 1. Generate via Dart CLI
-      final Map<String, dynamic> dartManifest = await updateReleaseManifest(
-        repoRoot: dartFakeRoot,
+      // 1. Generate via Dart CLI on both identical fake roots
+      final Map<String, dynamic> manifestA = await updateReleaseManifest(
+        repoRoot: fakeRootA,
         relTag: relTag,
         androidCertSha256: fakeCertSha,
         ed25519KeyPath: keyFile,
@@ -163,35 +143,62 @@ print("OK")
         environment: const <String, String>{},
         out: StringBuffer(),
       );
-      expect(dartManifest['schemaVersion'], 2);
-      expect(dartManifest['androidVersionCode'], 130000);
-      expect(dartManifest['androidCertSha256'], fakeCertSha);
+      await updateReleaseManifest(
+        repoRoot: fakeRootB,
+        relTag: relTag,
+        androidCertSha256: fakeCertSha,
+        ed25519KeyPath: keyFile,
+        requireSignature: true,
+        publishedAt: fixedPublishedAt,
+        environment: const <String, String>{},
+        out: StringBuffer(),
+      );
 
-      final Directory dartRelDir =
-          Directory(p.join(dartFakeRoot.path, 'public', 'releases', relTag));
-      final File dartManifestFile =
-          File(p.join(dartRelDir.path, 'RELEASE_MANIFEST.json'));
-      final File dartSigFile =
-          File(p.join(dartRelDir.path, 'RELEASE_MANIFEST.json.sig'));
-      final File dartSumsFile = File(p.join(dartRelDir.path, 'SHA256SUMS.txt'));
+      expect(manifestA['schemaVersion'], 2);
+      expect(manifestA['androidVersionCode'], 130000);
+      expect(manifestA['androidCertSha256'], fakeCertSha);
 
-      expect(dartManifestFile.existsSync(), isTrue);
-      expect(dartSigFile.existsSync(), isTrue);
-      expect(dartSumsFile.existsSync(), isTrue);
+      final Directory relDirA =
+          Directory(p.join(fakeRootA.path, 'public', 'releases', relTag));
+      final Directory relDirB =
+          Directory(p.join(fakeRootB.path, 'public', 'releases', relTag));
+      final File manifestFile =
+          File(p.join(relDirA.path, 'RELEASE_MANIFEST.json'));
+      final File sigFile =
+          File(p.join(relDirA.path, 'RELEASE_MANIFEST.json.sig'));
+      final File sumsFile = File(p.join(relDirA.path, 'SHA256SUMS.txt'));
 
-      // 2. Verify Dart manifest + sig via `ainet_core` verifyAndParseManifest
+      expect(manifestFile.existsSync(), isTrue);
+      expect(sigFile.existsSync(), isTrue);
+      expect(sumsFile.existsSync(), isTrue);
+
+      // 2. Assert byte-for-byte reproducibility (RFC 8032 deterministic signing)
+      expect(
+        sumsFile.readAsBytesSync(),
+        equals(File(p.join(relDirB.path, 'SHA256SUMS.txt')).readAsBytesSync()),
+      );
+      expect(
+        manifestFile.readAsBytesSync(),
+        equals(File(p.join(relDirB.path, 'RELEASE_MANIFEST.json')).readAsBytesSync()),
+      );
+      expect(
+        sigFile.readAsBytesSync(),
+        equals(File(p.join(relDirB.path, 'RELEASE_MANIFEST.json.sig')).readAsBytesSync()),
+      );
+
+      // 3. Verify Dart manifest + sig via `ainet_core` verifyAndParseManifest
       final ReleaseManifest verified = verifyAndParseManifest(
-        rawManifestBytes: dartManifestFile.readAsBytesSync(),
-        signatureB64: dartSigFile.readAsStringSync().trim(),
+        rawManifestBytes: manifestFile.readAsBytesSync(),
+        signatureB64: sigFile.readAsStringSync().trim(),
         publicKeyB64: pubB64,
         sourceMirror: 'local',
       );
       expect(verified.tag, relTag);
       expect(verified.artifacts.length, 3);
 
-      // 3. Verify via `ainet verify` command
+      // 4. Verify via `ainet verify` command
       final VerifyResult cliVerify = await verifyReleaseAndRepo(
-        repoRoot: dartFakeRoot,
+        repoRoot: fakeRootA,
         tag: relTag,
         checkVersionSync: false,
         out: StringBuffer(),
@@ -199,74 +206,20 @@ print("OK")
       );
       expect(cliVerify.ok, isTrue, reason: '${cliVerify.errors}');
 
-      // 4. Verify Dart canonical JSON + signature with Python scripts/update_release_manifest.py
-      //    AND generate the same manifest with Python to assert byte-for-byte identity!
-      expect(pyBin, isNotNull);
-      final Directory pyRelDir =
-          Directory(p.join(pyFakeRoot.path, 'public', 'releases', relTag));
-      final ProcessResult pyRes = await Process.run(
-        pyBin!,
-        <String>[
-          '-c',
-          '''
-import base64, json, os, sys
-from pathlib import Path
-from unittest import mock
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+      // 5. Tamper manifest -> `ainet verify` must fail closed
+      final Map<String, dynamic> tampered =
+          Map<String, dynamic>.from(jsonDecode(manifestFile.readAsStringSync()) as Map);
+      tampered['version'] = '0.999.9';
+      manifestFile.writeAsStringSync('${prettyJsonEncode(tampered, sortKeys: true)}\n');
 
-sys.path.insert(0, ${jsonEncode(repoRoot.path)})
-import scripts.update_release_manifest as urm
-
-# Step A: Verify Dart-generated manifest + signature using Python canonical_manifest_bytes + cryptography
-dart_rel = Path(${jsonEncode(dartRelDir.path)})
-loaded = json.loads((dart_rel / "RELEASE_MANIFEST.json").read_text(encoding="utf-8"))
-sig = base64.b64decode((dart_rel / "RELEASE_MANIFEST.json.sig").read_text(encoding="utf-8").strip())
-pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(${jsonEncode(pubB64)}))
-pub.verify(sig, urm.canonical_manifest_bytes(loaded))
-
-# Step B: Generate manifest in py_root with identical inputs
-py_root = Path(${jsonEncode(pyFakeRoot.path)})
-py_rel = Path(${jsonEncode(pyRelDir.path)})
-with (
-    mock.patch.object(urm, "ROOT_DIR", py_root),
-    mock.patch.object(urm, "resolve_release_dir", return_value=py_rel),
-    mock.patch.object(urm, "load_version_manifest", return_value=${jsonEncode(versionJson)}),
-    mock.patch.dict(os.environ, {}, clear=True),
-):
-    urm.update_manifest(
-        ${jsonEncode(relTag)},
-        android_cert_sha256=${jsonEncode(fakeCertSha)},
-        ed25519_key_path=Path(${jsonEncode(keyFile.path)}),
-        require_signature=True,
-        published_at=${jsonEncode(fixedPublishedAt)},
-    )
-print("PARITY_OK")
-''',
-        ],
+      final VerifyResult tamperedVerify = await verifyReleaseAndRepo(
+        repoRoot: fakeRootA,
+        tag: relTag,
+        checkVersionSync: false,
+        out: StringBuffer(),
+        err: StringBuffer(),
       );
-      expect(
-        pyRes.exitCode,
-        0,
-        reason: 'Python manifest parity check failed: ${pyRes.stderr}${pyRes.stdout}',
-      );
-      expect(pyRes.stdout.toString(), contains('PARITY_OK'));
-
-      // Assert byte-for-byte identity between Dart and Python outputs!
-      expect(
-        dartSumsFile.readAsBytesSync(),
-        equals(File(p.join(pyRelDir.path, 'SHA256SUMS.txt')).readAsBytesSync()),
-        reason: 'SHA256SUMS.txt must be byte-identical',
-      );
-      expect(
-        dartManifestFile.readAsBytesSync(),
-        equals(File(p.join(pyRelDir.path, 'RELEASE_MANIFEST.json')).readAsBytesSync()),
-        reason: 'RELEASE_MANIFEST.json must be byte-identical',
-      );
-      expect(
-        dartSigFile.readAsBytesSync(),
-        equals(File(p.join(pyRelDir.path, 'RELEASE_MANIFEST.json.sig')).readAsBytesSync()),
-        reason: 'RELEASE_MANIFEST.json.sig must be byte-identical (RFC 8032 deterministic)',
-      );
+      expect(tamperedVerify.ok, isFalse);
     });
   });
 }

@@ -18,8 +18,8 @@ final RegExp kSemverCoreRe = RegExp(
 final RegExp kGithubRepoRe = RegExp(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$');
 final RegExp kSha256HexRe = RegExp(r'^[0-9a-fA-F]{64}$');
 
-/// Finds the repository root by walking upward from [startDir] (or CWD)
-/// looking for `VERSION.json` or `pubspec.yaml` + `scripts/`.
+/// Finds the repository root by walking upward from CWD
+/// looking for `VERSION.json` or `package.json` + `packages/`.
 Directory resolveRepoRoot([String? explicitRoot]) {
   if (explicitRoot != null && explicitRoot.trim().isNotEmpty) {
     final Directory dir = Directory(explicitRoot).absolute;
@@ -32,8 +32,8 @@ Directory resolveRepoRoot([String? explicitRoot]) {
   Directory cur = Directory.current.absolute;
   while (true) {
     final File versionFile = File(p.join(cur.path, 'VERSION.json'));
-    final Directory scriptsDir = Directory(p.join(cur.path, 'scripts'));
-    if (versionFile.existsSync() || scriptsDir.existsSync()) {
+    final Directory packagesDir = Directory(p.join(cur.path, 'packages'));
+    if (versionFile.existsSync() || packagesDir.existsSync()) {
       return cur;
     }
     final Directory parent = cur.parent;

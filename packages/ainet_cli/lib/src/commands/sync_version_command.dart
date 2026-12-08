@@ -58,7 +58,7 @@ class SyncVersionResult {
   final List<String> changedOrDrifted;
 }
 
-/// Parses and validates root `VERSION.json` matching `scripts/sync_version.py`.
+/// Parses and validates root `VERSION.json`.
 VersionMeta parseVersionManifest(Directory repoRoot) {
   final File versionFile = File(p.join(repoRoot.path, 'VERSION.json'));
   if (!versionFile.existsSync()) {
@@ -171,99 +171,9 @@ VersionMeta parseVersionManifest(Directory repoRoot) {
   return (content: updated, eol: read.eol);
 }
 
-({String content, String eol}) _renderVersionInfoTxt(
-  File path,
-  VersionMeta meta,
-) {
-  final ({String text, String eol}) read = readWithEol(path);
-  final String descVer = meta.major == 0
-      ? 'v0.${meta.minor.toString().padLeft(2, '0')}.${meta.patch.toString().padLeft(2, '0')} Beta'
-      : meta.tag;
-  String updated = read.text;
-  updated = updated.replaceAll(
-    RegExp(r'filevers=\([^)]+\)'),
-    'filevers=${meta.quadTuple}',
-  );
-  updated = updated.replaceAll(
-    RegExp(r'prodvers=\([^)]+\)'),
-    'prodvers=${meta.quadTuple}',
-  );
-  updated = updated.replaceAll(
-    RegExp(r"StringStruct\('FileDescription',\s*'[^']*'\)"),
-    "StringStruct('FileDescription', 'AI NetController Host Agent Daemon ($descVer)')",
-  );
-  updated = updated.replaceAll(
-    RegExp(r"StringStruct\('FileVersion',\s*'[^']*'\)"),
-    "StringStruct('FileVersion', '${meta.quad}')",
-  );
-  updated = updated.replaceAll(
-    RegExp(r"StringStruct\('ProductVersion',\s*'[^']*'\)"),
-    "StringStruct('ProductVersion', '${meta.quad}')",
-  );
-  return (content: updated, eol: read.eol);
-}
-
-({String content, String eol}) _renderAppManifestXml(
-  File path,
-  VersionMeta meta,
-) {
-  final ({String text, String eol}) read = readWithEol(path);
-  final RegExp re = RegExp(
-    r'(<assemblyIdentity\b[^>]*?\bversion=")[^"]*(")',
-    dotAll: true,
-  );
-  if (!re.hasMatch(read.text)) {
-    throw FormatException(
-      'Could not locate <assemblyIdentity version=...> in ${path.path}',
-    );
-  }
-  final String updated = read.text.replaceFirstMapped(
-    re,
-    (Match m) => '${m.group(1)}${meta.quad}${m.group(2)}',
-  );
-  return (content: updated, eol: read.eol);
-}
-
-({String content, String eol}) _renderAppxManifestXml(
-  File path,
-  VersionMeta meta,
-) {
-  final ({String text, String eol}) read = readWithEol(path);
-  final RegExp re = RegExp(
-    r'(<Identity\b[^>]*?\bVersion=")[^"]*(")',
-    dotAll: true,
-  );
-  if (!re.hasMatch(read.text)) {
-    throw FormatException(
-      'Could not locate <Identity Version=...> in ${path.path}',
-    );
-  }
-  final String updated = read.text.replaceFirstMapped(
-    re,
-    (Match m) => '${m.group(1)}${meta.quad}${m.group(2)}',
-  );
-  return (content: updated, eol: read.eol);
-}
-
-({String content, String eol}) _renderAgentVersionPy(VersionMeta meta) {
-  final String content =
-      '# GENERATED FILE - DO NOT EDIT MANUALLY. Run `python scripts/sync_version.py`.\n'
-      'APP_VERSION = ${prettyJsonEncode(meta.semver, ensureAscii: true)}\n'
-      'APP_VERSION_TAG = ${prettyJsonEncode(meta.tag, ensureAscii: true)}\n'
-      'APP_VERSION_LABEL = ${prettyJsonEncode(meta.betaLabel, ensureAscii: true)}\n'
-      'APP_VERSION_BETA_SHORT = ${prettyJsonEncode(meta.label, ensureAscii: true)}\n'
-      'ANDROID_VERSION_CODE = ${meta.androidVersionCode}\n'
-      'PROTOCOL_VERSION = ${meta.protocolVersion}\n'
-      'MIN_COMPATIBLE_CLIENT = ${prettyJsonEncode(meta.minCompatibleClient, ensureAscii: true)}\n'
-      'MIN_COMPATIBLE_AGENT = ${prettyJsonEncode(meta.minCompatibleAgent, ensureAscii: true)}\n'
-      'RELEASE_CHANNEL = ${prettyJsonEncode(meta.channel, ensureAscii: true)}\n'
-      'RELEASE_MANIFEST_ED25519_PUBKEY_B64 = ${prettyJsonEncode(meta.pubkeyB64, ensureAscii: true)}\n';
-  return (content: content, eol: '\n');
-}
-
 ({String content, String eol}) _renderWebVersionTs(VersionMeta meta) {
   final String content =
-      '// GENERATED FILE - DO NOT EDIT MANUALLY. Run `python scripts/sync_version.py`.\n'
+      '// GENERATED FILE - DO NOT EDIT MANUALLY. Run `dart run packages/ainet_cli/bin/ainet.dart sync-version`.\n'
       "export const APP_VERSION = '${meta.semver}';\n"
       r'export const APP_VERSION_TAG = `v${APP_VERSION}`;'
       '\n'
@@ -303,7 +213,7 @@ VersionMeta parseVersionManifest(Directory repoRoot) {
 
 ({String content, String eol}) _renderMobileVersionDart(VersionMeta meta) {
   final String content =
-      '// GENERATED FILE - DO NOT EDIT MANUALLY. Run `python scripts/sync_version.py`.\n'
+      '// GENERATED FILE - DO NOT EDIT MANUALLY. Run `dart run packages/ainet_cli/bin/ainet.dart sync-version`.\n'
       '// ignore_for_file: constant_identifier_names\n'
       '\n'
       "const String kAppVersion = '${meta.semver}';\n"
@@ -319,7 +229,7 @@ VersionMeta parseVersionManifest(Directory repoRoot) {
   return (content: content, eol: '\n');
 }
 
-/// Synchronizes (or checks) all 9 versioned files from `VERSION.json`.
+/// Synchronizes (or checks) all 5 versioned files from `VERSION.json`.
 SyncVersionResult syncAllVersions(
   Directory repoRoot, {
   bool checkOnly = false,
@@ -351,31 +261,6 @@ SyncVersionResult syncAllVersions(
             f(<String>['apps', 'mobile', 'pubspec.yaml']),
             meta,
           ),
-        ),
-        (
-          path: f(<String>['agent', 'version_info.txt']),
-          rendered: _renderVersionInfoTxt(
-            f(<String>['agent', 'version_info.txt']),
-            meta,
-          ),
-        ),
-        (
-          path: f(<String>['agent', 'app_manifest.xml']),
-          rendered: _renderAppManifestXml(
-            f(<String>['agent', 'app_manifest.xml']),
-            meta,
-          ),
-        ),
-        (
-          path: f(<String>['agent', 'AppxManifest.xml']),
-          rendered: _renderAppxManifestXml(
-            f(<String>['agent', 'AppxManifest.xml']),
-            meta,
-          ),
-        ),
-        (
-          path: f(<String>['agent', '_version.py']),
-          rendered: _renderAgentVersionPy(meta),
         ),
         (
           path: f(<String>['apps', 'web', 'src', 'constants', 'version.ts']),

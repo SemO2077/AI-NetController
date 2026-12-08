@@ -295,7 +295,7 @@ int _dirSizeBytes(Directory dir) {
   int totalCodeLines,
 }) computeLocCensus(Directory repoRoot) {
   final Map<String, LanguageLocStats> byLang = <String, LanguageLocStats>{};
-  final List<String> roots = <String>['packages', 'apps', 'native', 'agent', 'scripts'];
+  final List<String> roots = <String>['packages', 'apps', 'native'];
 
   void walk(Directory dir) {
     List<FileSystemEntity> entries;

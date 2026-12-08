@@ -1,11 +1,11 @@
 # `ainet_cli` — AI NetController Typed Dart CLI
 
-Cross-platform typed Dart CLI (`bin/ainet.dart`) porting the repository release, versioning, signing, build, publishing, benchmarking, and test-orchestration scripts (`scripts/*.py`) while sharing canonical manifest & cryptographic primitives from `packages/ainet_core`.
+Cross-platform typed Dart CLI (`bin/ainet.dart`) handling repository release, versioning, signing, build, publishing, benchmarking, and test-orchestration while sharing canonical manifest & cryptographic primitives from `packages/ainet_core`.
 
 ## Commands
 
 - `ainet sync-version [--check] [--root <dir>]`
-  Synchronizes all 9 versioned files from root `VERSION.json` byte-compatibly with `scripts/sync_version.py`, preserving original file EOLs and writing atomically.
+  Synchronizes all 5 versioned files from root `VERSION.json`, preserving original file EOLs and writing atomically.
 - `ainet manifest [--tag vX.Y.Z] [--android-cert-sha256 <hex>] [--ed25519-key <path>] [--require-signature]`
   Regenerates `public/releases/<tag>/SHA256SUMS.txt`, schema-v2 `RELEASE_MANIFEST.json`, and `RELEASE_MANIFEST.json.sig` (canonical JSON signed with pure-Dart RFC 8032 Ed25519 and verified against `ainet_core`).
 - `ainet sign`
@@ -20,7 +20,7 @@ Cross-platform typed Dart CLI (`bin/ainet.dart`) porting the repository release,
   Symmetric GitHub Releases + GitLab Generic Packages/Releases publisher using SHA-256 pre-flight validation and streaming HTTP uploads (`http.StreamedRequest`).
 - `ainet benchmark [--json <path>] [--markdown <path>] [--format markdown|json] [--skip-runtime]`
   Measures executable/bundle sizes, cold-start latency, idle RSS, repository LOC census, and `ainet_core` X25519 / ChaCha20-Poly1305 / CommandAstFirewall microbenchmarks.
-- `ainet test [--suite all|core|cli|host-daemon|host-ui|mobile|web|native|python] [--json] [--verbose]`
+- `ainet test [--suite all|core|cli|host-daemon|host-ui|mobile|web|native] [--json] [--verbose]`
   Discovers and executes repository test suites and prints a pass/fail/skip summary.
 
 ## Platform / External Tool Dependencies

@@ -51,32 +51,6 @@ class SuiteSpec {
   final String? skipReason;
 }
 
-String? _resolvePythonBin(Directory repoRoot) {
-  final List<File> venvCands = <File>[
-    File(
-      p.join(
-        repoRoot.path,
-        '.venv',
-        Platform.isWindows ? 'Scripts' : 'bin',
-        Platform.isWindows ? 'python.exe' : 'python',
-      ),
-    ),
-    File(
-      p.join(
-        repoRoot.path,
-        'agent',
-        '.venv',
-        Platform.isWindows ? 'Scripts' : 'bin',
-        Platform.isWindows ? 'python.exe' : 'python',
-      ),
-    ),
-  ];
-  for (final File f in venvCands) {
-    if (f.existsSync()) return f.path;
-  }
-  return which('python') ?? which('python3');
-}
-
 /// Discovers runnable test suites across the repository.
 List<SuiteSpec> discoverTestSuites(
   Directory repoRoot, {
@@ -86,7 +60,6 @@ List<SuiteSpec> discoverTestSuites(
   final String? flutterBin = resolveFlutterBin(repoRoot);
   final String npmCmd = Platform.isWindows ? 'npm.cmd' : 'npm';
   final String? npmBin = which(npmCmd);
-  final String? pyBin = _resolvePythonBin(repoRoot);
   final String? ctestBin = which('ctest');
 
   bool wanted(String id) => filter == null || filter.isEmpty || filter.contains(id);
@@ -206,23 +179,6 @@ List<SuiteSpec> discoverTestSuites(
     }
   }
 
-  if (wanted('python')) {
-    final File pipelineTests = File(
-      p.join(repoRoot.path, 'scripts', 'test_release_pipeline.py'),
-    );
-    specs.add(
-      SuiteSpec(
-        name: 'python:release-pipeline',
-        workingDir: repoRoot.path,
-        executable: pyBin ?? 'python',
-        arguments: const <String>['-m', 'unittest', 'scripts/test_release_pipeline.py', '-v'],
-        skipReason: !pipelineTests.existsSync()
-            ? 'scripts/test_release_pipeline.py not found'
-            : (pyBin == null ? 'python interpreter not found' : null),
-      ),
-    );
-  }
-
   return specs;
 }
 
@@ -306,7 +262,7 @@ class TestCommand extends Command<int> {
         'suite',
         defaultsTo: const <String>['all'],
         help:
-            'Suites to run: all, core, cli, host-daemon, host-ui, mobile, web, native, python.',
+            'Suites to run: all, core, cli, host-daemon, host-ui, mobile, web, native.',
       )
       ..addFlag('verbose', abbr: 'v', negatable: false, help: 'Print full test output.')
       ..addFlag('json', negatable: false, help: 'Emit JSON summary.')
@@ -322,7 +278,7 @@ class TestCommand extends Command<int> {
 
   @override
   String get description =>
-      'Run all repository test suites (Dart, Flutter, Web, Native CTest, Python) and summarize results.';
+      'Run all repository test suites (Dart, Flutter, Web, Native CTest) and summarize results.';
 
   @override
   Future<int> run() async {

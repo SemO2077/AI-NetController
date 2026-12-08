@@ -1,11 +1,8 @@
 /**
- * AI NetController - Cryptographic Vault, Python Interop & SSRF Guard Verification Suite
+ * AI NetController - Cryptographic Vault, Node Crypto Interop & SSRF Guard Verification Suite
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import {
   x25519,
   chacha20Poly1305Encrypt,
@@ -29,9 +26,7 @@ import {
   inspectCommandSecurity,
   saveAuthToken,
 } from '../services/securityService.ts';
-import { isTrustedControlHostHeader } from '../../server.ts';
 import { compareSemver } from '../utils/semver.ts';
-import { selectLatestReleaseRecord, verifyManifestEd25519, canonicalizeManifestJson } from '../../releaseUpdater.ts';
 import {
   applyUpdateExecutionOutcome,
   reconcileUpdateComponentsFromServer,
@@ -67,13 +62,30 @@ function bytesToHex(bytes: Uint8Array): string {
     .join('');
 }
 
-function resolvePythonBin(): string {
-  const repoRoot = process.cwd();
-  const winVenv = path.join(repoRoot, '.venv', 'Scripts', 'python.exe');
-  if (fs.existsSync(winVenv)) return winVenv;
-  const posixVenv = path.join(repoRoot, '.venv', 'bin', 'python');
-  if (fs.existsSync(posixVenv)) return posixVenv;
-  return process.platform === 'win32' ? 'python' : 'python3';
+// SPKI/PKCS8 DER prefixes for raw 32-byte X25519 keys in Node.js crypto
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
+
+function nodeX25519FromRawPub(pubRaw: Uint8Array): crypto.KeyObject {
+  return crypto.createPublicKey({
+    key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(pubRaw)]),
+    format: 'der',
+    type: 'spki',
+  });
+}
+
+function nodeX25519RawPub(pubKey: crypto.KeyObject): Uint8Array {
+  const der = pubKey.export({ format: 'der', type: 'spki' }) as Buffer;
+  return new Uint8Array(der.subarray(der.length - 32));
+}
+
+function nodeX25519Shared(privKey: crypto.KeyObject, peerPubRaw: Uint8Array): Uint8Array {
+  return new Uint8Array(
+    crypto.diffieHellman({
+      privateKey: privKey,
+      publicKey: nodeX25519FromRawPub(peerPubRaw),
+    })
+  );
 }
 
 console.log('================================================================');
@@ -163,217 +175,161 @@ console.log('================================================================\n'
   );
 }
 
-// 4. Cross-Language TS WebCryptoVault <-> Python HostCryptoVault & CST-PAIR-X25519-V1 Interop
+// 4. TS WebCryptoVault <-> Node OpenSSL Crypto (X25519 + HKDF-SHA256 + ChaCha20-Poly1305) & CST-PAIR-X25519-V1 Interop
 {
-  const pyBin = resolvePythonBin();
   const psk = 'interop_test_psk_0123456789abcdef';
+  const pskBuf = Buffer.from(psk, 'utf-8');
   const vault = new WebCryptoVault(psk);
   const initPayload = vault.createMutualInitPayload();
 
   const pairSession = createEncryptedPairInit('WebInteropHarness');
   const pin = '654321';
 
-  const pyStep1Script = `
-import base64, hashlib, hmac, json, os, secrets, struct, sys
-sys.path.insert(0, os.path.join(os.getcwd(), "agent"))
-from crypto_vault import (
-    HostCryptoVault,
-    FallbackCurve25519,
-    FallbackChaCha20Poly1305,
-    hkdf_extract_and_expand,
-)
+  // Host side simulated using Node OpenSSL native crypto
+  const cliChal = Buffer.from(initPayload.subarray(18, 34));
+  const hostKp = crypto.generateKeyPairSync('x25519');
+  const hostPubRaw = nodeX25519RawPub(hostKp.publicKey);
+  const hostN2 = crypto.randomBytes(16);
+  const protocolMagic = Buffer.from('CST_ECDH_V2', 'ascii');
+  const core59 = Buffer.concat([protocolMagic, Buffer.from(hostPubRaw), hostN2]);
+  const chalMac = crypto
+    .createHmac('sha256', pskBuf)
+    .update(Buffer.concat([Buffer.from('CST_HOST_CHAL_M:', 'ascii'), cliChal, core59]))
+    .digest();
+  const chal91 = new Uint8Array(Buffer.concat([core59, chalMac]));
 
-req = json.loads(sys.stdin.read())
-psk = req["psk"].encode("utf-8")
-init_bytes = base64.b64decode(req["init_b64"])
-assert init_bytes[:18] == b"INIT_ECDH_VAULT_M:", "Bad mutual init prefix"
-cli_chal = init_bytes[18:34]
+  // Downgrade guard: 59-byte unauthenticated challenge must be rejected
+  const downgrade59Vault = new WebCryptoVault(psk);
+  const rejected59 = downgrade59Vault.processHostChallenge(chal91.subarray(0, 59));
+  downgrade59Vault.close();
+  assert(
+    rejected59 === null,
+    'Mutual ECDH Anti-Downgrade',
+    'WebCryptoVault strictly rejects 59-byte unauthenticated ECDH challenge'
+  );
 
-# Save deterministic host state across step via exported priv/n2 (or complete inline using deterministic second step)
-hv = HostCryptoVault(psk)
-core59 = hv.create_handshake_challenge()
-mac = hmac.new(psk, b"CST_HOST_CHAL_M:" + cli_chal + core59, hashlib.sha256).digest()
-chal91 = core59 + mac
+  const resp80 = vault.processHostChallenge(chal91);
+  assert(
+    resp80 !== null && resp80.length === 80,
+    'TS<->OpenSSL ECDH',
+    'WebCryptoVault verified 91-byte mutual MAC and produced 80-byte response'
+  );
 
-# Also prepare pairing state
-cli_pub = base64.b64decode(req["pair_cli_pub"])
-cli_n1 = base64.b64decode(req["pair_cli_nonce"])
-srv_priv, srv_pub = FallbackCurve25519.generate_keypair()
-srv_n2 = secrets.token_bytes(16)
-shared = FallbackCurve25519.compute_shared_secret(srv_priv, cli_pub)
-pair_key = hkdf_extract_and_expand(cli_n1 + srv_n2, shared, b"CST_PAIR_WRAP_V1", 32)
-pair_aad = b"CST_PAIR_V1" + cli_pub + srv_pub + cli_n1 + srv_n2
+  if (resp80) {
+    vault.confirmEstablished();
+    const tsPacket = vault.encryptWirePacket(0x04, new TextEncoder().encode('echo hello-aead'), 1);
 
-# Serialize host secrets transiently to stdin-echoed hex for step 2 in this in-memory test
-if hasattr(hv, "_priv_obj") and hv._priv_obj is not None:
-    from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, NoEncryption
-    hv_priv_bytes = hv._priv_obj.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-else:
-    hv_priv_bytes = bytes(hv._priv_bytes)
+    // Host verifies resp80 and derives twin directional keys via Node crypto
+    const cliPubRaw = resp80.subarray(0, 32);
+    const cliN1 = resp80.subarray(32, 48);
+    const cliMac = resp80.subarray(48, 80);
+    const expectedCliMac = crypto
+      .createHmac('sha256', pskBuf)
+      .update(Buffer.concat([protocolMagic, Buffer.from(hostPubRaw), Buffer.from(cliPubRaw), Buffer.from(cliN1), hostN2]))
+      .digest();
+    const macOk = crypto.timingSafeEqual(Buffer.from(cliMac), expectedCliMac);
 
-print(json.dumps({
-    "chal91_b64": base64.b64encode(chal91).decode("ascii"),
-    "hv_priv_b64": base64.b64encode(hv_priv_bytes).decode("ascii"),
-    "hv_pub_b64": base64.b64encode(hv._pub_bytes).decode("ascii"),
-    "hv_n2_b64": base64.b64encode(hv.host_nonce_n2).decode("ascii"),
-    "pair_host_pub_b64": base64.b64encode(srv_pub).decode("ascii"),
-    "pair_host_nonce_b64": base64.b64encode(srv_n2).decode("ascii"),
-    "pair_key_b64": base64.b64encode(pair_key).decode("ascii"),
-    "pair_aad_b64": base64.b64encode(pair_aad).decode("ascii"),
-}))
-`;
+    const shared = nodeX25519Shared(hostKp.privateKey, cliPubRaw);
+    const salt = Buffer.concat([Buffer.from(cliN1), hostN2]);
+    const kClientTx = Buffer.from(crypto.hkdfSync('sha256', shared, salt, Buffer.from('cst-client-tx'), 32));
+    const kHostTx = Buffer.from(crypto.hkdfSync('sha256', shared, salt, Buffer.from('cst-host-tx'), 32));
 
-  const step1Proc = spawnSync(pyBin, ['-c', pyStep1Script], {
-    input: JSON.stringify({
-      psk,
-      init_b64: toBase64(initPayload),
-      pair_cli_pub: pairSession.message.client_pub,
-      pair_cli_nonce: pairSession.message.client_nonce,
-    }),
-    encoding: 'utf-8',
-    timeout: 8000,
-  });
+    // Decrypt TS wire packet using OpenSSL ChaCha20-Poly1305
+    const hdr = Buffer.from(tsPacket.subarray(0, 12));
+    const nonce = Buffer.from(tsPacket.subarray(12, 24));
+    const ct = Buffer.from(tsPacket.subarray(24, tsPacket.length - 16));
+    const tag = Buffer.from(tsPacket.subarray(tsPacket.length - 16));
+    const decipher = crypto.createDecipheriv('chacha20-poly1305', kClientTx, nonce, { authTagLength: 16 });
+    decipher.setAAD(hdr);
+    decipher.setAuthTag(tag);
+    const decPt = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf-8');
 
-  if (step1Proc.status !== 0) {
-    assert(false, 'TS<->Python Interop Step 1', `Python failed: ${step1Proc.stderr || step1Proc.error}`);
-  } else {
-    const s1 = JSON.parse(step1Proc.stdout.trim());
-    const chal91Bytes = fromBase64(s1.chal91_b64);
-    const downgrade59Vault = new WebCryptoVault(psk);
-    const rejected59 = downgrade59Vault.processHostChallenge(chal91Bytes.subarray(0, 59));
-    downgrade59Vault.close();
+    // Encrypt host reply packet with OpenSSL and decrypt with WebCryptoVault
+    const replyPt = Buffer.from('{"event":"EXECUTION_RESULT","output":"from-openssl"}', 'utf-8');
+    const hostSeq = 1;
+    const hostHdr = Buffer.alloc(12);
+    hostHdr[0] = 0xc5;
+    hostHdr[1] = 0x71;
+    hostHdr[2] = 0x04;
+    hostHdr[3] = 0x02;
+    hostHdr.writeUInt32BE(hostSeq, 4);
+    hostHdr.writeUInt32BE(12 + replyPt.length + 16, 8);
+    const hostNonce = Buffer.alloc(12);
+    hostNonce.writeBigUInt64BE(BigInt(hostSeq), 4);
+    const cipher = crypto.createCipheriv('chacha20-poly1305', kHostTx, hostNonce, { authTagLength: 16 });
+    cipher.setAAD(hostHdr);
+    const hostCt = Buffer.concat([cipher.update(replyPt), cipher.final()]);
+    const hostTag = cipher.getAuthTag();
+    const hostPkt = new Uint8Array(Buffer.concat([hostHdr, hostNonce, hostCt, hostTag]));
+
+    const decTs = vault.decryptWirePacket(hostPkt);
+    const tamperPkt = hostPkt.slice();
+    tamperPkt[tamperPkt.length - 1] ^= 0x80;
+    const tamperRes = vault.decryptWirePacket(tamperPkt);
+    const replayRes = vault.decryptWirePacket(hostPkt);
+
     assert(
-      rejected59 === null,
-      'Mutual ECDH Anti-Downgrade',
-      'WebCryptoVault strictly rejects 59-byte unauthenticated ECDH challenge'
+      macOk &&
+        decPt === 'echo hello-aead' &&
+        decTs !== null &&
+        decTs.opcode === 0x04 &&
+        decTs.seq === 1 &&
+        new TextDecoder().decode(decTs.plaintext).includes('from-openssl') &&
+        tamperRes === null &&
+        replayRes === null,
+      'TS<->OpenSSL AEAD Round-Trip',
+      'Mutual WebCryptoVault <-> Node OpenSSL AEAD encryption, decryption, tamper block, and anti-replay verified'
     );
 
-    const resp80 = vault.processHostChallenge(chal91Bytes);
-    assert(resp80 !== null && resp80.length === 80, 'TS<->Python ECDH', 'WebCryptoVault verified 91-byte HostCryptoVault mutual MAC and produced 80-byte response');
+    // Encrypted PIN pairing interop (CST-PAIR-X25519-V1)
+    const pairHostKp = crypto.generateKeyPairSync('x25519');
+    const pairHostPub = nodeX25519RawPub(pairHostKp.publicKey);
+    const pairHostNonce = crypto.randomBytes(16);
+    const pairFinish = createEncryptedPairFinish(
+      pairSession.session,
+      toBase64(pairHostPub),
+      toBase64(new Uint8Array(pairHostNonce)),
+      pin,
+      'WebInteropHarness'
+    );
+    assert(pairFinish !== null, 'CST-PAIR-X25519-V1', 'Generated encrypted PAIR_FINISH payload');
 
-    if (resp80) {
-      vault.confirmEstablished();
-      const tsPacket = vault.encryptWirePacket(0x04, new TextEncoder().encode('echo hello-aead'), 1);
+    const pairCliPub = fromBase64(pairSession.message.client_pub);
+    const pairCliNonce = fromBase64(pairSession.message.client_nonce);
+    const pairShared = nodeX25519Shared(pairHostKp.privateKey, pairCliPub);
+    const pairSalt = Buffer.concat([Buffer.from(pairCliNonce), pairHostNonce]);
+    const pairKey = Buffer.from(crypto.hkdfSync('sha256', pairShared, pairSalt, Buffer.from('CST_PAIR_WRAP_V1'), 32));
+    const pairAad = Buffer.concat([
+      Buffer.from('CST_PAIR_V1', 'ascii'),
+      Buffer.from(pairCliPub),
+      Buffer.from(pairHostPub),
+      Buffer.from(pairCliNonce),
+      pairHostNonce,
+    ]);
+    const wrappedFinish = Buffer.from(fromBase64(pairFinish!.ciphertext));
+    const finDec = crypto.createDecipheriv('chacha20-poly1305', pairKey, wrappedFinish.subarray(0, 12), {
+      authTagLength: 16,
+    });
+    finDec.setAAD(pairAad);
+    finDec.setAuthTag(wrappedFinish.subarray(wrappedFinish.length - 16));
+    const finPlain = JSON.parse(
+      Buffer.concat([finDec.update(wrappedFinish.subarray(12, wrappedFinish.length - 16)), finDec.final()]).toString('utf-8')
+    );
 
-      const pairFinish = createEncryptedPairFinish(
-        pairSession.session,
-        s1.pair_host_pub_b64,
-        s1.pair_host_nonce_b64,
-        pin,
-        'WebInteropHarness'
-      );
-      assert(pairFinish !== null, 'CST-PAIR-X25519-V1', 'Generated encrypted PAIR_FINISH payload');
+    const resNonce = Buffer.alloc(12);
+    resNonce.writeBigUInt64BE(1n, 4);
+    const resPlain = Buffer.from(JSON.stringify({ event: 'AUTHENTICATED', pairingToken: 'ainet_interop_token_xyz' }), 'utf-8');
+    const resEnc = crypto.createCipheriv('chacha20-poly1305', pairKey, resNonce, { authTagLength: 16 });
+    resEnc.setAAD(pairAad);
+    const resCt = Buffer.concat([resEnc.update(resPlain), resEnc.final()]);
+    const resWrapped = Buffer.concat([resNonce, resCt, resEnc.getAuthTag()]);
+    const pairResult = decryptEncryptedPairResult(pairSession.session, toBase64(new Uint8Array(resWrapped)));
 
-      const pyStep2Script = `
-import base64, json, os, struct, sys
-sys.path.insert(0, os.path.join(os.getcwd(), "agent"))
-import crypto_vault as cv
-
-req = json.loads(sys.stdin.read())
-psk = req["psk"].encode("utf-8")
-hv = cv.HostCryptoVault(psk)
-hv_priv_raw = base64.b64decode(req["hv_priv_b64"])
-if cv.HAS_CRYPTOGRAPHY_ACCEL:
-    from cryptography.hazmat.primitives.asymmetric import x25519
-    hv._priv_obj = x25519.X25519PrivateKey.from_private_bytes(hv_priv_raw)
-    hv._priv_bytes = None
-else:
-    hv._priv_bytes = bytearray(hv_priv_raw)
-    hv._priv_obj = None
-hv._pub_bytes = base64.b64decode(req["hv_pub_b64"])
-hv.host_nonce_n2 = base64.b64decode(req["hv_n2_b64"])
-
-ok = hv.complete_handshake(base64.b64decode(req["resp80_b64"]))
-assert ok, "HostCryptoVault.complete_handshake failed"
-
-# Decrypt TS packet
-ts_raw = base64.b64decode(req["ts_pkt_b64"])
-hdr, body = ts_raw[:12], ts_raw[12:]
-pt_res = hv.decrypt_frame(body, aad=hdr)
-assert pt_res is not None, "HostCryptoVault failed to decrypt TS wire packet"
-pt_bytes, pt_seq = pt_res
-
-# Encrypt host wire packet back to TS
-reply_pt = b'{"event":"EXECUTION_RESULT","output":"from-python"}'
-wire_len = len(reply_pt) + 28
-py_seq = hv.tx_seq + 1
-py_hdr = struct.pack(">2sBBII", b"\\xc5\\x71", 0x04, 0x02, py_seq, wire_len)
-framed, used_seq = hv.encrypt_frame(reply_pt, aad=py_hdr)
-assert used_seq == py_seq
-py_pkt = py_hdr + framed
-
-# Verify encrypted pairing finish and return encrypted result
-pair_key = base64.b64decode(req["pair_key_b64"])
-pair_aad = base64.b64decode(req["pair_aad_b64"])
-pair_ct = base64.b64decode(req["pair_finish_ct_b64"])
-pair_pt = cv.FallbackChaCha20Poly1305.decrypt(pair_key, pair_ct[:12], pair_ct[12:], aad=pair_aad)
-assert pair_pt is not None, "PAIR_FINISH decryption failed"
-pair_inner = json.loads(pair_pt.decode("utf-8"))
-assert pair_inner["pin"] == "${pin}", "PIN mismatch"
-
-res_obj = json.dumps({
-    "event": "AUTHENTICATED",
-    "pairingToken": "ainet_interop_token_xyz",
-}).encode("utf-8")
-res_nonce = struct.pack(">IQ", 0, 1)
-pair_res_ct = res_nonce + cv.FallbackChaCha20Poly1305.encrypt(pair_key, res_nonce, res_obj, aad=pair_aad)
-
-print(json.dumps({
-    "ts_plaintext": pt_bytes.decode("utf-8"),
-    "ts_seq": pt_seq,
-    "py_pkt_b64": base64.b64encode(py_pkt).decode("ascii"),
-    "pair_res_b64": base64.b64encode(pair_res_ct).decode("ascii"),
-}))
-`;
-
-      const step2Proc = spawnSync(pyBin, ['-c', pyStep2Script], {
-        input: JSON.stringify({
-          psk,
-          hv_priv_b64: s1.hv_priv_b64,
-          hv_pub_b64: s1.hv_pub_b64,
-          hv_n2_b64: s1.hv_n2_b64,
-          resp80_b64: toBase64(resp80),
-          ts_pkt_b64: toBase64(tsPacket),
-          pair_key_b64: s1.pair_key_b64,
-          pair_aad_b64: s1.pair_aad_b64,
-          pair_finish_ct_b64: pairFinish?.ciphertext || '',
-        }),
-        encoding: 'utf-8',
-        timeout: 8000,
-      });
-
-      if (step2Proc.status !== 0) {
-        assert(false, 'TS<->Python Interop Step 2', `Python failed: ${step2Proc.stderr || step2Proc.error}`);
-      } else {
-        const s2 = JSON.parse(step2Proc.stdout.trim());
-        const pyPktBytes = fromBase64(s2.py_pkt_b64);
-        const decTs = vault.decryptWirePacket(pyPktBytes);
-        const tamperPy = pyPktBytes.slice();
-        tamperPy[tamperPy.length - 1] ^= 0x80;
-        const tamperRes = vault.decryptWirePacket(tamperPy);
-        const replayRes = vault.decryptWirePacket(pyPktBytes);
-
-        const pairResult = decryptEncryptedPairResult(pairSession.session, s2.pair_res_b64);
-
-        assert(
-          s2.ts_plaintext === 'echo hello-aead' &&
-            s2.ts_seq === 1 &&
-            decTs !== null &&
-            decTs.opcode === 0x04 &&
-            new TextDecoder().decode(decTs.plaintext).includes('from-python') &&
-            tamperRes === null &&
-            replayRes === null,
-          'TS<->Python AEAD Round-Trip',
-          'Mutual WebCryptoVault <-> HostCryptoVault AEAD encryption, decryption, tamper block, and anti-replay verified'
-        );
-
-        assert(
-          pairResult !== null && pairResult.pairingToken === 'ainet_interop_token_xyz',
-          'CST-PAIR-X25519-V1 Interop',
-          'End-to-end encrypted PIN pairing round-trip with Python daemon crypto verified'
-        );
-      }
-    }
+    assert(
+      finPlain.pin === pin && pairResult !== null && pairResult.pairingToken === 'ainet_interop_token_xyz',
+      'CST-PAIR-X25519-V1 Interop',
+      'End-to-end encrypted PIN pairing round-trip verified against OpenSSL X25519+AEAD'
+    );
   }
 
   vault.close();
@@ -454,29 +410,8 @@ print(json.dumps({
   );
 }
 
-// 7. DNS Rebinding Host Validation, PSK Host Isolation, IPv6 URI & Semver/Update Honest State
+// 7. PSK Host Isolation, IPv6 URI, Semver Prerelease & Honest Update State Machine
 {
-  const trustedOk =
-    isTrustedControlHostHeader('localhost') &&
-    isTrustedControlHostHeader('localhost:3000') &&
-    isTrustedControlHostHeader('127.0.0.1:3000') &&
-    isTrustedControlHostHeader('[::1]:3000') &&
-    isTrustedControlHostHeader('192.168.1.50:3000', { extraAllowed: ['192.168.1.50'] });
-
-  const untrustedBlocked =
-    !isTrustedControlHostHeader('evil.attacker.com:3000') &&
-    !isTrustedControlHostHeader('127.0.0.1.nip.io:3000') &&
-    !isTrustedControlHostHeader('localhost@evil.com') &&
-    !isTrustedControlHostHeader('192.168.1.99:3000', { allowLanWeb: false }) &&
-    !isTrustedControlHostHeader('') &&
-    !isTrustedControlHostHeader(undefined);
-
-  assert(
-    trustedOk && untrustedBlocked,
-    'DNS Rebinding Host Guard',
-    'Accepts localhost/127.0.0.1/[::1]/configured LAN IP and rejects rebound domains & spoofs'
-  );
-
   // Per-host PSK isolation (never falls back to Host A token for Host B)
   saveAuthToken('secret-host-a-token', 'ws://192.168.1.10:8765');
   const tokA = getStoredAuthToken('ws://192.168.1.10:8765');
@@ -489,53 +424,16 @@ print(json.dumps({
     'Host A PSK never leaks to Host B or global scope; IPv6 brackets formatted cleanly'
   );
 
-  // Semver prerelease ordering & non-data[0] release sorting
+  // Semver prerelease ordering
   const semverOk =
     compareSemver('0.130.0', '0.130.0-beta.1') > 0 &&
     compareSemver('0.130.0-beta.10', '0.130.0-beta.2') > 0 &&
     compareSemver('0.130.0-beta.1', '0.130.0-alpha.9') > 0 &&
     compareSemver('v0.130.0', '0.130.0') === 0;
-  const picked = selectLatestReleaseRecord(
-    [
-      { tag_name: 'v0.110.0', draft: false, prerelease: false },
-      { tag_name: 'v0.130.0', draft: false, prerelease: false },
-      { tag_name: 'v0.120.0', draft: false, prerelease: false },
-    ],
-    true
-  );
   assert(
-    semverOk && picked?.tag_name === 'v0.130.0',
-    'Semver Prerelease & Release Sort',
-    'Enforces SemVer 2.0.0 prerelease precedence and selects highest semver across all releases'
-  );
-
-  // Ed25519 manifest signature verification & tamper detection
-  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
-  const pubPem = publicKey.export({ format: 'pem', type: 'spki' }).toString();
-  const manifestObj = {
-    schemaVersion: 2,
-    version: '0.130.0',
-    tag: 'v0.130.0',
-    artifacts: [
-      {
-        filename: 'AI_NetController_HostAgent_v0.130.0_win64.exe',
-        kind: 'exe',
-        platform: 'Windows x64',
-        sizeBytes: 1024,
-        sha256: 'a'.repeat(64),
-        downloadUrl: '/releases/v0.130.0/AI_NetController_HostAgent_v0.130.0_win64.exe',
-      },
-    ],
-  };
-  const canonical = canonicalizeManifestJson(manifestObj);
-  const sigB64 = crypto.sign(null, Buffer.from(canonical, 'utf-8'), privateKey).toString('base64');
-  const validVerify = verifyManifestEd25519(canonical, manifestObj as any, sigB64, pubPem);
-  const tamperedObj = { ...manifestObj, tag: 'v0.999.0' };
-  const invalidVerify = verifyManifestEd25519(JSON.stringify(tamperedObj), tamperedObj as any, sigB64, pubPem);
-  assert(
-    validVerify.ed25519Status === 'verified' && invalidVerify.ed25519Status === 'invalid',
-    'Ed25519 Manifest Signature',
-    'Verified valid Ed25519 canonical manifest signature and rejected tampered manifest'
+    semverOk,
+    'Semver Prerelease Precedence',
+    'Enforces SemVer 2.0.0 prerelease precedence across stable and beta tags'
   );
 
   // Honest SystemUpdateModal state transitions (never fake completed version)

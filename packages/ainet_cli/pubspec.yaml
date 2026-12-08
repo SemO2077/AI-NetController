@@ -1,5 +1,5 @@
 name: ainet_cli
-description: Typed Dart release/build/benchmark CLI (`ainet`) for AI NetController. Ports the Python scripts under scripts/.
+description: Typed Dart release/build/benchmark/test CLI (`ainet`) for AI NetController.
 version: 0.130.0
 publish_to: none
 

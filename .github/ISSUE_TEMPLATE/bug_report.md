@@ -1,20 +1,21 @@
 ---
 name: Bug report
-about: Report a reproducible bug in the Host Agent, Web Console, or Mobile Companion
+about: Report a reproducible bug in the Host Daemon, Desktop UI, Web Console, or Mobile Companion
 title: "[Bug] "
 labels: bug
 ---
 
 ## Component
-- [ ] Host Agent (`agent/`)
-- [ ] Web Console / Server (`apps/web/`)
+- [ ] Host Daemon (`apps/host/daemon/` & `native/win/ainet_native/`)
+- [ ] Desktop Control Center (`apps/host/desktop_ui/`)
+- [ ] Web Console SPA (`apps/web/`)
 - [ ] Mobile Companion (`apps/mobile/`)
-- [ ] Packaging / Release scripts (`scripts/`)
+- [ ] Core / CLI (`packages/ainet_core/`, `packages/ainet_cli/`)
 
 ## Environment
-- Version / Tag (e.g., `v0.120.0`):
+- Version / Tag (e.g., `v0.130.0`):
 - OS / Android Version:
-- Python / Node.js / Flutter Version (if running from source):
+- Dart / Flutter / Node.js Version (if running from source):
 
 ## Description
 A clear summary of the unexpected behavior.

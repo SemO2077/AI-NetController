@@ -46,9 +46,7 @@ apps/mobile/build/
 *.jar
 !apps/mobile/android/gradle/wrapper/gradle-wrapper.jar
 
-# Agent build artifacts & CI caches
-agent/build/
-agent/dist/
+# Build caches & temporary files
 .cache/
 *.tmp
 *.bak

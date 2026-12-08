@@ -1,4 +1,4 @@
-// GENERATED FILE - DO NOT EDIT MANUALLY. Run `python scripts/sync_version.py`.
+// GENERATED FILE - DO NOT EDIT MANUALLY. Run `dart run packages/ainet_cli/bin/ainet.dart sync-version`.
 export const APP_VERSION = '0.130.0';
 export const APP_VERSION_TAG = `v${APP_VERSION}`;
 export const APP_VERSION_LABEL = 'Beta 0.130.00';

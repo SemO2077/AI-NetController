@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:ainet_cli/ainet_cli.dart';
@@ -7,14 +6,11 @@ import 'package:test/test.dart';
 
 Directory _findRepoRoot() => resolveRepoRoot();
 
-String? _findPython() => which('python') ?? which('python3');
-
 void main() {
   final Directory repoRoot = _findRepoRoot();
 
-  group('sync-version parity with scripts/sync_version.py', () {
-    test('both scripts/sync_version.py --check and Dart sync-version --check pass', () async {
-      // 1. Dart CLI check
+  group('sync-version across all 5 repository targets', () {
+    test('Dart sync-version --check passes on repo root', () async {
       final StringBuffer dartOut = StringBuffer();
       final StringBuffer dartErr = StringBuffer();
       final AinetCliRunner runner = AinetCliRunner(out: dartOut, err: dartErr);
@@ -29,40 +25,20 @@ void main() {
         0,
         reason: 'Dart sync-version --check failed: $dartErr$dartOut',
       );
-      expect(dartOut.toString(), contains('[OK] All 9 versioned files match VERSION.json'));
-
-      // 2. Python script check
-      final String? py = _findPython();
-      expect(py, isNotNull, reason: 'python interpreter required for parity test');
-      final ProcessResult pyRes = await Process.run(
-        py!,
-        <String>[p.join(repoRoot.path, 'scripts', 'sync_version.py'), '--check'],
-        workingDirectory: repoRoot.path,
-      );
       expect(
-        pyRes.exitCode,
-        0,
-        reason: 'Python sync_version.py --check failed: ${pyRes.stderr}${pyRes.stdout}',
-      );
-      expect(
-        pyRes.stdout.toString(),
-        contains('[OK] All 9 versioned files match VERSION.json'),
+        dartOut.toString(),
+        contains('[OK] All 5 versioned files match VERSION.json'),
       );
     });
 
-    test('Dart sync-version renders byte-identical files to Python sync_version.py across all 9 targets', () async {
-      final String? py = _findPython();
-      expect(py, isNotNull);
-
+    test('Dart sync-version detects drift, updates all 5 targets, and verifies zero drift', () {
       final Directory tmpBase =
-          Directory.systemTemp.createTempSync('ainet_sync_parity_');
+          Directory.systemTemp.createTempSync('ainet_sync_test_');
       addTearDown(() {
         if (tmpBase.existsSync()) tmpBase.deleteSync(recursive: true);
       });
 
-      final Directory dartRepo = Directory(p.join(tmpBase.path, 'dart_repo'))
-        ..createSync(recursive: true);
-      final Directory pyRepo = Directory(p.join(tmpBase.path, 'py_repo'))
+      final Directory tempRepo = Directory(p.join(tmpBase.path, 'repo'))
         ..createSync(recursive: true);
 
       const List<String> filesToCopy = <String>[
@@ -70,58 +46,52 @@ void main() {
         'package.json',
         'package-lock.json',
         'apps/mobile/pubspec.yaml',
-        'agent/version_info.txt',
-        'agent/app_manifest.xml',
-        'agent/AppxManifest.xml',
-        'agent/_version.py',
         'apps/web/src/constants/version.ts',
         'apps/mobile/lib/constants/version.dart',
       ];
 
       for (final String rel in filesToCopy) {
         final File src = File(p.join(repoRoot.path, rel));
-        final List<int> bytes = src.readAsBytesSync();
-        for (final Directory dstRoot in <Directory>[dartRepo, pyRepo]) {
-          final File dst = File(p.join(dstRoot.path, rel));
-          dst.parent.createSync(recursive: true);
-          dst.writeAsBytesSync(bytes);
-        }
+        final File dst = File(p.join(tempRepo.path, rel));
+        dst.parent.createSync(recursive: true);
+        dst.writeAsBytesSync(src.readAsBytesSync());
       }
 
-      // Bump version in BOTH copies to force all 9 targets to re-render
-      final Map<String, dynamic> bumped = loadVersionManifest(dartRepo);
+      // Bump version in temp copy to force all 5 targets to re-render
+      final Map<String, dynamic> bumped = loadVersionManifest(tempRepo);
       bumped['semver'] = '0.145.2';
       bumped['androidVersionCode'] = 145002;
       bumped['label'] = '0.145.02-beta';
-      final String bumpedJson = '${prettyJsonEncode(bumped)}\n';
-      File(p.join(dartRepo.path, 'VERSION.json')).writeAsStringSync(bumpedJson);
-      File(p.join(pyRepo.path, 'VERSION.json')).writeAsStringSync(bumpedJson);
+      File(p.join(tempRepo.path, 'VERSION.json')).writeAsStringSync(
+        '${prettyJsonEncode(bumped)}\n',
+      );
 
       // Drift gate must fail before sync
       final StringBuffer driftErr = StringBuffer();
       final SyncVersionResult driftRes = syncAllVersions(
-        dartRepo,
+        tempRepo,
         checkOnly: true,
         out: StringBuffer(),
         err: driftErr,
       );
       expect(driftRes.ok, isFalse);
-      expect(driftRes.changedOrDrifted.length, 9);
-      expect(driftErr.toString(), contains('[DRIFT] 9 file(s) out of sync'));
+      expect(driftRes.totalTargets, 5);
+      expect(driftRes.changedOrDrifted.length, 5);
+      expect(driftErr.toString(), contains('[DRIFT] 5 file(s) out of sync'));
 
-      // Run Dart sync-version on dartRepo
+      // Run Dart sync-version on tempRepo
       final SyncVersionResult dartSync = syncAllVersions(
-        dartRepo,
+        tempRepo,
         checkOnly: false,
         out: StringBuffer(),
         err: StringBuffer(),
       );
       expect(dartSync.ok, isTrue);
-      expect(dartSync.changedOrDrifted.length, 9);
+      expect(dartSync.changedOrDrifted.length, 5);
 
       // Post-sync --check must pass with zero drift
       final SyncVersionResult postCheck = syncAllVersions(
-        dartRepo,
+        tempRepo,
         checkOnly: true,
         out: StringBuffer(),
         err: StringBuffer(),
@@ -129,49 +99,22 @@ void main() {
       expect(postCheck.ok, isTrue);
       expect(postCheck.changedOrDrifted, isEmpty);
 
-      // Run Python sync_version.py logic against pyRepo
-      final ProcessResult pyRun = await Process.run(
-        py!,
-        <String>[
-          '-c',
-          '''
-import sys
-from pathlib import Path
-sys.path.insert(0, ${jsonEncode(repoRoot.path)})
-import scripts._release_common as rc
-import scripts.sync_version as sv
-
-target = Path(${jsonEncode(pyRepo.path)})
-rc.ROOT_DIR = target
-rc.VERSION_FILE = target / "VERSION.json"
-sv.ROOT_DIR = target
-sv.VERSION_FILE = target / "VERSION.json"
-ok, changed = sv.sync_all(check_only=False)
-assert ok, f"sync_all failed: {changed}"
-''',
-        ],
+      // Verify updated version strings in rendered files
+      expect(
+        File(p.join(tempRepo.path, 'apps/mobile/pubspec.yaml')).readAsStringSync(),
+        contains('version: 0.145.2+145002'),
       );
       expect(
-        pyRun.exitCode,
-        0,
-        reason: 'Python temp sync failed: ${pyRun.stderr}${pyRun.stdout}',
+        File(p.join(tempRepo.path, 'apps/web/src/constants/version.ts')).readAsStringSync(),
+        contains("export const APP_VERSION = '0.145.2';"),
       );
-
-      // Assert byte-for-byte identity on ALL 9 rendered files!
-      for (final String rel in filesToCopy.skip(1)) {
-        final List<int> dartBytes =
-            File(p.join(dartRepo.path, rel)).readAsBytesSync();
-        final List<int> pyBytes =
-            File(p.join(pyRepo.path, rel)).readAsBytesSync();
-        expect(
-          dartBytes,
-          equals(pyBytes),
-          reason: 'Byte mismatch between Dart and Python sync-version on $rel',
-        );
-      }
+      expect(
+        File(p.join(tempRepo.path, 'apps/mobile/lib/constants/version.dart')).readAsStringSync(),
+        contains("const String kAppVersion = '0.145.2';"),
+      );
     });
 
-    test('androidVersionCode formula matches Python version_name_and_code', () {
+    test('androidVersionCode formula and beta label formatting are consistent', () {
       final ({String versionName, int versionCode}) v130 =
           versionNameAndCode('v0.130.0');
       expect(v130.versionName, '0.130.00-beta');

@@ -46,8 +46,12 @@ class AinetCliRunner extends CommandRunner<int> {
   Future<int> run(Iterable<String> args) async {
     final StringSink stdoutSink = out ?? stdout;
     final StringSink stderrSink = err ?? stderr;
+    final List<String> cleanArgs = args.toList();
+    if (cleanArgs.isNotEmpty && cleanArgs.first == '--') {
+      cleanArgs.removeAt(0);
+    }
     try {
-      final ArgResults top = parse(args);
+      final ArgResults top = parse(cleanArgs);
       if (top['version'] as bool) {
         final Directory root = resolveRepoRoot();
         final String tag = getReleaseTag(root);
