@@ -27,19 +27,21 @@ import { copyToClipboard } from '../../utils/clipboard';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useScreenStore } from '../../store/screenStore';
 import { useUIStore } from '../../store/uiStore';
+import { useFleetStore } from '../../store/fleetStore';
+import { useWorkerStore, viewHostScreenAndConnect } from '../../store/workerStore';
 import { ThemeQuickControls } from '../ui/ThemeQuickControls';
 
 interface CommandTerminalProps {
-  hosts: HostDevice[];
-  selectedTarget: string;
-  onSelectTarget: (targetId: string) => void;
-  onSendCommand: (command: ClientCommandMessage) => void;
-  isExecuting: boolean;
+  hosts?: HostDevice[];
+  selectedTarget?: string;
+  onSelectTarget?: (targetId: string) => void;
+  onSendCommand?: (command: ClientCommandMessage) => void;
+  isExecuting?: boolean;
   lastExecutionResult?: AgentExecutionResponse | null;
-  onViewScreen: (device: HostDevice) => void;
+  onViewScreen?: (device: HostDevice) => void;
   screenBase64?: string | null;
-  onRefreshScreen: (hostId: string) => void;
-  isCapturingScreen: boolean;
+  onRefreshScreen?: (hostId: string) => void;
+  isCapturingScreen?: boolean;
 }
 
 interface TerminalHistoryEntry extends AgentExecutionResponse {
@@ -52,17 +54,32 @@ const PINNED_COMMANDS_KEY = 'ai_pinned_terminal_commands_v1';
 const COMMAND_HISTORY_KEY = 'ai_terminal_cmd_history_v1';
 
 const CommandTerminalComponent: React.FC<CommandTerminalProps> = ({
-  hosts,
-  selectedTarget,
-  onSelectTarget,
-  onSendCommand,
-  isExecuting,
-  lastExecutionResult,
-  onViewScreen,
+  hosts: propHosts,
+  selectedTarget: propSelectedTarget,
+  onSelectTarget: propSelectTarget,
+  onSendCommand: propSendCommand,
+  isExecuting: propIsExecuting,
+  lastExecutionResult: propLastExecutionResult,
+  onViewScreen: propViewScreen,
   screenBase64: propScreenBase64,
-  onRefreshScreen,
-  isCapturingScreen,
+  onRefreshScreen: propRefreshScreen,
+  isCapturingScreen: propIsCapturingScreen,
 }) => {
+  const storeHosts = useFleetStore((s) => s.hosts);
+  const storeSelectedTarget = useFleetStore((s) => s.selectedTarget);
+  const storeIsExecuting = useWorkerStore((s) => s.isSendingCommand);
+  const storeLastResult = useWorkerStore((s) => s.lastExecutionResult);
+  const storeIsCapturing = useWorkerStore((s) => s.isCapturingScreen);
+
+  const hosts = propHosts ?? storeHosts;
+  const selectedTarget = propSelectedTarget ?? storeSelectedTarget;
+  const onSelectTarget = propSelectTarget ?? useFleetStore.getState().setSelectedTarget;
+  const onSendCommand = propSendCommand ?? useWorkerStore.getState().sendCommand;
+  const isExecuting = propIsExecuting ?? storeIsExecuting;
+  const lastExecutionResult = propLastExecutionResult !== undefined ? propLastExecutionResult : storeLastResult;
+  const onViewScreen = propViewScreen ?? viewHostScreenAndConnect;
+  const onRefreshScreen = propRefreshScreen ?? useWorkerStore.getState().requestScreenRefresh;
+  const isCapturingScreen = propIsCapturingScreen ?? storeIsCapturing;
   const storeScreenBase64 = useScreenStore((s) => s.screenBase64);
   const screenBase64 = propScreenBase64 ?? storeScreenBase64;
   const { t, language } = useTranslation();

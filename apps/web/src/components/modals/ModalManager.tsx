@@ -1,15 +1,16 @@
-import React, { Suspense } from 'react';
+import React, { Suspense, useCallback, useMemo } from 'react';
 import { useUIStore } from '../../store/uiStore';
+import { useFleetStore } from '../../store/fleetStore';
+import {
+  useWorkerStore,
+  addHostAndSync,
+  selectHostForTerminalAndSync,
+  viewHostScreenAndConnect,
+} from '../../store/workerStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { buildHostWsUri, pairHostWithPin, saveAuthToken } from '../../services/securityService';
 import { generateMagicPacket } from '../../services/wolService';
-import {
-  HeartbeatMetrics,
-  HostDevice,
-  WolPacketPayload,
-  WolPacketTriggerSource,
-  WolSchedule,
-} from '../../types';
+import { HostDevice } from '../../types';
 
 const WolModal = React.lazy(() => import('./WolModal').then((m) => ({ default: m.WolModal })));
 const ScreenViewerModal = React.lazy(() =>
@@ -49,337 +50,367 @@ const OnboardingModal = React.lazy(() =>
   import('./OnboardingModal').then((m) => ({ default: m.OnboardingModal }))
 );
 
-// Props passed from Root Hook state
 interface ModalManagerProps {
-  hosts: HostDevice[];
-  wolSchedules: WolSchedule[];
-  onSendWolPacket: (
-    packet: WolPacketPayload,
-    deviceId: string,
-    source?: WolPacketTriggerSource,
-    customDeviceName?: string
-  ) => void;
-  onTriggerSchedule: (scheduleId: string) => void;
-  onUpdateSchedules: (schedules: WolSchedule[]) => void;
-  onUpdateHostInstructions: (hostId: string, type: 'persistent' | 'session', instructions: string[]) => void;
-  onAddHost?: (host: HostDevice) => void;
-  onEditHost?: (host: HostDevice, previousId?: string) => void;
-  onDeleteHost?: (hostId: string) => void;
-  wsUrl: string;
-  setWsUrl: (url: string) => void;
-  isConnected: boolean;
-  isConnecting?: boolean;
-  onConnectWs: (url?: string) => void;
-  onDisconnectWs: () => void;
-  isCapturingScreen: boolean;
-  onRequestScreenRefresh: (id: string, dimensions?: { width: number; height: number }, silent?: boolean) => void;
-  availableDisplays?: Array<{ id: number; index?: number; label?: string; name?: string; width: number; height: number; primary?: boolean }>;
-  activeDisplayIndex?: number;
-  lastHostClipboard?: { text: string; updatedAt: number } | null;
-  isVaultEncrypted?: boolean;
-  heartbeatMetrics?: HeartbeatMetrics;
-  heartbeatStatus?: HeartbeatMetrics['status'];
-  latency?: number | null;
-  quarantinedHosts?: string[];
-  onToggleQuarantine?: (id: string) => void;
-  circuitTrippedHosts?: string[];
-  onResetCircuit?: (id: string) => void;
-  onSelectTarget?: (targetId: string) => void;
-  onViewScreen?: (host: HostDevice) => void;
-  onSendInputOpcode?: (opcode: number, payload: Record<string, unknown> | string) => boolean;
-  onSendBinaryInput?: (bytes: Uint8Array) => boolean;
-  onAttachOffscreenCanvas?: (canvas: OffscreenCanvas) => void;
-  onDetachOffscreenCanvas?: () => void;
-  onSendFrameAck?: (seq: number, decodeTimeUs: number, queueDepth: number, droppedDelta?: number) => void;
-  onCaptureOffscreenSnapshot?: (quality?: number) => Promise<ArrayBuffer | null>;
-  onRescanMdns?: () => void;
   onToast?: (msg: string) => void;
 }
 
-export const ModalManager: React.FC<ModalManagerProps> = (props) => {
+const HostDetailsModalLeaf: React.FC<{ payload: any; onClose: () => void }> = ({ payload, onClose }) => {
+  const payloadHost = payload && typeof payload === 'object' && 'id' in payload ? (payload as HostDevice) : null;
+  const hostId = payloadHost?.id ?? '';
+  const liveHost = useFleetStore((s) => (hostId ? s.hostsById[hostId] : undefined));
+  const hostForDetails = liveHost || payloadHost;
+  const quarantinedHosts = useWorkerStore((s) => s.quarantinedHosts);
+  const circuitTrippedHosts = useWorkerStore((s) => s.circuitTrippedHosts);
+
+  return (
+    <HostDetailsModal
+      isOpen={true}
+      onClose={onClose}
+      host={hostForDetails}
+      isQuarantined={hostForDetails ? quarantinedHosts.includes(hostForDetails.id) : false}
+      onToggleQuarantine={useWorkerStore.getState().toggleQuarantine}
+      isCircuitTripped={hostForDetails ? circuitTrippedHosts.includes(hostForDetails.id) : false}
+      onResetCircuit={useWorkerStore.getState().resetHostCircuit}
+      onSelectForTerminal={selectHostForTerminalAndSync}
+      onViewScreen={viewHostScreenAndConnect}
+      onSendWol={(h) => {
+        try {
+          const packet = generateMagicPacket(h.mac, '255.255.255.255', 9);
+          void useFleetStore.getState().sendWolPacket(packet, h.id);
+        } catch {
+          useUIStore.getState().openModal('wol', h);
+        }
+      }}
+      onEditHost={(h) => useUIStore.getState().openModal('addHost', h)}
+      onDeleteHost={useFleetStore.getState().deleteHost}
+    />
+  );
+};
+
+const WolModalLeaf: React.FC<{ payload: any; onClose: () => void }> = ({ payload, onClose }) => {
+  const hosts = useFleetStore((s) => s.hosts);
+  const wolSchedules = useFleetStore((s) => s.wolSchedules);
+  const rawWolDevice =
+    payload?.device || (payload && typeof payload === 'object' && 'id' in payload ? payload : null);
+  const wolDevice = rawWolDevice
+    ? hosts.find((h) => h.id === rawWolDevice.id) || rawWolDevice
+    : null;
+
+  return (
+    <WolModal
+      isOpen={true}
+      onClose={onClose}
+      device={wolDevice}
+      hosts={hosts}
+      onSendPacket={useFleetStore.getState().sendWolPacket}
+      onTriggerSchedule={(s) => useFleetStore.getState().triggerSchedule(s.id)}
+      schedules={wolSchedules}
+      onUpdateSchedules={useFleetStore.getState().updateSchedules}
+      initialTab={payload?.tab || (wolDevice ? 'direct' : 'schedules')}
+    />
+  );
+};
+
+/**
+ * Subscribes only to static/rarely-changing host fields (id/name/ip/port/os/isOnline)
+ * so 1 Hz telemetry (CPU/RAM/ping) & 2.5s heartbeat ticks NEVER re-render ScreenViewerModal.
+ */
+const ScreenModalLeaf: React.FC<{ payload: any; onClose: () => void }> = ({ payload, onClose }) => {
+  const payloadHost = payload && typeof payload === 'object' && 'id' in payload ? (payload as HostDevice) : null;
+  const deviceId = payloadHost?.id ?? '';
+
+  const liveName = useFleetStore((s) => (deviceId ? s.hostsById[deviceId]?.name : undefined));
+  const liveIp = useFleetStore((s) => (deviceId ? s.hostsById[deviceId]?.ip : undefined));
+  const livePort = useFleetStore((s) => (deviceId ? s.hostsById[deviceId]?.port : undefined));
+  const liveOs = useFleetStore((s) => (deviceId ? s.hostsById[deviceId]?.os : undefined));
+  const liveIsOnline = useFleetStore((s) => (deviceId ? s.hostsById[deviceId]?.isOnline : undefined));
+
+  const liveScreenDevice = useMemo<HostDevice | null>(() => {
+    if (!payloadHost) return null;
+    if (liveName === undefined && liveIp === undefined && liveIsOnline === undefined) {
+      return payloadHost;
+    }
+    return {
+      ...payloadHost,
+      name: liveName ?? payloadHost.name,
+      ip: liveIp ?? payloadHost.ip,
+      port: livePort ?? payloadHost.port,
+      os: liveOs ?? payloadHost.os,
+      isOnline: liveIsOnline ?? payloadHost.isOnline,
+    };
+  }, [payloadHost, liveName, liveIp, livePort, liveOs, liveIsOnline]);
+
+  const isConnected = useWorkerStore((s) => s.isConnected);
+  const isCapturingScreen = useWorkerStore((s) => s.isCapturingScreen);
+  const wsUrl = useWorkerStore((s) => s.wsUrl);
+  const availableDisplays = useWorkerStore((s) => s.availableDisplays);
+  const activeDisplayIndex = useWorkerStore((s) => s.activeDisplayIndex);
+  const lastHostClipboard = useWorkerStore((s) => s.lastHostClipboard);
+  const isVaultEncrypted = useWorkerStore((s) => s.isVaultEncrypted);
+
+  const handleOpenConnection = useCallback(() => useUIStore.getState().openModal('wsConfig'), []);
+  const handleRefreshFrame = useCallback(
+    (dims?: { width: number; height: number }, silent?: boolean) => {
+      if (deviceId) {
+        useWorkerStore.getState().requestScreenRefresh(deviceId, dims, silent);
+      }
+    },
+    [deviceId]
+  );
+
+  const workerActions = useWorkerStore.getState();
+
+  return (
+    <ScreenViewerModal
+      isOpen={true}
+      onClose={onClose}
+      device={liveScreenDevice}
+      isCapturing={isCapturingScreen}
+      isConnected={isConnected}
+      wsUrl={wsUrl}
+      availableDisplays={availableDisplays}
+      activeDisplayIndex={activeDisplayIndex}
+      lastHostClipboard={lastHostClipboard}
+      isVaultEncrypted={isVaultEncrypted}
+      onConnectWs={workerActions.connect}
+      onOpenConnection={handleOpenConnection}
+      onRefreshFrame={handleRefreshFrame}
+      onSendInputOpcode={workerActions.sendInputOpcode}
+      onSendBinaryInput={workerActions.sendBinaryInput}
+      onAttachOffscreenCanvas={workerActions.attachOffscreenCanvas}
+      onDetachOffscreenCanvas={workerActions.detachOffscreenCanvas}
+      onSendFrameAck={workerActions.sendFrameAckFromMain}
+      onCaptureOffscreenSnapshot={workerActions.captureOffscreenSnapshot}
+    />
+  );
+};
+
+const WsConfigModalLeaf: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  const wsUrl = useWorkerStore((s) => s.wsUrl);
+  const isConnected = useWorkerStore((s) => s.isConnected);
+  const isConnecting = useWorkerStore((s) => s.isConnecting);
+  const heartbeatMetrics = useWorkerStore((s) => s.heartbeatMetrics);
+  const heartbeatStatus = useWorkerStore((s) => s.heartbeatStatus);
+  const latency = useWorkerStore((s) => s.latency);
+  const workerActions = useWorkerStore.getState();
+
+  return (
+    <WsConfigModal
+      isOpen={true}
+      onClose={onClose}
+      wsUrl={wsUrl}
+      setWsUrl={workerActions.setWsUrl}
+      isConnected={isConnected}
+      isConnecting={isConnecting}
+      onConnect={workerActions.connect}
+      onDisconnect={workerActions.disconnect}
+      heartbeatMetrics={heartbeatMetrics}
+      heartbeatStatus={heartbeatStatus}
+      heartbeatLatencyMs={latency}
+    />
+  );
+};
+
+const MemoryModalLeaf: React.FC<{ onClose: () => void; title: string; subtitle: string }> = ({
+  onClose,
+  title,
+  subtitle,
+}) => {
+  const hosts = useFleetStore((s) => s.hosts);
+  return (
+    <BottomSheet isOpen={true} onClose={onClose} title={title} subtitle={subtitle}>
+      <MemoryManager hosts={hosts} onUpdateInstructions={useFleetStore.getState().updateHostInstructions} />
+    </BottomSheet>
+  );
+};
+
+const QuickSetupModalLeaf: React.FC<{
+  onClose: () => void;
+  language: string;
+  onToast?: (msg: string) => void;
+}> = ({ onClose, language, onToast }) => {
+  const isConnected = useWorkerStore((s) => s.isConnected);
+  return (
+    <QuickSetupModal
+      isOpen={true}
+      onClose={onClose}
+      isConnected={isConnected}
+      onAutoPairHost={(hostData) => {
+        addHostAndSync({
+          id: hostData.id,
+          name: hostData.name,
+          ip: hostData.ip,
+          mac: hostData.mac,
+          os: hostData.os,
+          deviceType: 'pc',
+          isOnline: false,
+          lastSeen: 'Paired (awaiting handshake)',
+          tags: ['Paired-PC', 'LAN-8765'],
+        });
+        const workerActions = useWorkerStore.getState();
+        workerActions.setWsUrl(hostData.wsUri);
+        if (hostData.pairingToken) {
+          saveAuthToken(hostData.pairingToken, hostData.wsUri);
+          workerActions.connect(hostData.wsUri);
+        } else if (hostData.pairingPin) {
+          void pairHostWithPin(hostData.wsUri, hostData.pairingPin).then((tok) => {
+            if (tok) {
+              workerActions.connect(hostData.wsUri);
+              onToast?.(
+                language === 'bg'
+                  ? `✓ Сдвоен и свързан с ${hostData.name}`
+                  : `✓ Paired & connected to ${hostData.name}`
+              );
+            } else {
+              onToast?.(
+                language === 'bg'
+                  ? `Неуспешно PIN сдвояване с ${hostData.name}. Уверете се, че PC агентът работи.`
+                  : `PIN pairing failed for ${hostData.name}. Check that the PC Host Agent is running.`
+              );
+            }
+          });
+        } else {
+          workerActions.connect(hostData.wsUri);
+        }
+      }}
+    />
+  );
+};
+
+const OnboardingModalLeaf: React.FC<{
+  onClose: () => void;
+  language: string;
+  onToast?: (msg: string) => void;
+}> = ({ onClose, language, onToast }) => {
+  const hosts = useFleetStore((s) => s.hosts);
+  const isConnected = useWorkerStore((s) => s.isConnected);
+  return (
+    <OnboardingModal
+      isOpen={true}
+      onClose={onClose}
+      hosts={hosts}
+      isConnected={isConnected}
+      onRescanMdns={useFleetStore.getState().scanMdns}
+      onOpenQuickSetup={() => useUIStore.getState().openModal('quickSetup')}
+      onOpenAiTab={() => useUIStore.getState().setActiveTab('chat')}
+      onAutoPairHost={async ({ ip, port, pin, hostname }) => {
+        const name = hostname?.trim() || `PC-${ip}`;
+        const wsUri = buildHostWsUri(ip, port || 8765);
+        const hostId = `host-${ip.replace(/[^a-zA-Z0-9]/g, '-')}`;
+        addHostAndSync({
+          id: hostId,
+          name,
+          ip,
+          port: port || 8765,
+          mac: '',
+          os: 'windows',
+          deviceType: 'pc',
+          isOnline: false,
+          lastSeen: 'Pairing...',
+          tags: ['Guided-Pair'],
+        });
+        const workerActions = useWorkerStore.getState();
+        workerActions.setWsUrl(wsUri);
+        if (pin?.trim()) {
+          const tok = await pairHostWithPin(wsUri, pin.trim());
+          if (!tok) {
+            throw new Error(
+              language === 'bg'
+                ? `PIN сдвояването с ${name} се провали — проверете PIN кода и агента.`
+                : `PIN pairing failed for ${name} — double-check the 6-digit PIN and Host Agent.`
+            );
+          }
+          workerActions.connect(wsUri);
+          onToast?.(language === 'bg' ? `✓ Сдвоен с ${name}` : `✓ Paired with ${name}`);
+        } else {
+          workerActions.connect(wsUri);
+        }
+      }}
+    />
+  );
+};
+
+export const ModalManager: React.FC<ModalManagerProps> = ({ onToast }) => {
   const { language } = useTranslation();
   const activeModal = useUIStore((s) => s.activeModal);
   const payload = useUIStore((s) => s.modalPayload);
   const closeModal = useUIStore((s) => s.closeModal);
-  const setActiveTab = useUIStore((s) => s.setActiveTab);
-
-  // Unmount closed modals immediately so heavy lazy trees do not leak memory or re-render in background
-  const isMounted = (key: string) => activeModal === key;
-
-  const rawWolDevice =
-    payload?.device || (payload && typeof payload === 'object' && 'id' in payload ? payload : null);
-  const wolDevice = rawWolDevice
-    ? props.hosts.find((h) => h.id === rawWolDevice.id) || rawWolDevice
-    : null;
-
-  // Match live host data from props.hosts if payload is a host
-  const hostForDetails =
-    payload && typeof payload === 'object' && 'id' in payload
-      ? props.hosts.find((h) => h.id === payload.id) || payload
-      : null;
-  const liveScreenDevice = activeModal === 'screen' ? hostForDetails : null;
 
   return (
     <Suspense fallback={null}>
-      {isMounted('hostDetails') && (
-        <HostDetailsModal
-          isOpen={activeModal === 'hostDetails'}
-          onClose={closeModal}
-          host={hostForDetails}
-          isQuarantined={hostForDetails ? props.quarantinedHosts?.includes(hostForDetails.id) : false}
-          onToggleQuarantine={props.onToggleQuarantine}
-          isCircuitTripped={hostForDetails ? props.circuitTrippedHosts?.includes(hostForDetails.id) : false}
-          onResetCircuit={props.onResetCircuit}
-          onSelectForTerminal={(targetId) => {
-            props.onSelectTarget?.(targetId);
-            setActiveTab('terminal');
-          }}
-          onViewScreen={(h) => {
-            if (props.onViewScreen) {
-              props.onViewScreen(h);
-            } else {
-              useUIStore.getState().openModal('screen', h);
-            }
-          }}
-          onSendWol={(h) => {
-            try {
-              const packet = generateMagicPacket(h.mac, '255.255.255.255', 9);
-              props.onSendWolPacket(packet, h.id);
-            } catch {
-              useUIStore.getState().openModal('wol', h);
-            }
-          }}
-          onEditHost={(h) => {
-            useUIStore.getState().openModal('addHost', h);
-          }}
-          onDeleteHost={props.onDeleteHost}
-        />
-      )}
+      {activeModal === 'hostDetails' && <HostDetailsModalLeaf payload={payload} onClose={closeModal} />}
 
-      {isMounted('wol') && (
-        <WolModal
-          isOpen={activeModal === 'wol'}
-          onClose={closeModal}
-          device={wolDevice}
-          hosts={props.hosts}
-          onSendPacket={props.onSendWolPacket}
-          onTriggerSchedule={(s) => props.onTriggerSchedule(s.id)}
-          schedules={props.wolSchedules}
-          onUpdateSchedules={props.onUpdateSchedules}
-          initialTab={payload?.tab || (wolDevice ? 'direct' : 'schedules')}
-        />
-      )}
+      {activeModal === 'wol' && <WolModalLeaf payload={payload} onClose={closeModal} />}
 
-      {isMounted('screen') && (
-        <ScreenViewerModal
-          isOpen={activeModal === 'screen'}
-          onClose={closeModal}
-          device={liveScreenDevice}
-          isCapturing={props.isCapturingScreen}
-          isConnected={props.isConnected}
-          wsUrl={props.wsUrl}
-          availableDisplays={props.availableDisplays}
-          activeDisplayIndex={props.activeDisplayIndex}
-          lastHostClipboard={props.lastHostClipboard}
-          isVaultEncrypted={props.isVaultEncrypted}
-          onConnectWs={props.onConnectWs}
-          onOpenConnection={() => useUIStore.getState().openModal('wsConfig')}
-          onRefreshFrame={(dims, silent) => liveScreenDevice && props.onRequestScreenRefresh(liveScreenDevice.id, dims, silent)}
-          onSendInputOpcode={props.onSendInputOpcode}
-          onSendBinaryInput={props.onSendBinaryInput}
-          onAttachOffscreenCanvas={props.onAttachOffscreenCanvas}
-          onDetachOffscreenCanvas={props.onDetachOffscreenCanvas}
-          onSendFrameAck={props.onSendFrameAck}
-          onCaptureOffscreenSnapshot={props.onCaptureOffscreenSnapshot}
-        />
-      )}
+      {activeModal === 'screen' && <ScreenModalLeaf payload={payload} onClose={closeModal} />}
 
-      {isMounted('wsConfig') && (
-        <WsConfigModal
-          isOpen={activeModal === 'wsConfig'}
-          onClose={closeModal}
-          wsUrl={props.wsUrl}
-          setWsUrl={props.setWsUrl}
-          isConnected={props.isConnected}
-          isConnecting={props.isConnecting}
-          onConnect={props.onConnectWs}
-          onDisconnect={props.onDisconnectWs}
-          heartbeatMetrics={props.heartbeatMetrics}
-          heartbeatStatus={props.heartbeatStatus}
-          heartbeatLatencyMs={props.latency}
-        />
-      )}
+      {activeModal === 'wsConfig' && <WsConfigModalLeaf onClose={closeModal} />}
 
-      {isMounted('code') && (
-        <CodeExportModal isOpen={activeModal === 'code'} onClose={closeModal} />
-      )}
-      {isMounted('update') && (
-        <SystemUpdateModal isOpen={activeModal === 'update'} onClose={closeModal} />
-      )}
+      {activeModal === 'code' && <CodeExportModal isOpen={true} onClose={closeModal} />}
 
-      {isMounted('memory') && (
-        <BottomSheet
-          isOpen={activeModal === 'memory'}
+      {activeModal === 'update' && <SystemUpdateModal isOpen={true} onClose={closeModal} />}
+
+      {activeModal === 'memory' && (
+        <MemoryModalLeaf
           onClose={closeModal}
           title={language === 'bg' ? 'Системни правила и контекстна памет' : 'System Rules & Contextual Memory'}
-          subtitle={language === 'bg' ? 'Постоянни правила и временна оперативна памет за всеки хост' : 'Persistent host rules & active session memory'}
-        >
-          <MemoryManager hosts={props.hosts} onUpdateInstructions={props.onUpdateHostInstructions} />
-        </BottomSheet>
+          subtitle={
+            language === 'bg'
+              ? 'Постоянни правила и временна оперативна памет за всеки хост'
+              : 'Persistent host rules & active session memory'
+          }
+        />
       )}
 
-      {isMounted('addHost') && (
+      {activeModal === 'addHost' && (
         <AddHostModal
-          isOpen={activeModal === 'addHost'}
+          isOpen={true}
           onClose={closeModal}
-          editingHost={
-            activeModal === 'addHost' && payload && typeof payload === 'object' && 'id' in payload
-              ? payload
-              : null
-          }
+          editingHost={payload && typeof payload === 'object' && 'id' in payload ? payload : null}
           onAddHost={(newHost, pairingPin) => {
-            if (props.onAddHost) {
-              props.onAddHost(newHost);
-            }
+            addHostAndSync(newHost);
             if (pairingPin && newHost?.ip) {
               const targetWs = buildHostWsUri(newHost.ip, newHost.port || 8765);
-              props.setWsUrl?.(targetWs);
+              const workerActions = useWorkerStore.getState();
+              workerActions.setWsUrl(targetWs);
               void pairHostWithPin(targetWs, pairingPin).then((tok) => {
                 if (tok) {
-                  props.onConnectWs?.(targetWs);
-                  props.onToast?.(
+                  workerActions.connect(targetWs);
+                  onToast?.(
                     language === 'bg'
                       ? `✓ Сдвоен и свързан с ${newHost.name}`
                       : `✓ Paired and connected to ${newHost.name}`
                   );
                 } else {
-                  props.onToast?.(
+                  onToast?.(
                     language === 'bg'
-                      ? `Хостът е добавен, но PIN сдвояването се провали.`
-                      : `Host added, but PIN pairing failed — verify the 6-digit PIN.`
+                      ? 'Хостът е добавен, но PIN сдвояването се провали.'
+                      : 'Host added, but PIN pairing failed — verify the 6-digit PIN.'
                   );
                 }
               });
             }
           }}
-          onEditHost={(updatedHost, previousId) => {
-            if (props.onEditHost) {
-              props.onEditHost(updatedHost, previousId);
-            }
-          }}
+          onEditHost={useFleetStore.getState().editHost}
         />
       )}
 
-      {isMounted('pcDaemonGui') && (
+      {activeModal === 'pcDaemonGui' && (
         <PcDaemonGuiModal
-          isOpen={activeModal === 'pcDaemonGui'}
+          isOpen={true}
           onClose={closeModal}
           onOpenCodeReleases={() => useUIStore.getState().openModal('code')}
         />
       )}
 
-      {isMounted('quickSetup') && (
-        <QuickSetupModal
-          isOpen={activeModal === 'quickSetup'}
-          onClose={closeModal}
-          isConnected={props.isConnected}
-          onAutoPairHost={(hostData) => {
-            if (props.onAddHost) {
-              props.onAddHost({
-                id: hostData.id,
-                name: hostData.name,
-                ip: hostData.ip,
-                mac: hostData.mac,
-                os: hostData.os,
-                deviceType: 'pc',
-                isOnline: false,
-                lastSeen: 'Paired (awaiting handshake)',
-                tags: ['Paired-PC', 'LAN-8765'],
-              });
-            }
-            if (props.setWsUrl) {
-              props.setWsUrl(hostData.wsUri);
-            }
-            if (hostData.pairingToken) {
-              saveAuthToken(hostData.pairingToken, hostData.wsUri);
-              if (props.onConnectWs) {
-                props.onConnectWs(hostData.wsUri);
-              }
-            } else if (hostData.pairingPin) {
-              void pairHostWithPin(hostData.wsUri, hostData.pairingPin).then((tok) => {
-                if (tok) {
-                  props.onConnectWs?.(hostData.wsUri);
-                  props.onToast?.(
-                    language === 'bg'
-                      ? `✓ Сдвоен и свързан с ${hostData.name}`
-                      : `✓ Paired & connected to ${hostData.name}`
-                  );
-                } else {
-                  props.onToast?.(
-                    language === 'bg'
-                      ? `Неуспешно PIN сдвояване с ${hostData.name}. Уверете се, че PC агентът работи.`
-                      : `PIN pairing failed for ${hostData.name}. Check that the PC Host Agent is running.`
-                  );
-                }
-              });
-            } else if (props.onConnectWs) {
-              props.onConnectWs(hostData.wsUri);
-            }
-          }}
-        />
+      {activeModal === 'quickSetup' && (
+        <QuickSetupModalLeaf onClose={closeModal} language={language} onToast={onToast} />
       )}
 
-      {isMounted('shortcuts') && (
-        <KeyboardShortcutsModal
-          isOpen={activeModal === 'shortcuts'}
-          onClose={closeModal}
-        />
-      )}
+      {activeModal === 'shortcuts' && <KeyboardShortcutsModal isOpen={true} onClose={closeModal} />}
 
-      {isMounted('onboarding') && (
-        <OnboardingModal
-          isOpen={activeModal === 'onboarding'}
-          onClose={closeModal}
-          hosts={props.hosts}
-          isConnected={props.isConnected}
-          onRescanMdns={props.onRescanMdns}
-          onOpenQuickSetup={() => useUIStore.getState().openModal('quickSetup')}
-          onOpenAiTab={() => useUIStore.getState().setActiveTab('chat')}
-          onAutoPairHost={async ({ ip, port, pin, hostname }) => {
-            const name = hostname?.trim() || `PC-${ip}`;
-            const wsUri = buildHostWsUri(ip, port || 8765);
-            const hostId = `host-${ip.replace(/[^a-zA-Z0-9]/g, '-')}`;
-            props.onAddHost?.({
-              id: hostId,
-              name,
-              ip,
-              port: port || 8765,
-              mac: '',
-              os: 'windows',
-              deviceType: 'pc',
-              isOnline: false,
-              lastSeen: 'Pairing...',
-              tags: ['Guided-Pair'],
-            });
-            props.setWsUrl?.(wsUri);
-            if (pin?.trim()) {
-              const tok = await pairHostWithPin(wsUri, pin.trim());
-              if (!tok) {
-                throw new Error(
-                  language === 'bg'
-                    ? `PIN сдвояването с ${name} се провали — проверете PIN кода и агента.`
-                    : `PIN pairing failed for ${name} — double-check the 6-digit PIN and Host Agent.`
-                );
-              }
-              props.onConnectWs?.(wsUri);
-              props.onToast?.(
-                language === 'bg' ? `✓ Сдвоен с ${name}` : `✓ Paired with ${name}`
-              );
-            } else {
-              props.onConnectWs?.(wsUri);
-            }
-          }}
-        />
+      {activeModal === 'onboarding' && (
+        <OnboardingModalLeaf onClose={closeModal} language={language} onToast={onToast} />
       )}
     </Suspense>
   );

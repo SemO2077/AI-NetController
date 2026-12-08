@@ -9,13 +9,7 @@
  */
 
 import { RiskLevel } from '../types';
-import {
-  createEncryptedPairFinish,
-  createEncryptedPairInit,
-  decryptEncryptedPairResult,
-  destroyEncryptedPairSession,
-  EncryptedPairSession,
-} from '../utils/cryptoVault';
+import type { EncryptedPairSession } from '../utils/cryptoVault';
 
 export function buildHostWsUri(ip: string, port: number = 8765, preferTls?: boolean): string {
   const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
@@ -456,17 +450,23 @@ export function generatePacketNonce(): { nonce: string; timestamp: number; seque
  * X25519 + HKDF-SHA256 + ChaCha20-Poly1305 (`PAIR_INIT` -> `PAIR_FINISH`)
  * so neither the PIN nor the master pairingToken travels in cleartext JSON.
  */
-export function pairHostWithPin(
+export async function pairHostWithPin(
   wsUri: string,
   pin: string,
   deviceLabel: string = 'AI NetController Web Console'
 ): Promise<string | null> {
+  const cleanPin = (pin || '').trim();
+  if (!wsUri || !cleanPin || typeof WebSocket === 'undefined') {
+    return null;
+  }
+  const {
+    createEncryptedPairFinish,
+    createEncryptedPairInit,
+    decryptEncryptedPairResult,
+    destroyEncryptedPairSession,
+  } = await import('../utils/cryptoVault');
+
   return new Promise((resolve) => {
-    const cleanPin = (pin || '').trim();
-    if (!wsUri || !cleanPin || typeof WebSocket === 'undefined') {
-      resolve(null);
-      return;
-    }
     let settled = false;
     let ws: WebSocket | null = null;
     let pairSession: EncryptedPairSession | null = null;

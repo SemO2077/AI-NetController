@@ -25,6 +25,14 @@ import {
 } from 'lucide-react';
 import { HostDevice, WolPacketPayload } from '../../types';
 import { useUIStore } from '../../store/uiStore';
+import { useFleetStore } from '../../store/fleetStore';
+import {
+  useWorkerStore,
+  selectHostAndSync,
+  selectHostForTerminalAndSync,
+  sendQuickSystemCommand,
+  viewHostScreenAndConnect,
+} from '../../store/workerStore';
 import { useWolHistory } from '../../store/wolHistoryStore';
 import { HostCard } from './HostCard';
 import { generateMagicPacket } from '../../services/wolService';
@@ -47,7 +55,7 @@ const VALID_FILTERS: FleetFilterMode[] = ['all', 'pinned', 'online', 'sleeping',
 const NOOP = () => {};
 
 interface FleetDashboardProps {
-  hosts: HostDevice[];
+  hosts?: HostDevice[];
   selectedHostId?: string;
   selectedTarget?: string;
   quarantinedHosts?: string[];
@@ -55,12 +63,12 @@ interface FleetDashboardProps {
   onPanicKill?: () => void;
   onSelectHost?: (hostId: string) => void;
   onSelectHostForCommand?: (hostId: string) => void;
-  onInspectWolPacket: (device: HostDevice) => void;
+  onInspectWolPacket?: (device: HostDevice) => void;
   onWakeHost?: (payload: WolPacketPayload, deviceId: string) => void;
   onSendCommand?: (command: string, targetOverride?: string) => void;
   onSendInputOpcode?: (opcode: number, payload: Record<string, any> | string) => boolean;
   onSendWol?: (device: HostDevice) => void;
-  onViewScreen: (device: HostDevice) => void;
+  onViewScreen?: (device: HostDevice) => void;
   onOpenAddHostModal?: () => void;
   onAddNewHost?: () => void;
   onRescan?: () => void;
@@ -197,36 +205,68 @@ export function getLatencyConfig(
 }
 
 const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
-  hosts,
+  hosts: propHosts,
   selectedHostId,
-  selectedTarget,
-  quarantinedHosts = [],
-  circuitTrippedHosts = [],
-  onPanicKill,
+  selectedTarget: propSelectedTarget,
+  quarantinedHosts: propQuarantinedHosts,
+  circuitTrippedHosts: propCircuitTrippedHosts,
+  onPanicKill: propPanicKill,
   onSelectHost,
   onSelectHostForCommand,
-  onInspectWolPacket,
-  onWakeHost,
+  onInspectWolPacket: propInspectWolPacket,
+  onWakeHost: propWakeHost,
   onSendCommand,
-  onSendInputOpcode,
+  onSendInputOpcode: propSendInputOpcode,
   onSendWol,
-  onViewScreen,
+  onViewScreen: propViewScreen,
   onOpenAddHostModal,
   onAddNewHost,
-  onRescan,
-  isScanning = false,
-  isNetworkDisconnected = false,
-  onReconnectNetwork,
+  onRescan: propRescan,
+  isScanning: propIsScanning,
+  isNetworkDisconnected: propIsNetworkDisconnected,
+  onReconnectNetwork: propReconnectNetwork,
   onToast,
 }) => {
-  const activeSelectedId = selectedHostId || selectedTarget;
-  const onSelectHostSafe = onSelectHost || NOOP;
-  const rescanHandler = onRescan || NOOP;
+  const storeHosts = useFleetStore((s) => s.hosts);
+  const storeSelectedTarget = useFleetStore((s) => s.selectedTarget);
+  const storeIsScanning = useFleetStore((s) => s.isScanning);
+  const storeQuarantined = useWorkerStore((s) => s.quarantinedHosts);
+  const storeTripped = useWorkerStore((s) => s.circuitTrippedHosts);
+  const storeReconnecting = useWorkerStore((s) => s.isReconnecting);
+
+  const hosts = propHosts ?? storeHosts;
+  const activeSelectedId = selectedHostId || propSelectedTarget || storeSelectedTarget;
+  const quarantinedHosts = propQuarantinedHosts ?? storeQuarantined;
+  const circuitTrippedHosts = propCircuitTrippedHosts ?? storeTripped;
+  const isScanning = propIsScanning ?? storeIsScanning;
+  const isNetworkDisconnected = propIsNetworkDisconnected ?? storeReconnecting;
+
   const openModal = useUIStore((s) => s.openModal);
   const toggleOmnibar = useUIStore((s) => s.toggleOmnibar);
   const setActiveTab = useUIStore((s) => s.setActiveTab);
   const hasCompletedOnboarding = useUIStore((s) => s.hasCompletedOnboarding);
   const setCompletedOnboarding = useUIStore((s) => s.setCompletedOnboarding);
+
+  const onSelectHostSafe = onSelectHost ?? selectHostAndSync;
+  const onSelectForCommandSafe = onSelectHostForCommand ?? selectHostForTerminalAndSync;
+  const onSendCommandSafe = onSendCommand ?? sendQuickSystemCommand;
+  const onSendInputOpcode = propSendInputOpcode ?? useWorkerStore.getState().sendInputOpcode;
+  const onPanicKill = propPanicKill ?? useWorkerStore.getState().panicKillAll;
+  const onReconnectNetwork = propReconnectNetwork ?? useWorkerStore.getState().reconnectNow;
+  const onWakeHost = propWakeHost ?? useFleetStore.getState().sendWolPacket;
+  const onRescan = propRescan ?? useFleetStore.getState().scanMdns;
+  const rescanHandler = onRescan || NOOP;
+  const onViewScreen = propViewScreen ?? viewHostScreenAndConnect;
+  const onInspectWolPacket = useCallback(
+    (dev: HostDevice) => {
+      if (propInspectWolPacket) {
+        propInspectWolPacket(dev);
+      } else {
+        openModal('wol', { device: dev, tab: 'direct' });
+      }
+    },
+    [propInspectWolPacket, openModal]
+  );
   const addHostHandler = useMemo(
     () => onOpenAddHostModal || onAddNewHost || (() => openModal('addHost')),
     [onOpenAddHostModal, onAddNewHost, openModal]
@@ -1196,8 +1236,8 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
               onToggleExpand={toggleHostExpansion}
               onTogglePin={togglePinHost}
               onViewScreen={onViewScreen}
-              onSelectForCommand={onSelectHostForCommand}
-              onQuickCommand={onSendCommand}
+              onSelectForCommand={onSelectForCommandSafe}
+              onQuickCommand={onSendCommandSafe}
               onSendInputOpcode={onSendInputOpcode}
               onDiagnoseHost={handleDiagnoseHost}
               onAskAiHost={handleAskAiHost}

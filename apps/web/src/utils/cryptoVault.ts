@@ -374,6 +374,9 @@ const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const REUSABLE_BLOCK_WORDS = new Uint32Array(16);
 const REUSABLE_BLOCK_BYTES = new Uint8Array(REUSABLE_BLOCK_WORDS.buffer);
 const REUSABLE_TAIL16 = new Uint8Array(16);
+const REUSABLE_POLY_KEY_WORDS = new Uint32Array(8);
+const REUSABLE_TAG16 = new Uint8Array(TAG_SIZE);
+const EMPTY_BYTES = new Uint8Array(0);
 
 function chacha20BlockWordsInto32(
   s4: number, s5: number, s6: number, s7: number,
@@ -645,7 +648,10 @@ function poly1305AeadTag(
     }
     if (fullEnd < totalLen) {
       REUSABLE_TAIL16.fill(0);
-      REUSABLE_TAIL16.set(buf.subarray(baseOff + fullEnd, baseOff + totalLen), 0);
+      const tailLen = totalLen - fullEnd;
+      for (let i = 0; i < tailLen; i++) {
+        REUSABLE_TAIL16[i] = buf[baseOff + fullEnd + i];
+      }
       mulBlock(
         le32(REUSABLE_TAIL16, 0),
         le32(REUSABLE_TAIL16, 4),
@@ -713,10 +719,10 @@ function poly1305AeadTag(
   const f2 = ((h2 >>> 12) | (h3 << 14)) >>> 0;
   const f3 = ((h3 >>> 18) | (h4 << 8)) >>> 0;
 
-  const s0 = IS_LITTLE_ENDIAN ? polyKeyWords[4] : le32(REUSABLE_BLOCK_BYTES, 16);
-  const s1w = IS_LITTLE_ENDIAN ? polyKeyWords[5] : le32(REUSABLE_BLOCK_BYTES, 20);
-  const s2w = IS_LITTLE_ENDIAN ? polyKeyWords[6] : le32(REUSABLE_BLOCK_BYTES, 24);
-  const s3w = IS_LITTLE_ENDIAN ? polyKeyWords[7] : le32(REUSABLE_BLOCK_BYTES, 28);
+  const s0 = polyKeyWords[4];
+  const s1w = polyKeyWords[5];
+  const s2w = polyKeyWords[6];
+  const s3w = polyKeyWords[7];
 
   const sum0 = f0 + (s0 >>> 0);
   const sum1 = f1 + (s1w >>> 0) + Math.floor(sum0 / 0x100000000);
@@ -731,22 +737,21 @@ function poly1305AeadTag(
   return tag;
 }
 
-export function chacha20Poly1305Encrypt(
+function chacha20Poly1305EncryptInto(
   key: Uint8Array,
   nonce: Uint8Array,
   plaintext: Uint8Array,
-  aad: Uint8Array = new Uint8Array(0)
-): Uint8Array {
-  if (key.length !== KEY_SIZE || nonce.length !== NONCE_SIZE) {
-    throw new RangeError('ChaCha20-Poly1305 requires 32-byte key and 12-byte nonce.');
-  }
+  aad: Uint8Array,
+  out: Uint8Array,
+  outOff: number
+): void {
   const k0 = le32(key, 0), k1 = le32(key, 4), k2 = le32(key, 8), k3 = le32(key, 12);
   const k4 = le32(key, 16), k5 = le32(key, 20), k6 = le32(key, 24), k7 = le32(key, 28);
   const n0 = le32(nonce, 0), n1 = le32(nonce, 4), n2 = le32(nonce, 8);
 
   const blockWords = REUSABLE_BLOCK_WORDS;
   const blockBytes = REUSABLE_BLOCK_BYTES;
-  const polyKeyWords = new Uint32Array(8);
+  const polyKeyWords = REUSABLE_POLY_KEY_WORDS;
   chacha20BlockWordsInto32(k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2, blockWords);
   if (IS_LITTLE_ENDIAN) {
     polyKeyWords.set(blockWords.subarray(0, 8));
@@ -758,16 +763,28 @@ export function chacha20Poly1305Encrypt(
     }
   }
 
-  const out = new Uint8Array(plaintext.length + TAG_SIZE);
   chacha20XorWordsInto(
     k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2,
-    blockWords, blockBytes, plaintext, 0, out, 0, plaintext.length
+    blockWords, blockBytes, plaintext, 0, out, outOff, plaintext.length
   );
-  const tag = poly1305AeadTag(polyKeyWords, aad, out, 0, plaintext.length);
-  out.set(tag, plaintext.length);
+  poly1305AeadTag(polyKeyWords, aad, out, outOff, plaintext.length, REUSABLE_TAG16);
+  out.set(REUSABLE_TAG16, outOff + plaintext.length);
   blockWords.fill(0);
   polyKeyWords.fill(0);
-  zeroize(tag);
+  REUSABLE_TAG16.fill(0);
+}
+
+export function chacha20Poly1305Encrypt(
+  key: Uint8Array,
+  nonce: Uint8Array,
+  plaintext: Uint8Array,
+  aad: Uint8Array = EMPTY_BYTES
+): Uint8Array {
+  if (key.length !== KEY_SIZE || nonce.length !== NONCE_SIZE) {
+    throw new RangeError('ChaCha20-Poly1305 requires 32-byte key and 12-byte nonce.');
+  }
+  const out = new Uint8Array(plaintext.length + TAG_SIZE);
+  chacha20Poly1305EncryptInto(key, nonce, plaintext, aad, out, 0);
   return out;
 }
 
@@ -775,7 +792,8 @@ export function chacha20Poly1305Decrypt(
   key: Uint8Array,
   nonce: Uint8Array,
   ciphertextAndTag: Uint8Array,
-  aad: Uint8Array = new Uint8Array(0)
+  aad: Uint8Array = EMPTY_BYTES,
+  outBuf?: Uint8Array
 ): Uint8Array | null {
   if (key.length !== KEY_SIZE || nonce.length !== NONCE_SIZE || ciphertextAndTag.length < TAG_SIZE) {
     return null;
@@ -787,7 +805,7 @@ export function chacha20Poly1305Decrypt(
 
   const blockWords = REUSABLE_BLOCK_WORDS;
   const blockBytes = REUSABLE_BLOCK_BYTES;
-  const polyKeyWords = new Uint32Array(8);
+  const polyKeyWords = REUSABLE_POLY_KEY_WORDS;
   chacha20BlockWordsInto32(k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2, blockWords);
   if (IS_LITTLE_ENDIAN) {
     polyKeyWords.set(blockWords.subarray(0, 8));
@@ -798,19 +816,22 @@ export function chacha20Poly1305Decrypt(
         (((w & 0xff) << 24) | ((w & 0xff00) << 8) | ((w >>> 8) & 0xff00) | ((w >>> 24) & 0xff)) >>> 0;
     }
   }
-  const computedTag = poly1305AeadTag(polyKeyWords, aad, ciphertextAndTag, 0, ctLen);
+  const computedTag = poly1305AeadTag(polyKeyWords, aad, ciphertextAndTag, 0, ctLen, REUSABLE_TAG16);
   polyKeyWords.fill(0);
 
   let diff = 0;
   for (let i = 0; i < TAG_SIZE; i++) {
     diff |= computedTag[i] ^ ciphertextAndTag[ctLen + i];
   }
-  zeroize(computedTag);
+  REUSABLE_TAG16.fill(0);
   if (diff !== 0) {
     blockWords.fill(0);
     return null;
   }
-  const pt = new Uint8Array(ctLen);
+  const pt =
+    outBuf && outBuf.length >= ctLen
+      ? outBuf.subarray(0, ctLen)
+      : new Uint8Array(ctLen);
   chacha20XorWordsInto(
     k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2,
     blockWords, blockBytes, ciphertextAndTag, 0, pt, 0, ctLen
@@ -966,7 +987,7 @@ export class WebCryptoVault {
 
   encryptFrame(
     plaintext: Uint8Array,
-    aad: Uint8Array = new Uint8Array(0),
+    aad: Uint8Array = EMPTY_BYTES,
     forcedSeq?: number
   ): { framedPayload: Uint8Array; seq: number } {
     if (this._closed || !this._keysReady || !this.kSend) {
@@ -984,21 +1005,21 @@ export class WebCryptoVault {
       seq = this.txSeq;
     }
 
-    const nonce = new Uint8Array(NONCE_SIZE);
-    const dv = new DataView(nonce.buffer);
+    const framedPayload = new Uint8Array(NONCE_SIZE + plaintext.length + TAG_SIZE);
+    const dv = new DataView(framedPayload.buffer);
     dv.setUint32(0, 0, false);
-    dv.setBigUint64(4, BigInt(seq), false);
+    dv.setUint32(4, Math.floor(seq / 0x100000000) >>> 0, false);
+    dv.setUint32(8, seq >>> 0, false);
 
-    const ctAndTag = chacha20Poly1305Encrypt(this.kSend, nonce, plaintext, aad);
-    return {
-      framedPayload: concatBytes(nonce, ctAndTag),
-      seq,
-    };
+    const nonce = framedPayload.subarray(0, NONCE_SIZE);
+    chacha20Poly1305EncryptInto(this.kSend, nonce, plaintext, aad, framedPayload, NONCE_SIZE);
+    return { framedPayload, seq };
   }
 
   decryptFrame(
     framedPayload: Uint8Array,
-    aad: Uint8Array = new Uint8Array(0)
+    aad: Uint8Array = EMPTY_BYTES,
+    outBuf?: Uint8Array
   ): { plaintext: Uint8Array; seq: number } | null {
     if (this._closed || !this._keysReady || !this.kRecv || framedPayload.length < NONCE_SIZE + TAG_SIZE) {
       return null;
@@ -1010,15 +1031,16 @@ export class WebCryptoVault {
     if (epoch !== 0) {
       return null;
     }
-    const seqBig = dv.getBigUint64(4, false);
-    if (seqBig <= 0n || seqBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+    const seqHi = dv.getUint32(4, false);
+    const seqLo = dv.getUint32(8, false);
+    const seq = seqHi * 0x100000000 + seqLo;
+    if (seq <= 0 || !Number.isSafeInteger(seq)) {
       return null;
     }
-    const seq = Number(seqBig);
     if (!this.replayGuard.canAccept(seq)) {
       return null;
     }
-    const pt = chacha20Poly1305Decrypt(this.kRecv, nonce, ctAndTag, aad);
+    const pt = chacha20Poly1305Decrypt(this.kRecv, nonce, ctAndTag, aad, outBuf);
     if (pt === null) {
       return null;
     }
@@ -1027,6 +1049,21 @@ export class WebCryptoVault {
       return null;
     }
     return { plaintext: pt, seq };
+  }
+
+  /**
+   * Decrypts `framedPayload` in-place into its own ciphertext slice after verifying the Poly1305 tag
+   * and replay window, avoiding per-frame plaintext buffer allocations when caller owns the buffer.
+   */
+  decryptFrameInPlace(
+    framedPayload: Uint8Array,
+    aad: Uint8Array = EMPTY_BYTES
+  ): { plaintext: Uint8Array; seq: number } | null {
+    if (framedPayload.length < NONCE_SIZE + TAG_SIZE) {
+      return null;
+    }
+    const inPlaceTarget = framedPayload.subarray(NONCE_SIZE, framedPayload.length - TAG_SIZE);
+    return this.decryptFrame(framedPayload, aad, inPlaceTarget);
   }
 
   encryptWirePacket(opcode: number, plaintext: Uint8Array, forcedSeq?: number): Uint8Array<ArrayBuffer> {
@@ -1058,12 +1095,12 @@ export class WebCryptoVault {
     dv.setUint32(4, seq >>> 0, false);
     dv.setUint32(8, wireLen >>> 0, false);
     dv.setUint32(12, 0, false);
-    dv.setBigUint64(16, BigInt(seq), false);
+    dv.setUint32(16, Math.floor(seq / 0x100000000) >>> 0, false);
+    dv.setUint32(20, seq >>> 0, false);
 
     const aad = out.subarray(0, HEADER_SIZE);
     const nonce = out.subarray(HEADER_SIZE, HEADER_SIZE + NONCE_SIZE);
-    const ctAndTag = chacha20Poly1305Encrypt(this.kSend, nonce, plaintext, aad);
-    out.set(ctAndTag, HEADER_SIZE + NONCE_SIZE);
+    chacha20Poly1305EncryptInto(this.kSend, nonce, plaintext, aad, out, HEADER_SIZE + NONCE_SIZE);
     return out;
   }
 

@@ -1,23 +1,108 @@
 import React from 'react';
 import { Cpu, TerminalSquare, WandSparkles, SlidersHorizontal, Radio } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
+import { useWorkerStore } from '../../store/workerStore';
 
 export type NavTab = 'fleet' | 'terminal' | 'chat' | 'settings';
 
 interface FloatingPillNavProps {
   activeTab: NavTab;
   onChangeTab: (tab: NavTab) => void;
-  isConnected: boolean;
+  isConnected?: boolean;
   isReconnecting?: boolean;
-  latency: number | null;
+  latency?: number | null;
   onOpenNetworkConfig?: () => void;
 }
+
+interface NavConnectionPillProps {
+  isConnectedOverride?: boolean;
+  isReconnectingOverride?: boolean;
+  latencyOverride?: number | null;
+  onOpenNetworkConfig: () => void;
+}
+
+const NavConnectionPill: React.FC<NavConnectionPillProps> = React.memo(
+  ({ isConnectedOverride, isReconnectingOverride, latencyOverride, onOpenNetworkConfig }) => {
+    const { t, language } = useTranslation();
+    const isBg = language === 'bg';
+    const storeConnected = useWorkerStore((s) => s.isConnected);
+    const storeReconnecting = useWorkerStore((s) => s.isReconnecting);
+    const storeLatency = useWorkerStore((s) => s.latency);
+
+    const isConnected = isConnectedOverride ?? storeConnected;
+    const isReconnecting = isReconnectingOverride ?? storeReconnecting;
+    const latency = latencyOverride !== undefined ? latencyOverride : storeLatency;
+
+    return (
+      <button
+        type="button"
+        onClick={onOpenNetworkConfig}
+        className={`motion-btn relative z-10 shrink-0 h-[46px] px-3 sm:px-3.5 rounded-full border flex items-center gap-1.5 text-[11px] font-mono tabular-nums transition cursor-pointer ${
+          isConnected
+            ? 'squircle-emerald preserve-white border-white/50'
+            : isReconnecting
+            ? 'squircle-amber preserve-white border-white/50'
+            : 'liquid-control-pill'
+        }`}
+        title={
+          isConnected
+            ? isBg
+              ? `Свързан (${latency !== null ? `${Math.round(latency)}ms` : 'на живо'})`
+              : `Connected (${latency !== null ? `${Math.round(latency)}ms` : 'live'})`
+            : isReconnecting
+            ? isBg
+              ? 'Повторно свързване...'
+              : 'Reconnecting to Host Agent...'
+            : isBg
+            ? 'Настрой адрес на хоста'
+            : 'Configure Host Endpoint'
+        }
+        aria-label={
+          isConnected
+            ? isBg
+              ? 'Свързан с хост агента'
+              : 'Connected to host agent'
+            : isReconnecting
+            ? isBg
+              ? 'Повторно свързване'
+              : 'Reconnecting'
+            : isBg
+            ? 'Настрой мрежовата връзка'
+            : 'Configure host endpoint'
+        }
+      >
+        <span className="relative flex h-2 w-2 shrink-0">
+          {(isConnected || isReconnecting) && (
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-80" />
+          )}
+          <span
+            className={`relative inline-flex rounded-full h-2 w-2 ${
+              isConnected || isReconnecting ? 'bg-white' : 'bg-cyan-400'
+            }`}
+          />
+        </span>
+        <span className="hidden xs:inline font-bold">
+          {isConnected && latency !== null
+            ? `${Math.round(latency)}ms`
+            : isConnected
+            ? t('nav_connected')
+            : isReconnecting
+            ? '...'
+            : 'LAN'}
+        </span>
+        <Radio className="w-3.5 h-3.5 xs:hidden" />
+      </button>
+    );
+  }
+);
+
+NavConnectionPill.displayName = 'NavConnectionPill';
 
 const FloatingPillNavComponent: React.FC<FloatingPillNavProps> = ({
   activeTab,
   onChangeTab,
   isConnected,
-  isReconnecting = false,
+  isReconnecting,
   latency,
   onOpenNetworkConfig,
 }) => {
@@ -109,66 +194,14 @@ const FloatingPillNavComponent: React.FC<FloatingPillNavProps> = ({
           })}
         </div>
 
-        {/* Refractive Capsule Connection / Endpoint Pill */}
+        {/* Refractive Capsule Connection / Endpoint Pill (isolated leaf store subscription) */}
         {onOpenNetworkConfig && (
-          <button
-            type="button"
-            onClick={onOpenNetworkConfig}
-            className={`motion-btn relative z-10 shrink-0 h-[46px] px-3 sm:px-3.5 rounded-full border flex items-center gap-1.5 text-[11px] font-mono tabular-nums transition cursor-pointer ${
-              isConnected
-                ? 'squircle-emerald preserve-white border-white/50'
-                : isReconnecting
-                ? 'squircle-amber preserve-white border-white/50'
-                : 'liquid-control-pill'
-            }`}
-            title={
-              isConnected
-                ? isBg
-                  ? `Свързан (${latency !== null ? `${Math.round(latency)}ms` : 'на живо'})`
-                  : `Connected (${latency !== null ? `${Math.round(latency)}ms` : 'live'})`
-                : isReconnecting
-                ? isBg
-                  ? 'Повторно свързване...'
-                  : 'Reconnecting to Host Agent...'
-                : isBg
-                ? 'Настрой адрес на хоста'
-                : 'Configure Host Endpoint'
-            }
-            aria-label={
-              isConnected
-                ? isBg
-                  ? 'Свързан с хост агента'
-                  : 'Connected to host agent'
-                : isReconnecting
-                ? isBg
-                  ? 'Повторно свързване'
-                  : 'Reconnecting'
-                : isBg
-                ? 'Настрой мрежовата връзка'
-                : 'Configure host endpoint'
-            }
-          >
-            <span className="relative flex h-2 w-2 shrink-0">
-              {(isConnected || isReconnecting) && (
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-80" />
-              )}
-              <span
-                className={`relative inline-flex rounded-full h-2 w-2 ${
-                  isConnected || isReconnecting ? 'bg-white' : 'bg-cyan-400'
-                }`}
-              />
-            </span>
-            <span className="hidden xs:inline font-bold">
-              {isConnected && latency !== null
-                ? `${Math.round(latency)}ms`
-                : isConnected
-                ? t('nav_connected')
-                : isReconnecting
-                ? '...'
-                : 'LAN'}
-            </span>
-            <Radio className="w-3.5 h-3.5 xs:hidden" />
-          </button>
+          <NavConnectionPill
+            isConnectedOverride={isConnected}
+            isReconnectingOverride={isReconnecting}
+            latencyOverride={latency}
+            onOpenNetworkConfig={onOpenNetworkConfig}
+          />
         )}
       </nav>
     </div>

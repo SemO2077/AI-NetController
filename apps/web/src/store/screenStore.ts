@@ -56,7 +56,7 @@ export const useScreenStore = create<ScreenState>((set) => ({
 }));
 
 export interface ScreenFramePayload {
-  buffer: ArrayBuffer;
+  buffer: ArrayBuffer | Uint8Array<ArrayBuffer>;
   seq: number;
   width: number;
   height: number;
@@ -81,6 +81,22 @@ export interface ScreenTilesPayload {
   tiles: ScreenTileTransfer[];
 }
 
+export interface ScreenBitmapTileTransfer {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  bitmap: ImageBitmap;
+}
+
+export interface ScreenBitmapTilesPayload {
+  seq: number;
+  width: number;
+  height: number;
+  codec: StreamCodecName;
+  tiles: ScreenBitmapTileTransfer[];
+}
+
 export interface ScreenBitmapPayload {
   bitmap: ImageBitmap;
   width: number;
@@ -90,7 +106,7 @@ export interface ScreenBitmapPayload {
 }
 
 // High-frequency off-React pub/sub channels (zero main-thread React churn)
-let latestFrameBuffer: ArrayBuffer | null = null;
+let latestFrameBuffer: ArrayBuffer | Uint8Array<ArrayBuffer> | null = null;
 let latestFrameMeta: Omit<ScreenFramePayload, 'buffer'> | null = null;
 let screenViewerActive = false;
 
@@ -113,8 +129,9 @@ let latestCodecCaps: StreamCodecCapabilities = {
   secureContext: typeof window !== 'undefined' ? Boolean(window.isSecureContext) : false,
 };
 
-const frameSubscribers = new Set<(bytes: ArrayBuffer, meta?: Omit<ScreenFramePayload, 'buffer'>) => void>();
+const frameSubscribers = new Set<(bytes: ArrayBuffer | Uint8Array<ArrayBuffer>, meta?: Omit<ScreenFramePayload, 'buffer'>) => void>();
 const tileSubscribers = new Set<(payload: ScreenTilesPayload) => void>();
+const bitmapTileSubscribers = new Set<(payload: ScreenBitmapTilesPayload) => void>();
 const bitmapSubscribers = new Set<(payload: ScreenBitmapPayload) => void>();
 const statsSubscribers = new Set<(stats: StreamStats) => void>();
 const dimsSubscribers = new Set<(dims: { width: number; height: number }) => void>();
@@ -130,7 +147,7 @@ export function isScreenViewerActive(): boolean {
 }
 
 export function publishScreenFrame(
-  bytes: ArrayBuffer,
+  bytes: ArrayBuffer | Uint8Array<ArrayBuffer>,
   meta?: Omit<ScreenFramePayload, 'buffer'>
 ): void {
   latestFrameBuffer = bytes;
@@ -145,7 +162,7 @@ export function publishScreenFrame(
 }
 
 export function subscribeScreenFrames(
-  listener: (bytes: ArrayBuffer, meta?: Omit<ScreenFramePayload, 'buffer'>) => void
+  listener: (bytes: ArrayBuffer | Uint8Array<ArrayBuffer>, meta?: Omit<ScreenFramePayload, 'buffer'>) => void
 ): () => void {
   frameSubscribers.add(listener);
   return () => {
@@ -153,7 +170,7 @@ export function subscribeScreenFrames(
   };
 }
 
-export function getLatestScreenFrame(): ArrayBuffer | null {
+export function getLatestScreenFrame(): ArrayBuffer | Uint8Array<ArrayBuffer> | null {
   return latestFrameBuffer;
 }
 
@@ -175,6 +192,23 @@ export function subscribeScreenTiles(listener: (payload: ScreenTilesPayload) => 
   tileSubscribers.add(listener);
   return () => {
     tileSubscribers.delete(listener);
+  };
+}
+
+export function publishScreenBitmapTiles(payload: ScreenBitmapTilesPayload): void {
+  for (const listener of bitmapTileSubscribers) {
+    try {
+      listener(payload);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function subscribeScreenBitmapTiles(listener: (payload: ScreenBitmapTilesPayload) => void): () => void {
+  bitmapTileSubscribers.add(listener);
+  return () => {
+    bitmapTileSubscribers.delete(listener);
   };
 }
 

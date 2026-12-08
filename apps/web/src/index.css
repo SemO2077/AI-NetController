@@ -718,7 +718,7 @@ summary:focus-visible,
   outline-offset: 2px;
 }
 
-/* Pause ambient GPU background animations when tab is hidden to save idle battery/GPU */
+/* Pause ambient GPU background animations when tab is hidden or remote stream modal is active */
 :root[data-page-hidden="true"] .fluid-blob-1,
 :root[data-page-hidden="true"] .fluid-blob-2,
 :root[data-page-hidden="true"] .fluid-blob-3,
@@ -731,8 +731,20 @@ summary:focus-visible,
 :root[data-page-hidden="true"] .beacon-pulse-emerald,
 :root[data-page-hidden="true"] .beacon-pulse-cyan,
 :root[data-page-hidden="true"] .beacon-pulse-amber,
-:root[data-page-hidden="true"] .iridescent-active-rim::before {
+:root[data-page-hidden="true"] .iridescent-active-rim::before,
+:root[data-stream-active="true"] .fluid-blob-1,
+:root[data-stream-active="true"] .fluid-blob-2,
+:root[data-stream-active="true"] .fluid-blob-3,
+:root[data-stream-active="true"] .fluid-vortex-layer,
+:root[data-stream-active="true"] .aurora-ribbon-1,
+:root[data-stream-active="true"] .aurora-ribbon-2,
+:root[data-stream-active="true"] .aurora-ribbon-3,
+:root[data-stream-active="true"] .cyber-core-pulse,
+:root[data-stream-active="true"] .cyber-scan-beam,
+:root[data-stream-active="true"] .topology-pulse-line,
+:root[data-stream-active="true"] .iridescent-active-rim::before {
   animation-play-state: paused !important;
+  will-change: auto !important;
 }
 
 /* ============================================================================
@@ -961,16 +973,10 @@ summary:focus-visible,
     inset 0 -1px 0 0 var(--glass-rim-bottom);
 }
 
-/* Curved-Lens Optical Refraction Enhancer for Hero Floating Pills (Chromium + Graceful Fallback) */
+/* Pure GPU-Composited Optical Capsule Backdrop (no per-frame SVG feTurbulence displacement) */
 .liquid-capsule-refract {
-  backdrop-filter: blur(24px) saturate(225%) brightness(var(--glass-brightness));
-  -webkit-backdrop-filter: blur(24px) saturate(225%) brightness(var(--glass-brightness));
-}
-
-@supports (backdrop-filter: url(#liquid-glass-refraction)) {
-  :root:not([data-glass="frosted"]) .liquid-capsule-refract {
-    backdrop-filter: url(#liquid-glass-refraction) blur(18px) saturate(225%) brightness(var(--glass-brightness));
-  }
+  backdrop-filter: blur(22px) saturate(210%) brightness(var(--glass-brightness));
+  -webkit-backdrop-filter: blur(22px) saturate(210%) brightness(var(--glass-brightness));
 }
 
 /* Suppress redundant nested compositor backdrop-filter readbacks inside already-blurred glass panels */
@@ -1363,134 +1369,150 @@ button:disabled, [role="button"]:disabled {
 
 /* ============================================================================
    BRIGHT DAYLIGHT HARMONIZATION FOR MODALS, CHARTS & LEGACY UTILITY SURFACES
-   Ensures zero unreadable white-on-white or harsh dark boxes in Daylight Mode
-   while preserving crisp white ink inside .preserve-white / .squircle-badge /
-   .liquid-hero-btn / .dark-video-stage elements.
+   Uses CSS custom properties scoped on :root and overridden cleanly on
+   .dark-video-stage (zero `:not(.dark-video-stage *)` ancestor-walk drag).
    ============================================================================ */
-:root[data-theme="light"] .text-white:not(.preserve-white):not(.liquid-hero-btn):not(.squircle-badge):not(.dark-video-stage *),
-:root:not([data-theme]) .text-white:not(.preserve-white):not(.liquid-hero-btn):not(.squircle-badge):not(.dark-video-stage *) {
-  color: var(--ink-primary);
+:root[data-theme="light"],
+:root:not([data-theme]) {
+  --dl-white: var(--ink-primary);
+  --dl-slate-200: #1f2347;
+  --dl-slate-300: #3f4468;
+  --dl-slate-400: #5c628a;
+  --dl-slate-500: #747aa0;
+  --dl-emerald: #047857;
+  --dl-amber: #b45309;
+  --dl-rose: #be123c;
+  --dl-sky: #0369a1;
+  --dl-violet: #6d28d9;
+  --dl-dark-surface-bg: rgba(255, 255, 255, 0.72);
+  --dl-dark-surface-fg: var(--ink-primary);
 }
 
-:root[data-theme="light"] .text-slate-100:not(.preserve-white):not(.dark-video-stage *),
-:root[data-theme="light"] .text-slate-200:not(.preserve-white):not(.dark-video-stage *),
-:root:not([data-theme]) .text-slate-100:not(.preserve-white):not(.dark-video-stage *),
-:root:not([data-theme]) .text-slate-200:not(.preserve-white):not(.dark-video-stage *) {
-  color: #1f2347;
+/* Preserve luminous dark-surface ink & accent contrast inside always-dark video stages even in Light Mode */
+:root[data-theme="light"] .dark-video-stage,
+:root:not([data-theme]) .dark-video-stage {
+  --ink-primary: #f7f9ff;
+  --ink-secondary: #d8dff8;
+  --ink-muted: #a7b1d8;
+  --dl-white: #ffffff;
+  --dl-slate-200: #e2e8f0;
+  --dl-slate-300: #cbd5e1;
+  --dl-slate-400: #94a3b8;
+  --dl-slate-500: #64748b;
+  --dl-emerald: #6ee7b7;
+  --dl-amber: #fcd34d;
+  --dl-rose: #fda4af;
+  --dl-sky: #7dd3fc;
+  --dl-violet: #c4b5fd;
+  --dl-dark-surface-bg: #030712;
+  --dl-dark-surface-fg: #f7f9ff;
+  --color-cyan-200: #a5f3fc;
+  --color-cyan-300: #67e8f9;
+  --color-cyan-400: #22d3ee;
+  --color-cyan-500: #06b6d4;
 }
 
-:root[data-theme="light"] .text-slate-300:not(.preserve-white):not(.dark-video-stage *),
-:root:not([data-theme]) .text-slate-300:not(.preserve-white):not(.dark-video-stage *) {
-  color: #3f4468;
+:root[data-theme="light"] .text-white,
+:root:not([data-theme]) .text-white {
+  color: var(--dl-white);
 }
 
-:root[data-theme="light"] .text-slate-400:not(.preserve-white):not(.dark-video-stage *),
-:root:not([data-theme]) .text-slate-400:not(.preserve-white):not(.dark-video-stage *) {
-  color: #5c628a;
+:root[data-theme="light"] .text-slate-100,
+:root[data-theme="light"] .text-slate-200,
+:root:not([data-theme]) .text-slate-100,
+:root:not([data-theme]) .text-slate-200 {
+  color: var(--dl-slate-200);
 }
 
-:root[data-theme="light"] .text-slate-500:not(.preserve-white):not(.dark-video-stage *),
-:root:not([data-theme]) .text-slate-500:not(.preserve-white):not(.dark-video-stage *) {
-  color: #747aa0;
+:root[data-theme="light"] .text-slate-300,
+:root:not([data-theme]) .text-slate-300 {
+  color: var(--dl-slate-300);
+}
+
+:root[data-theme="light"] .text-slate-400,
+:root:not([data-theme]) .text-slate-400 {
+  color: var(--dl-slate-400);
+}
+
+:root[data-theme="light"] .text-slate-500,
+:root:not([data-theme]) .text-slate-500 {
+  color: var(--dl-slate-500);
 }
 
 /* High-Contrast Semantic Badge Text in Daylight Mode */
-:root[data-theme="light"] .text-emerald-200:not(.preserve-white),
-:root[data-theme="light"] .text-emerald-300:not(.preserve-white),
-:root[data-theme="light"] .text-emerald-400:not(.preserve-white),
-:root:not([data-theme]) .text-emerald-200:not(.preserve-white),
-:root:not([data-theme]) .text-emerald-300:not(.preserve-white),
-:root:not([data-theme]) .text-emerald-400:not(.preserve-white) {
-  color: #047857;
+:root[data-theme="light"] .text-emerald-200,
+:root[data-theme="light"] .text-emerald-300,
+:root[data-theme="light"] .text-emerald-400,
+:root:not([data-theme]) .text-emerald-200,
+:root:not([data-theme]) .text-emerald-300,
+:root:not([data-theme]) .text-emerald-400 {
+  color: var(--dl-emerald);
 }
 
-:root[data-theme="light"] .text-amber-100:not(.preserve-white),
-:root[data-theme="light"] .text-amber-200:not(.preserve-white),
-:root[data-theme="light"] .text-amber-300:not(.preserve-white),
-:root[data-theme="light"] .text-amber-400:not(.preserve-white),
-:root:not([data-theme]) .text-amber-100:not(.preserve-white),
-:root:not([data-theme]) .text-amber-200:not(.preserve-white),
-:root:not([data-theme]) .text-amber-300:not(.preserve-white),
-:root:not([data-theme]) .text-amber-400:not(.preserve-white) {
-  color: #b45309;
+:root[data-theme="light"] .text-amber-100,
+:root[data-theme="light"] .text-amber-200,
+:root[data-theme="light"] .text-amber-300,
+:root[data-theme="light"] .text-amber-400,
+:root:not([data-theme]) .text-amber-100,
+:root:not([data-theme]) .text-amber-200,
+:root:not([data-theme]) .text-amber-300,
+:root:not([data-theme]) .text-amber-400 {
+  color: var(--dl-amber);
 }
 
-:root[data-theme="light"] .text-rose-100:not(.preserve-white),
-:root[data-theme="light"] .text-rose-200:not(.preserve-white),
-:root[data-theme="light"] .text-rose-300:not(.preserve-white),
-:root[data-theme="light"] .text-rose-400:not(.preserve-white),
-:root:not([data-theme]) .text-rose-100:not(.preserve-white),
-:root:not([data-theme]) .text-rose-200:not(.preserve-white),
-:root:not([data-theme]) .text-rose-300:not(.preserve-white),
-:root:not([data-theme]) .text-rose-400:not(.preserve-white) {
-  color: #be123c;
+:root[data-theme="light"] .text-rose-100,
+:root[data-theme="light"] .text-rose-200,
+:root[data-theme="light"] .text-rose-300,
+:root[data-theme="light"] .text-rose-400,
+:root:not([data-theme]) .text-rose-100,
+:root:not([data-theme]) .text-rose-200,
+:root:not([data-theme]) .text-rose-300,
+:root:not([data-theme]) .text-rose-400 {
+  color: var(--dl-rose);
 }
 
-:root[data-theme="light"] .text-sky-200:not(.preserve-white),
-:root[data-theme="light"] .text-sky-300:not(.preserve-white),
-:root[data-theme="light"] .text-sky-400:not(.preserve-white),
-:root:not([data-theme]) .text-sky-200:not(.preserve-white),
-:root:not([data-theme]) .text-sky-300:not(.preserve-white),
-:root:not([data-theme]) .text-sky-400:not(.preserve-white) {
-  color: #0369a1;
+:root[data-theme="light"] .text-sky-200,
+:root[data-theme="light"] .text-sky-300,
+:root[data-theme="light"] .text-sky-400,
+:root:not([data-theme]) .text-sky-200,
+:root:not([data-theme]) .text-sky-300,
+:root:not([data-theme]) .text-sky-400 {
+  color: var(--dl-sky);
 }
 
-:root[data-theme="light"] .text-indigo-200:not(.preserve-white),
-:root[data-theme="light"] .text-indigo-300:not(.preserve-white),
-:root[data-theme="light"] .text-indigo-400:not(.preserve-white),
-:root[data-theme="light"] .text-violet-200:not(.preserve-white),
-:root[data-theme="light"] .text-violet-300:not(.preserve-white),
-:root[data-theme="light"] .text-violet-400:not(.preserve-white),
-:root[data-theme="light"] .text-purple-300:not(.preserve-white),
-:root[data-theme="light"] .text-purple-400:not(.preserve-white),
-:root[data-theme="light"] .text-fuchsia-300:not(.preserve-white),
-:root[data-theme="light"] .text-fuchsia-400:not(.preserve-white),
-:root:not([data-theme]) .text-indigo-200:not(.preserve-white),
-:root:not([data-theme]) .text-indigo-300:not(.preserve-white),
-:root:not([data-theme]) .text-indigo-400:not(.preserve-white),
-:root:not([data-theme]) .text-violet-200:not(.preserve-white),
-:root:not([data-theme]) .text-violet-300:not(.preserve-white),
-:root:not([data-theme]) .text-violet-400:not(.preserve-white),
-:root:not([data-theme]) .text-purple-300:not(.preserve-white),
-:root:not([data-theme]) .text-purple-400:not(.preserve-white),
-:root:not([data-theme]) .text-fuchsia-300:not(.preserve-white),
-:root:not([data-theme]) .text-fuchsia-400:not(.preserve-white) {
-  color: #6d28d9;
+:root[data-theme="light"] .text-indigo-200,
+:root[data-theme="light"] .text-indigo-300,
+:root[data-theme="light"] .text-indigo-400,
+:root[data-theme="light"] .text-violet-200,
+:root[data-theme="light"] .text-violet-300,
+:root[data-theme="light"] .text-violet-400,
+:root[data-theme="light"] .text-purple-300,
+:root[data-theme="light"] .text-purple-400,
+:root[data-theme="light"] .text-fuchsia-300,
+:root[data-theme="light"] .text-fuchsia-400,
+:root:not([data-theme]) .text-indigo-200,
+:root:not([data-theme]) .text-indigo-300,
+:root:not([data-theme]) .text-indigo-400,
+:root:not([data-theme]) .text-violet-200,
+:root:not([data-theme]) .text-violet-300,
+:root:not([data-theme]) .text-violet-400,
+:root:not([data-theme]) .text-purple-300,
+:root:not([data-theme]) .text-purple-400,
+:root:not([data-theme]) .text-fuchsia-300,
+:root:not([data-theme]) .text-fuchsia-400 {
+  color: var(--dl-violet);
 }
 
 /* Adaptive Dark-Box Surface Conversion inside Daylight Modals & Sub-Panels */
-:root[data-theme="light"] .bg-\[\#030712\]:not(.dark-video-stage),
-:root[data-theme="light"] .bg-\[\#040812\]:not(.dark-video-stage),
-:root[data-theme="light"] .bg-\[\#060b16\]:not(.dark-video-stage),
-:root[data-theme="light"] .bg-\[\#070d1b\]:not(.dark-video-stage),
-:root[data-theme="light"] .bg-\[\#0b1326\]:not(.dark-video-stage),
-:root[data-theme="light"] .bg-\[\#091020\]\/96:not(.dark-video-stage),
-:root[data-theme="light"] .bg-\[\#0b1324\]\/55:not(.dark-video-stage),
-:root[data-theme="light"] .bg-\[\#070c18\]\/90:not(.dark-video-stage),
-:root[data-theme="light"] .bg-slate-950:not(.dark-video-stage),
-:root[data-theme="light"] .bg-slate-900:not(.dark-video-stage),
-:root[data-theme="light"] .bg-slate-950\/80:not(.dark-video-stage),
-:root[data-theme="light"] .bg-slate-900\/80:not(.dark-video-stage),
-:root[data-theme="light"] .bg-slate-900\/60:not(.dark-video-stage),
-:root[data-theme="light"] .bg-black\/50:not(.dark-video-stage):not(.modal-backdrop-scrim),
-:root[data-theme="light"] .bg-black\/40:not(.dark-video-stage):not(.modal-backdrop-scrim),
-:root:not([data-theme]) .bg-\[\#030712\]:not(.dark-video-stage),
-:root:not([data-theme]) .bg-\[\#040812\]:not(.dark-video-stage),
-:root:not([data-theme]) .bg-\[\#060b16\]:not(.dark-video-stage),
-:root:not([data-theme]) .bg-\[\#070d1b\]:not(.dark-video-stage),
-:root:not([data-theme]) .bg-\[\#0b1326\]:not(.dark-video-stage),
-:root:not([data-theme]) .bg-\[\#091020\]\/96:not(.dark-video-stage),
-:root:not([data-theme]) .bg-\[\#0b1324\]\/55:not(.dark-video-stage),
-:root:not([data-theme]) .bg-\[\#070c18\]\/90:not(.dark-video-stage),
-:root:not([data-theme]) .bg-slate-950:not(.dark-video-stage),
-:root:not([data-theme]) .bg-slate-900:not(.dark-video-stage),
-:root:not([data-theme]) .bg-slate-950\/80:not(.dark-video-stage),
-:root:not([data-theme]) .bg-slate-900\/80:not(.dark-video-stage),
-:root:not([data-theme]) .bg-slate-900\/60:not(.dark-video-stage),
-:root:not([data-theme]) .bg-black\/50:not(.dark-video-stage):not(.modal-backdrop-scrim),
-:root:not([data-theme]) .bg-black\/40:not(.dark-video-stage):not(.modal-backdrop-scrim) {
-  background-color: rgba(255, 255, 255, 0.72) !important;
-  color: var(--ink-primary);
+:root[data-theme="light"] :is(.bg-\[\#030712\], .bg-\[\#040812\], .bg-\[\#060b16\], .bg-\[\#070d1b\], .bg-\[\#0b1326\], .bg-\[\#091020\]\/96, .bg-\[\#0b1324\]\/55, .bg-\[\#070c18\]\/90, .bg-slate-950, .bg-slate-900, .bg-slate-950\/80, .bg-slate-900\/80, .bg-slate-900\/60, .bg-black\/50, .bg-black\/40),
+:root:not([data-theme]) :is(.bg-\[\#030712\], .bg-\[\#040812\], .bg-\[\#060b16\], .bg-\[\#070d1b\], .bg-\[\#0b1326\], .bg-\[\#091020\]\/96, .bg-\[\#0b1324\]\/55, .bg-\[\#070c18\]\/90, .bg-slate-950, .bg-slate-900, .bg-slate-950\/80, .bg-slate-900\/80, .bg-slate-900\/60, .bg-black\/50, .bg-black\/40) {
+  background-color: var(--dl-dark-surface-bg);
+  color: var(--dl-dark-surface-fg);
+}
+
+:root[data-theme="light"] .modal-backdrop-scrim,
+:root:not([data-theme]) .modal-backdrop-scrim {
+  background-color: var(--backdrop-scrim) !important;
 }
 
 :root[data-theme="light"] .bg-white\/\[0\.03\],
@@ -1524,18 +1546,6 @@ button:disabled, [role="button"]:disabled {
 :root:not([data-theme]) .divide-white\/\[0\.06\] > :not(:last-child),
 :root:not([data-theme]) .divide-white\/\[0\.08\] > :not(:last-child) {
   border-color: rgba(99, 102, 241, 0.12);
-}
-
-/* Preserve luminous dark-surface ink & accent contrast inside always-dark video stages even in Light Mode */
-:root[data-theme="light"] .dark-video-stage,
-:root:not([data-theme]) .dark-video-stage {
-  --ink-primary: #f7f9ff;
-  --ink-secondary: #d8dff8;
-  --ink-muted: #a7b1d8;
-  --color-cyan-200: #a5f3fc;
-  --color-cyan-300: #67e8f9;
-  --color-cyan-400: #22d3ee;
-  --color-cyan-500: #06b6d4;
 }
 
 :root[data-theme="light"] .preserve-white,

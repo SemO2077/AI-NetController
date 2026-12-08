@@ -51,6 +51,8 @@ import {
   GlassIntensityPreset,
   AmbientModePreset,
 } from '../../store/uiStore';
+import { useFleetStore } from '../../store/fleetStore';
+import { useWorkerStore } from '../../store/workerStore';
 import { APP_VERSION_TAG } from '../../constants/version';
 
 type SettingsHubTab = 'overview' | 'appearance' | 'wol' | 'audit' | 'ai_security';
@@ -125,13 +127,41 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
   onOpenTerminalLogs,
   onOpenUpdateCenter,
   onOpenWolScheduler,
-  activeWolSchedulesCount,
-  wolSchedules,
-  hostsCount,
-  hosts,
-  onSendWolPacket,
-  executionLogs = [],
+  activeWolSchedulesCount: propActiveWolSchedulesCount,
+  wolSchedules: propWolSchedules,
+  hostsCount: propHostsCount,
+  hosts: propHosts,
+  onSendWolPacket: propSendWolPacket,
+  executionLogs: propExecutionLogs,
 }) => {
+  const storeHosts = useFleetStore((s) => s.hosts);
+  const storeWolSchedules = useFleetStore((s) => s.wolSchedules);
+  const storeActiveWolSchedulesCount = useFleetStore((s) => s.activeWolSchedulesCount);
+  const lastExecutionResult = useWorkerStore((s) => s.lastExecutionResult);
+
+  const hosts = propHosts ?? storeHosts;
+  const hostsCount = propHostsCount ?? hosts.length;
+  const wolSchedules = propWolSchedules ?? storeWolSchedules;
+  const activeWolSchedulesCount = propActiveWolSchedulesCount ?? storeActiveWolSchedulesCount;
+  const onSendWolPacket = propSendWolPacket ?? useFleetStore.getState().sendWolPacket;
+  const executionLogs = useMemo<ExecutionAuditEntry[]>(
+    () =>
+      propExecutionLogs ??
+      (lastExecutionResult
+        ? [
+            {
+              id: lastExecutionResult.command_id || 'latest-exec',
+              timestamp: lastExecutionResult.timestamp,
+              target_id: lastExecutionResult.target_id,
+              status: lastExecutionResult.status,
+              output: lastExecutionResult.output,
+              exitCode: lastExecutionResult.exit_code,
+              execution_time_ms: lastExecutionResult.execution_time_ms,
+            },
+          ]
+        : []),
+    [propExecutionLogs, lastExecutionResult]
+  );
   const { t, language } = useTranslation();
   const isBg = language === 'bg';
   const [activeSettingsTab, setActiveSettingsTab] = useState<SettingsHubTab>('overview');

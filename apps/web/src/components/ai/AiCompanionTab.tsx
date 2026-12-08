@@ -33,6 +33,8 @@ import { copyToClipboard } from '../../utils/clipboard';
 import { buildHostWsUri, getStoredAuthToken } from '../../services/securityService';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useUIStore } from '../../store/uiStore';
+import { useFleetStore } from '../../store/fleetStore';
+import { selectHostAndSync } from '../../store/workerStore';
 import { ThemeQuickControls } from '../ui/ThemeQuickControls';
 import {
   AiProvidersDrawer,
@@ -130,8 +132,8 @@ interface CompanionMessage {
 }
 
 export interface AiCompanionTabProps {
-  hosts: HostDevice[];
-  selectedTarget: string;
+  hosts?: HostDevice[];
+  selectedTarget?: string;
   onSelectHost?: (hostId: string) => void;
   onSendWol?: (device: HostDevice) => void;
   onToast?: (msg: string) => void;
@@ -143,11 +145,16 @@ const AUTONOMY_STORAGE_KEY = 'ai_net_companion_autonomy_v1';
 const SCOPE_STORAGE_KEY = 'ai_net_companion_scope_v1';
 
 const AiCompanionTabComponent: React.FC<AiCompanionTabProps> = ({
-  hosts,
-  selectedTarget,
-  onSelectHost,
+  hosts: propHosts,
+  selectedTarget: propSelectedTarget,
+  onSelectHost: propSelectHost,
   onToast,
 }) => {
+  const storeHosts = useFleetStore((s) => s.hosts);
+  const storeSelectedTarget = useFleetStore((s) => s.selectedTarget);
+  const hosts = propHosts ?? storeHosts;
+  const selectedTarget = propSelectedTarget ?? storeSelectedTarget;
+  const onSelectHost = propSelectHost ?? selectHostAndSync;
   const { language } = useTranslation();
   const isBg = language === 'bg';
 

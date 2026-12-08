@@ -33,6 +33,7 @@ import {
 import { computeContainedScreenRect } from '../utils/viewportScale.ts';
 import { extractAvcCodecFromAnnexB } from '../utils/h264AnnexB.ts';
 import { resolveH264ChunkTimestampUs, transferVideoFrameToBitmap } from '../utils/h264FrameHandler.ts';
+import { useFleetStore } from '../store/fleetStore.ts';
 
 let total = 0;
 let passed = 0;
@@ -405,10 +406,84 @@ console.log('================================================================\n'
     'Encoded normalized absolute mouse move (0.5, 1.0) -> (32768, 65535)'
   );
 
-  // Verify WebCryptoVault sanity
+  // Verify WebCryptoVault sanity + zero-alloc in-place AEAD decrypt
   const v = new WebCryptoVault('stream_test_secret_12345');
   assert.equal(v.createMutualInitPayload().length, 34);
   v.close();
+
+  const kInPlace = new Uint8Array(32).fill(0x42);
+  const nInPlace = new Uint8Array(12).fill(0x24);
+  const aadInPlace = new Uint8Array([0xc5, 0x71, 0x03, 0x12, 0, 0, 0, 1, 0, 0, 0, 64]);
+  const ptInPlace = new Uint8Array(37);
+  for (let i = 0; i < ptInPlace.length; i++) ptInPlace[i] = (i * 29 + 7) & 0xff;
+  const ctInPlace = chacha20Poly1305Encrypt(kInPlace, nInPlace, ptInPlace, aadInPlace);
+  const tamperedCopy = ctInPlace.slice();
+  tamperedCopy[0] ^= 0x80;
+  const tamperedBeforeXor = chacha20Poly1305Decrypt(
+    kInPlace,
+    nInPlace,
+    tamperedCopy,
+    aadInPlace,
+    tamperedCopy.subarray(0, ptInPlace.length)
+  );
+  const decInPlace = chacha20Poly1305Decrypt(
+    kInPlace,
+    nInPlace,
+    ctInPlace,
+    aadInPlace,
+    ctInPlace.subarray(0, ptInPlace.length)
+  );
+  check(
+    tamperedBeforeXor === null &&
+      decInPlace !== null &&
+      decInPlace.buffer === ctInPlace.buffer &&
+      decInPlace.length === ptInPlace.length &&
+      decInPlace.every((b, idx) => b === ptInPlace[idx]),
+    'Zero-Alloc In-Place AEAD Decrypt',
+    'Decrypts in-place into caller buffer with exact buffer identity and blocks tampered ciphertext before XOR'
+  );
+
+  // Verify FleetStore structural sharing on 1 Hz telemetry updates
+  useFleetStore.getState().addCustomHost({
+    id: 'HOST-A',
+    name: 'Host A',
+    ip: '192.168.1.10',
+    mac: 'AA:BB:CC:DD:EE:01',
+    port: 8765,
+    os: 'windows',
+    deviceType: 'pc',
+    isOnline: true,
+    lastSeen: 'now',
+    tags: [],
+  });
+  useFleetStore.getState().addCustomHost({
+    id: 'HOST-B',
+    name: 'Host B',
+    ip: '192.168.1.11',
+    mac: 'AA:BB:CC:DD:EE:02',
+    port: 8765,
+    os: 'windows',
+    deviceType: 'pc',
+    isOnline: true,
+    lastSeen: 'now',
+    tags: [],
+  });
+  const hostBBefore = useFleetStore.getState().hostsById['HOST-B'];
+  useFleetStore.getState().updateHostTelemetry({
+    targetId: 'HOST-A',
+    ip: '192.168.1.10',
+    port: 8765,
+    cpu_percent: 42,
+    ram_percent: 61,
+    ping: 3,
+  });
+  const stateAfter = useFleetStore.getState();
+  check(
+    stateAfter.hostsById['HOST-A']?.cpuUsage === 42 &&
+      stateAfter.hostsById['HOST-B'] === hostBBefore,
+    'FleetStore 1Hz Structural Sharing',
+    'Telemetry update mutates only target host while preserving sibling host object identity'
+  );
 }
 
 // 5. Viewport aspect ratio scaling with sourceAspect

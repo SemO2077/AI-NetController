@@ -17,18 +17,20 @@ import {
   Cpu,
 } from 'lucide-react';
 import { useUIStore } from '../../store/uiStore';
+import { useFleetStore } from '../../store/fleetStore';
+import { useWorkerStore, selectHostForTerminalAndSync } from '../../store/workerStore';
 import { ClientCommandMessage, HostDevice } from '../../types';
 import { QUICK_ACTIONS, getLocalizedPreset } from '../../constants/commandPresets';
 import { useTranslation } from '../../i18n/useTranslation';
 import { Presence } from '../ui/Presence';
 
 interface CommandOmnibarProps {
-  hosts: HostDevice[];
-  selectedTarget: string;
-  onSelectHost: (id: string) => void;
-  onSendCommand: (cmd: ClientCommandMessage) => void;
+  hosts?: HostDevice[];
+  selectedTarget?: string;
+  onSelectHost?: (id: string) => void;
+  onSendCommand?: (cmd: ClientCommandMessage) => void;
   onSendWolDirect: (device: HostDevice) => void;
-  onRescanMdns: () => void;
+  onRescanMdns?: () => void;
 }
 
 interface OmnibarSelectableItem {
@@ -44,13 +46,20 @@ interface OmnibarSelectableItem {
 }
 
 export const CommandOmnibar: React.FC<CommandOmnibarProps> = ({
-  hosts,
-  selectedTarget,
-  onSelectHost,
-  onSendCommand,
+  hosts: propHosts,
+  selectedTarget: propSelectedTarget,
+  onSelectHost: propSelectHost,
+  onSendCommand: propSendCommand,
   onSendWolDirect,
-  onRescanMdns,
+  onRescanMdns: propRescanMdns,
 }) => {
+  const storeHosts = useFleetStore((s) => s.hosts);
+  const storeSelectedTarget = useFleetStore((s) => s.selectedTarget);
+  const hosts = propHosts ?? storeHosts;
+  const selectedTarget = propSelectedTarget ?? storeSelectedTarget;
+  const onSelectHost = propSelectHost ?? selectHostForTerminalAndSync;
+  const onSendCommand = propSendCommand ?? useWorkerStore.getState().sendCommand;
+  const onRescanMdns = propRescanMdns ?? useFleetStore.getState().scanMdns;
   const isOpen = useUIStore((s) => s.isOmnibarOpen);
   const setOmnibarOpen = useUIStore((s) => s.setOmnibarOpen);
   const openModal = useUIStore((s) => s.openModal);

@@ -1,18 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect } from 'react';
 import { FloatingPillNav } from './components/layout/FloatingPillNav';
 import { FleetDashboard } from './components/fleet/FleetDashboard';
 import { GlobalErrorBoundary } from './components/layout/GlobalErrorBoundary';
-import { useWorkerEngine } from './hooks/useWorkerEngine';
-import { useFleetState } from './hooks/useFleetState';
+import { initFleetLifecycle, useFleetStore } from './store/fleetStore';
+import { initWorkerLifecycle, useWorkerStore } from './store/workerStore';
 import { useUIStore, applyAppearanceToDocument } from './store/uiStore';
 import {
   buildHostWsUri,
-  getStoredAuthToken,
   pairHostWithPin,
   saveAuthToken,
 } from './services/securityService';
 import { AlertTriangle, KeyRound, ShieldAlert, X } from 'lucide-react';
-import { LiquidGlassDefs } from './components/ui/LiquidGlassDefs';
 import { Presence } from './components/ui/Presence';
 
 const ModalManager = React.lazy(() =>
@@ -59,6 +57,84 @@ const TabLoadingFallback = () => (
   </div>
 );
 
+/** Isolated leaf subscriber for worker alerts so root App never re-renders on worker status changes. */
+const WorkerAlertBanners: React.FC<{ language: string }> = React.memo(({ language }) => {
+  const unreachableAlert = useWorkerStore((s) => s.unreachableAlert);
+  const securityAlert = useWorkerStore((s) => s.securityAlert);
+
+  return (
+    <>
+      <Presence show={Boolean(unreachableAlert)} exitMs={130}>
+        {(isExiting) => (
+          <div
+            className={`fixed top-[calc(env(safe-area-inset-top,8px)+0.6rem)] left-1/2 -translate-x-1/2 z-[90] w-[calc(100%-1.5rem)] max-w-lg glass-liquid-elevated border border-rose-500/45 rounded-3xl p-3 flex items-center justify-between gap-3 ${
+              isExiting ? 'motion-toast-out' : 'motion-toast-in'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-7 h-7 rounded-xl squircle-rose flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-3.5 h-3.5" />
+              </div>
+              <div className="text-xs font-medium leading-snug truncate ink-primary">{unreachableAlert?.message}</div>
+            </div>
+            <button
+              onClick={useWorkerStore.getState().clearUnreachableAlert}
+              className="w-8 h-8 flex items-center justify-center rounded-full liquid-control-pill shrink-0"
+              aria-label={language === 'bg' ? 'Затвори' : 'Close'}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+      </Presence>
+
+      <Presence show={Boolean(securityAlert)} exitMs={130}>
+        {(isExiting) => (
+          <div
+            className={`fixed top-[calc(env(safe-area-inset-top,8px)+3.8rem)] left-1/2 -translate-x-1/2 z-[95] w-[calc(100%-1.5rem)] max-w-lg glass-liquid-elevated border border-amber-500/50 rounded-3xl p-3 flex items-center justify-between gap-3 ${
+              isExiting ? 'motion-toast-out' : 'motion-toast-in'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-7 h-7 rounded-xl squircle-amber flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-3.5 h-3.5" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold ink-primary truncate">{securityAlert?.title}</div>
+                <div className="text-[11px] leading-snug ink-secondary mt-0.5 break-words">{securityAlert?.reason}</div>
+              </div>
+            </div>
+            <button
+              onClick={useWorkerStore.getState().clearSecurityAlert}
+              className="w-8 h-8 flex items-center justify-center rounded-full liquid-control-pill shrink-0"
+              aria-label={language === 'bg' ? 'Затвори' : 'Close'}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+      </Presence>
+    </>
+  );
+});
+WorkerAlertBanners.displayName = 'WorkerAlertBanners';
+
+/** Isolated leaf subscriber for HITL prompts so root App never re-renders on worker ticks. */
+const HitlGateOverlay: React.FC = React.memo(() => {
+  const activeHitlEvent = useWorkerStore((s) => s.activeHitlEvent);
+  if (!activeHitlEvent) return null;
+  return (
+    <React.Suspense fallback={null}>
+      <HitlApprovalModal
+        event={activeHitlEvent}
+        isOpen={true}
+        onDecision={useWorkerStore.getState().resolveHitl}
+      />
+    </React.Suspense>
+  );
+});
+HitlGateOverlay.displayName = 'HitlGateOverlay';
+
 export default function App() {
   const activeTab = useUIStore((s) => s.activeTab);
   const setActiveTab = useUIStore((s) => s.setActiveTab);
@@ -104,6 +180,28 @@ export default function App() {
     };
   }, []);
 
+  // Pause ambient GPU backdrop animations while the remote stream modal is active
+  useEffect(() => {
+    if (activeModal === 'screen') {
+      document.documentElement.setAttribute('data-stream-active', 'true');
+    } else {
+      document.documentElement.removeAttribute('data-stream-active');
+    }
+    return () => {
+      document.documentElement.removeAttribute('data-stream-active');
+    };
+  }, [activeModal]);
+
+  // Headless initialization of Fleet persistence/schedules and Web Worker transport (zero root re-render)
+  useEffect(() => {
+    const stopFleet = initFleetLifecycle();
+    const stopWorker = initWorkerLifecycle();
+    return () => {
+      stopWorker();
+      stopFleet();
+    };
+  }, []);
+
   // Allow Escape key to dismiss the LAN Session Sign-In modal
   useEffect(() => {
     if (!lanAuthRequired) return;
@@ -116,88 +214,9 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [lanAuthRequired]);
 
-  const fleet = useFleetState();
-  const agent = useWorkerEngine({
-    targetId: fleet.selectedTarget,
-    onTelemetry: fleet.updateHostTelemetry,
-    onHostUnreachable: fleet.markHostUnreachable,
-  });
-
-  // Stable refs prevent 2.5s heartbeat ticks from invalidating callbacks passed to memoized views
-  const fleetRef = useRef(fleet);
-  fleetRef.current = fleet;
-  const agentRef = useRef(agent);
-  agentRef.current = agent;
-
-  const syncAgentWithHost = useCallback((hostIdOrDev: string | any) => {
-    const currentFleet = fleetRef.current;
-    const currentAgent = agentRef.current;
-    const targetHost =
-      typeof hostIdOrDev === 'string'
-        ? currentFleet.hosts.find((h) => h.id === hostIdOrDev)
-        : hostIdOrDev;
-    if (targetHost && targetHost.ip && targetHost.ip !== '0.0.0.0') {
-      const expectedWs = buildHostWsUri(targetHost.ip, targetHost.port || 8765);
-      if (currentAgent.wsUrl !== expectedWs) {
-        currentAgent.setWsUrl(expectedWs);
-        if (currentAgent.isConnected || currentAgent.isReconnecting) {
-          currentAgent.connect(expectedWs);
-        }
-      }
-    }
-  }, []);
-
-  const handleSelectHostTerminal = useCallback(
-    (hostId: string) => {
-      fleetRef.current.setSelectedTarget(hostId);
-      syncAgentWithHost(hostId);
-      setActiveTab('terminal');
-    },
-    [setActiveTab, syncAgentWithHost]
-  );
-
-  const handleSelectHost = useCallback(
-    (hostId: string) => {
-      fleetRef.current.setSelectedTarget(hostId);
-      syncAgentWithHost(hostId);
-    },
-    [syncAgentWithHost]
-  );
-
   const handleInspectWol = useCallback(
     (dev: any) => openModal('wol', { device: dev, tab: 'direct' }),
     [openModal]
-  );
-
-  const handleViewScreen = useCallback(
-    (dev: any) => {
-      const currentAgent = agentRef.current;
-      syncAgentWithHost(dev);
-      if (dev?.ip && dev.ip !== '0.0.0.0') {
-        const expectedWs = buildHostWsUri(dev.ip, dev.port || 8765);
-        if (!currentAgent.isConnected && !currentAgent.isConnecting && getStoredAuthToken(expectedWs)) {
-          currentAgent.connect(expectedWs);
-        }
-      }
-      openModal('screen', dev);
-    },
-    [openModal, syncAgentWithHost]
-  );
-
-  const handleQuickSystemCommand = useCallback((cmd: string, targetOverride?: string) => {
-    agentRef.current.sendCommand({
-      target_id: targetOverride || fleetRef.current.selectedTarget,
-      command_type: 'system_command',
-      prompt: cmd,
-    });
-  }, []);
-
-  const handleAddHost = useCallback(
-    (newHost: any) => {
-      fleetRef.current.addCustomHost(newHost);
-      syncAgentWithHost(newHost);
-    },
-    [syncAgentWithHost]
   );
 
   const handleOpenMemory = useCallback(() => openModal('memory'), [openModal]);
@@ -206,24 +225,6 @@ export default function App() {
   const handleOpenTerminal = useCallback(() => setActiveTab('terminal'), [setActiveTab]);
   const handleOpenUpdate = useCallback(() => openModal('update'), [openModal]);
   const handleOpenWolScheduler = useCallback(() => openModal('wol', { tab: 'schedules' }), [openModal]);
-
-  const settingsExecutionLogs = useMemo(
-    () =>
-      agent.lastExecutionResult
-        ? [
-            {
-              id: agent.lastExecutionResult.command_id || 'latest-exec',
-              timestamp: agent.lastExecutionResult.timestamp,
-              target_id: agent.lastExecutionResult.target_id,
-              status: agent.lastExecutionResult.status,
-              output: agent.lastExecutionResult.output,
-              exitCode: agent.lastExecutionResult.exit_code,
-              execution_time_ms: agent.lastExecutionResult.execution_time_ms,
-            },
-          ]
-        : [],
-    [agent.lastExecutionResult]
-  );
 
   const [qolToast, setQolToast] = React.useState<string | null>(null);
   const triggerToast = useCallback((msg: string) => {
@@ -259,7 +260,7 @@ export default function App() {
         const pairPin = getParam('pair_pin') || getParam('pin');
         const wsUri = buildHostWsUri(pairIp, pairPort);
 
-        fleet.addCustomHost({
+        useFleetStore.getState().addCustomHost({
           id: pairName.toUpperCase().replace(/[^A-Z0-9-]/g, '-'),
           name: pairName,
           ip: pairIp,
@@ -271,10 +272,11 @@ export default function App() {
           lastSeen: 'Pairing...',
           tags: ['QR-Paired', `Port-${pairPort}`],
         });
-        agent.setWsUrl(wsUri);
+        const workerActions = useWorkerStore.getState();
+        workerActions.setWsUrl(wsUri);
         if (pairToken) {
           saveAuthToken(pairToken, wsUri);
-          agent.connect(wsUri);
+          workerActions.connect(wsUri);
           fetch('/api/auth/session', {
             method: 'POST',
             credentials: 'include',
@@ -304,7 +306,7 @@ export default function App() {
           void pairHostWithPin(wsUri, pairPin).then((tok) => {
             if (cancelled) return;
             if (tok) {
-              agentRef.current.connect(wsUri);
+              useWorkerStore.getState().connect(wsUri);
               triggerToast(
                 language === 'bg'
                   ? `✓ Автоматично сдвоен с ${pairName} (${pairIp})`
@@ -319,7 +321,7 @@ export default function App() {
             }
           });
         } else {
-          agent.connect(wsUri);
+          workerActions.connect(wsUri);
           triggerToast(
             language === 'bg'
               ? `Свързване с ${pairName} (${pairIp})...`
@@ -357,12 +359,12 @@ export default function App() {
               ? data.settings.isAutoDiscovery
               : useUIStore.getState().isAutoDiscovery;
           if (autoDiscovery) {
-            void fleetRef.current.scanMdns();
+            void useFleetStore.getState().scanMdns();
           }
         })
         .catch(() => {
           if (!signal?.aborted && useUIStore.getState().isAutoDiscovery) {
-            void fleetRef.current.scanMdns();
+            void useFleetStore.getState().scanMdns();
           }
         });
     },
@@ -483,7 +485,7 @@ export default function App() {
         setActiveTab('settings');
       } else if (e.key.toLowerCase() === 'r' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
-        void fleetRef.current.scanMdns();
+        void useFleetStore.getState().scanMdns();
         triggerToast(language === 'bg' ? 'Сканиране на локалната мрежа...' : 'Scanning local network...');
       } else if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
         e.preventDefault();
@@ -500,7 +502,6 @@ export default function App() {
 
   return (
     <GlobalErrorBoundary>
-      <LiquidGlassDefs />
       <div
         className="h-[100dvh] w-full max-w-full ink-primary flex flex-col font-sans selection:bg-cyan-500/30 relative overflow-hidden"
         style={{ background: 'var(--canvas-gradient)' }}
@@ -608,98 +609,21 @@ export default function App() {
           )}
         </Presence>
 
-        <Presence show={Boolean(agent.unreachableAlert)} exitMs={130}>
-          {(isExiting) => (
-            <div
-              className={`fixed top-[calc(env(safe-area-inset-top,8px)+0.6rem)] left-1/2 -translate-x-1/2 z-[90] w-[calc(100%-1.5rem)] max-w-lg glass-liquid-elevated border border-rose-500/45 rounded-3xl p-3 flex items-center justify-between gap-3 ${
-                isExiting ? 'motion-toast-out' : 'motion-toast-in'
-              }`}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-7 h-7 rounded-xl squircle-rose flex items-center justify-center shrink-0">
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                </div>
-                <div className="text-xs font-medium leading-snug truncate ink-primary">{agent.unreachableAlert?.message}</div>
-              </div>
-              <button
-                onClick={agent.clearUnreachableAlert}
-                className="w-8 h-8 flex items-center justify-center rounded-full liquid-control-pill shrink-0"
-                aria-label={language === 'bg' ? 'Затвори' : 'Close'}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          )}
-        </Presence>
-
-        <Presence show={Boolean(agent.securityAlert)} exitMs={130}>
-          {(isExiting) => (
-            <div
-              className={`fixed top-[calc(env(safe-area-inset-top,8px)+3.8rem)] left-1/2 -translate-x-1/2 z-[95] w-[calc(100%-1.5rem)] max-w-lg glass-liquid-elevated border border-amber-500/50 rounded-3xl p-3 flex items-center justify-between gap-3 ${
-                isExiting ? 'motion-toast-out' : 'motion-toast-in'
-              }`}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-7 h-7 rounded-xl squircle-amber flex items-center justify-center shrink-0">
-                  <ShieldAlert className="w-3.5 h-3.5" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-bold ink-primary truncate">{agent.securityAlert?.title}</div>
-                  <div className="text-[11px] leading-snug ink-secondary mt-0.5 break-words">{agent.securityAlert?.reason}</div>
-                </div>
-              </div>
-              <button
-                onClick={agent.clearSecurityAlert}
-                className="w-8 h-8 flex items-center justify-center rounded-full liquid-control-pill shrink-0"
-                aria-label={language === 'bg' ? 'Затвори' : 'Close'}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          )}
-        </Presence>
+        <WorkerAlertBanners language={language} />
 
         {/* Scrollable Native App Viewport */}
         <main className="relative z-10 w-full max-w-full flex-1 overflow-y-auto overflow-x-hidden bouncy-scroll">
           <div className="w-full max-w-full ultrawide-canvas mx-auto px-3.5 sm:px-6 lg:px-8 pt-3.5 pb-[calc(env(safe-area-inset-bottom,8px)+5.8rem)] landscape-compact-shell min-h-full flex flex-col">
             {activeTab === 'fleet' && (
               <div key="fleet" className="flex-1 flex flex-col motion-tab-in">
-                <FleetDashboard
-                  hosts={fleet.hosts}
-                  selectedTarget={fleet.selectedTarget}
-                  onSelectHost={handleSelectHost}
-                  quarantinedHosts={agent.quarantinedHosts}
-                  circuitTrippedHosts={agent.circuitTrippedHosts}
-                  onPanicKill={agent.panicKillAll}
-                  onSelectHostForCommand={handleSelectHostTerminal}
-                  onInspectWolPacket={handleInspectWol}
-                  onWakeHost={fleet.sendWolPacket}
-                  onSendCommand={handleQuickSystemCommand}
-                  onSendInputOpcode={agent.sendInputOpcode}
-                  onViewScreen={handleViewScreen}
-                  onRescan={fleet.scanMdns}
-                  isScanning={fleet.isScanning}
-                  isNetworkDisconnected={agent.isReconnecting}
-                  onReconnectNetwork={agent.reconnectNow}
-                  onToast={triggerToast}
-                />
+                <FleetDashboard onToast={triggerToast} />
               </div>
             )}
 
             {activeTab === 'terminal' && (
               <div key="terminal" className="flex-1 flex flex-col motion-tab-in">
                 <React.Suspense fallback={<TabLoadingFallback />}>
-                  <CommandTerminal
-                    hosts={fleet.hosts}
-                    selectedTarget={fleet.selectedTarget}
-                    onSelectTarget={fleet.setSelectedTarget}
-                    onSendCommand={agent.sendCommand}
-                    isExecuting={agent.isSendingCommand}
-                    lastExecutionResult={agent.lastExecutionResult}
-                    onViewScreen={handleViewScreen}
-                    onRefreshScreen={agent.requestScreenRefresh}
-                    isCapturingScreen={agent.isCapturingScreen}
-                  />
+                  <CommandTerminal />
                 </React.Suspense>
               </div>
             )}
@@ -708,12 +632,8 @@ export default function App() {
               <div key="chat" className="flex-1 flex flex-col motion-tab-in">
                 <React.Suspense fallback={<TabLoadingFallback />}>
                   <AiCompanionTab
-                    hosts={fleet.hosts}
-                    selectedTarget={fleet.selectedTarget}
                     onSendWol={handleInspectWol}
-                    onSelectHost={handleSelectHost}
                     onToast={triggerToast}
-                    wolSchedules={fleet.wolSchedules}
                   />
                 </React.Suspense>
               </div>
@@ -729,12 +649,6 @@ export default function App() {
                     onOpenTerminalLogs={handleOpenTerminal}
                     onOpenUpdateCenter={handleOpenUpdate}
                     onOpenWolScheduler={handleOpenWolScheduler}
-                    activeWolSchedulesCount={fleet.activeWolSchedulesCount}
-                    wolSchedules={fleet.wolSchedules}
-                    hostsCount={fleet.hosts.length}
-                    hosts={fleet.hosts}
-                    onSendWolPacket={fleet.sendWolPacket}
-                    executionLogs={settingsExecutionLogs}
                   />
                 </React.Suspense>
               </div>
@@ -746,23 +660,13 @@ export default function App() {
         <FloatingPillNav
           activeTab={activeTab}
           onChangeTab={setActiveTab}
-          isConnected={agent.isConnected}
-          isReconnecting={agent.isReconnecting}
-          latency={agent.latency}
           onOpenNetworkConfig={handleOpenWs}
         />
 
         {/* Spotlight Command Palette */}
         {isOmnibarOpen && (
           <React.Suspense fallback={null}>
-            <CommandOmnibar
-              hosts={fleet.hosts}
-              selectedTarget={fleet.selectedTarget}
-              onSelectHost={handleSelectHostTerminal}
-              onSendCommand={agent.sendCommand}
-              onSendWolDirect={handleInspectWol}
-              onRescanMdns={fleet.scanMdns}
-            />
+            <CommandOmnibar onSendWolDirect={handleInspectWol} />
           </React.Suspense>
         )}
 
@@ -848,58 +752,11 @@ export default function App() {
           )}
         </Presence>
 
-        {!!agent.activeHitlEvent && (
-          <React.Suspense fallback={null}>
-            <HitlApprovalModal
-              event={agent.activeHitlEvent}
-              isOpen={!!agent.activeHitlEvent}
-              onDecision={agent.resolveHitl}
-            />
-          </React.Suspense>
-        )}
+        <HitlGateOverlay />
 
         {activeModal !== 'none' && (
           <React.Suspense fallback={null}>
-            <ModalManager
-              hosts={fleet.hosts}
-              wolSchedules={fleet.wolSchedules}
-              onSendWolPacket={fleet.sendWolPacket}
-              onTriggerSchedule={fleet.triggerSchedule}
-              onUpdateSchedules={fleet.updateSchedules}
-              onUpdateHostInstructions={fleet.updateHostInstructions}
-              onAddHost={handleAddHost}
-              onEditHost={fleet.editHost}
-              onDeleteHost={fleet.deleteHost}
-              isCapturingScreen={agent.isCapturingScreen}
-              onRequestScreenRefresh={agent.requestScreenRefresh}
-              availableDisplays={agent.availableDisplays}
-              activeDisplayIndex={agent.activeDisplayIndex}
-              lastHostClipboard={agent.lastHostClipboard}
-              isVaultEncrypted={agent.isVaultEncrypted}
-              wsUrl={agent.wsUrl}
-              setWsUrl={agent.setWsUrl}
-              isConnected={agent.isConnected}
-              isConnecting={agent.isConnecting}
-              heartbeatStatus={agent.heartbeatStatus}
-              latency={agent.latency}
-              heartbeatMetrics={agent.heartbeatMetrics}
-              quarantinedHosts={agent.quarantinedHosts}
-              onToggleQuarantine={agent.toggleQuarantine}
-              circuitTrippedHosts={agent.circuitTrippedHosts}
-              onResetCircuit={agent.resetHostCircuit}
-              onConnectWs={agent.connect}
-              onDisconnectWs={agent.disconnect}
-              onSelectTarget={handleSelectHostTerminal}
-              onViewScreen={handleViewScreen}
-              onSendInputOpcode={agent.sendInputOpcode}
-              onSendBinaryInput={agent.sendBinaryInput}
-              onAttachOffscreenCanvas={agent.attachOffscreenCanvas}
-              onDetachOffscreenCanvas={agent.detachOffscreenCanvas}
-              onSendFrameAck={agent.sendFrameAckFromMain}
-              onCaptureOffscreenSnapshot={agent.captureOffscreenSnapshot}
-              onRescanMdns={fleet.scanMdns}
-              onToast={triggerToast}
-            />
+            <ModalManager onToast={triggerToast} />
           </React.Suspense>
         )}
       </div>

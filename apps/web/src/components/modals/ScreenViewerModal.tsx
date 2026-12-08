@@ -47,6 +47,7 @@ import { packAbsMouseMove } from '../../utils/binaryFramer';
 import {
   subscribeScreenFrames,
   subscribeScreenTiles,
+  subscribeScreenBitmapTiles,
   subscribeScreenBitmaps,
   subscribeFirstFrameReady,
   subscribeStreamDimensions,
@@ -59,6 +60,7 @@ import {
   ScreenTilesPayload,
 } from '../../store/screenStore';
 import { useUIStore } from '../../store/uiStore';
+import { useFleetStore } from '../../store/fleetStore';
 import { usePresence } from '../ui/Presence';
 import { buildHostWsUri, getStoredAuthToken, pairHostWithPin } from '../../services/securityService';
 import { copyToClipboard } from '../../utils/clipboard';
@@ -248,7 +250,7 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
   const isTabHiddenRef = useRef(isTabHidden);
   const usingOffscreenRef = useRef(false);
   const pendingFrameRef = useRef<{
-    buffer: ArrayBuffer;
+    buffer: ArrayBuffer | Uint8Array<ArrayBuffer>;
     seq: number;
     mime: 'image/jpeg' | 'image/webp';
   } | null>(null);
@@ -537,8 +539,8 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                 status: isDeviceOnline ? 'Online' : 'Offline',
                 ip: device.ip,
                 os: device.os,
-                cpu: device.cpuUsage ?? device.cpu ?? 0,
-                ram: device.ramUsage ?? device.ram ?? 0,
+                cpu: useFleetStore.getState().hostsById[device.id]?.cpuUsage ?? device.cpuUsage ?? device.cpu ?? 0,
+                ram: useFleetStore.getState().hostsById[device.id]?.ramUsage ?? device.ramUsage ?? device.ram ?? 0,
                 gpu: 0
               }
             ]
@@ -1233,6 +1235,37 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       void pumpFallbackDecode();
     });
 
+    const unsubBitmapTiles = subscribeScreenBitmapTiles((tilePayload) => {
+      if (cancelled || isPausedRef.current || isTabHiddenRef.current) {
+        for (const t of tilePayload.tiles) {
+          try { t.bitmap.close(); } catch { /* ignore */ }
+        }
+        return;
+      }
+      const nat = canvasNatSizeRef.current;
+      if (!fallbackBaseReady || tilePayload.width !== nat.width || tilePayload.height !== nat.height) {
+        for (const t of tilePayload.tiles) {
+          try { t.bitmap.close(); } catch { /* ignore */ }
+        }
+        onSendInputOpcodeRef.current?.(0xed, {});
+        return;
+      }
+      const ctx = ensureFallbackCtx(tilePayload.width, tilePayload.height);
+      if (ctx) {
+        for (const t of tilePayload.tiles) {
+          ctx.drawImage(t.bitmap, t.x, t.y, t.width, t.height);
+        }
+      }
+      for (const t of tilePayload.tiles) {
+        try { t.bitmap.close(); } catch { /* ignore */ }
+      }
+      if (!hasFrameRef.current) {
+        hasFrameRef.current = true;
+        setHasFrame(true);
+        setStreamTimedOut(false);
+      }
+    });
+
     const unsubBitmaps = subscribeScreenBitmaps(({ bitmap }) => {
       if (cancelled || isPausedRef.current || isTabHiddenRef.current) {
         try {
@@ -1256,6 +1289,7 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
       setScreenViewerActive(false);
       unsubFrames();
       unsubTiles();
+      unsubBitmapTiles();
       unsubBitmaps();
       if (rafIdRef.current !== null) {
         window.cancelAnimationFrame(rafIdRef.current);

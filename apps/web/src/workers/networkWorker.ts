@@ -330,6 +330,55 @@ function stopStreamStatsTimer() {
   }
 }
 
+type ImageDrawable = ImageBitmap | VideoFrame;
+
+const imageDecoderSupported: Record<'image/jpeg' | 'image/webp', boolean> = {
+  'image/jpeg': typeof ImageDecoder !== 'undefined',
+  'image/webp': typeof ImageDecoder !== 'undefined',
+};
+
+async function decodeImageToDrawable(
+  bytes: Uint8Array,
+  mime: 'image/jpeg' | 'image/webp'
+): Promise<ImageDrawable> {
+  if (imageDecoderSupported[mime] && typeof ImageDecoder !== 'undefined') {
+    try {
+      const decoder = new ImageDecoder({
+        data: bytes as Uint8Array<ArrayBuffer>,
+        type: mime,
+      });
+      try {
+        const { image } = await decoder.decode({ frameIndex: 0 });
+        return image;
+      } finally {
+        decoder.close();
+      }
+    } catch {
+      imageDecoderSupported[mime] = false;
+    }
+  }
+  return createImageBitmap(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mime }));
+}
+
+async function decodeImageToBitmap(
+  bytes: Uint8Array,
+  mime: 'image/jpeg' | 'image/webp'
+): Promise<ImageBitmap> {
+  const drawable = await decodeImageToDrawable(bytes, mime);
+  if (typeof VideoFrame !== 'undefined' && drawable instanceof VideoFrame) {
+    try {
+      return await createImageBitmap(drawable);
+    } finally {
+      try {
+        drawable.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return drawable as ImageBitmap;
+}
+
 async function pumpWorkerImageDecode() {
   if (imageDecoding || !workerCanvas || !workerCtx) return;
   const item = imageQueue.shift();
@@ -348,26 +397,22 @@ async function pumpWorkerImageDecode() {
         return;
       }
 
-      const bitmaps = await Promise.all(
-        item.tiles.map((tile) => {
-          const tileBuf = new Uint8Array(tile.data.byteLength);
-          tileBuf.set(tile.data);
-          return createImageBitmap(new Blob([tileBuf], { type: item.mime }));
-        })
+      const drawables = await Promise.all(
+        item.tiles.map((tile) => decodeImageToDrawable(tile.data, item.mime))
       );
 
       const decodeUs = Math.round((performance.now() - t0) * 1000);
       sendFrameAck(item.seq, decodeUs, imageQueue.length);
 
       try {
-        for (let i = 0; i < bitmaps.length; i++) {
+        for (let i = 0; i < drawables.length; i++) {
           const tile = item.tiles[i];
-          workerCtx.drawImage(bitmaps[i], tile.x, tile.y, tile.width, tile.height);
+          workerCtx.drawImage(drawables[i], tile.x, tile.y, tile.width, tile.height);
         }
       } finally {
-        for (let i = 0; i < bitmaps.length; i++) {
+        for (let i = 0; i < drawables.length; i++) {
           try {
-            bitmaps[i].close();
+            drawables[i].close();
           } catch {
             // ignore
           }
@@ -375,25 +420,25 @@ async function pumpWorkerImageDecode() {
       }
       recordDecodeCompletion(decodeUs, item.codec, canvasWidth, canvasHeight);
     } else if (item.fullBytes) {
-      const exactCopy = new Uint8Array(item.fullBytes.byteLength);
-      exactCopy.set(item.fullBytes);
-      lastFullImageBytes = exactCopy;
+      lastFullImageBytes = item.fullBytes;
       lastFullImageMime = item.mime;
 
-      const bitmap = await createImageBitmap(new Blob([exactCopy], { type: item.mime }));
+      const drawable = await decodeImageToDrawable(item.fullBytes, item.mime);
       const decodeUs = Math.round((performance.now() - t0) * 1000);
       sendFrameAck(item.seq, decodeUs, imageQueue.length);
 
       try {
-        const targetW = item.width > 0 ? item.width : bitmap.width;
-        const targetH = item.height > 0 ? item.height : bitmap.height;
+        const natW = 'displayWidth' in drawable ? drawable.displayWidth : drawable.width;
+        const natH = 'displayHeight' in drawable ? drawable.displayHeight : drawable.height;
+        const targetW = item.width > 0 ? item.width : natW;
+        const targetH = item.height > 0 ? item.height : natH;
         ensureWorkerCanvasSize(targetW, targetH);
-        workerCtx.drawImage(bitmap, 0, 0, targetW, targetH);
+        workerCtx.drawImage(drawable, 0, 0, targetW, targetH);
         baseImageReady = true;
         recordDecodeCompletion(decodeUs, item.codec, targetW, targetH);
       } finally {
         try {
-          bitmap.close();
+          drawable.close();
         } catch {
           // ignore
         }
@@ -421,8 +466,43 @@ function enqueueImageFrame(
   const height = envelope ? envelope.height : canvasHeight;
 
   if (!workerCanvas || !workerCtx) {
-    // Fallback mode: transfer to main thread for ImageBitmap double-buffered canvas render
+    // Fallback mode without OffscreenCanvas: decode to transferable ImageBitmap off-main-thread when possible
     if (tiles && tiles.length > 0 && envelope) {
+      if (typeof createImageBitmap === 'function') {
+        const t0 = performance.now();
+        void Promise.all(tiles.map((t) => decodeImageToBitmap(t.data, mime)))
+          .then((bitmaps) => {
+            if (envelope.width > 0 && envelope.height > 0) {
+              canvasWidth = envelope.width;
+              canvasHeight = envelope.height;
+            }
+            const decodeUs = Math.round((performance.now() - t0) * 1000);
+            sendFrameAck(seq, decodeUs, 0);
+            recordDecodeCompletion(decodeUs, codec, envelope.width, envelope.height);
+            const transferTiles = tiles.map((t, idx) => ({
+              x: t.x,
+              y: t.y,
+              width: t.width,
+              height: t.height,
+              bitmap: bitmaps[idx],
+            }));
+            (self as unknown as Worker).postMessage(
+              {
+                type: 'SCREEN_BITMAP_TILES',
+                seq,
+                width: envelope.width,
+                height: envelope.height,
+                codec,
+                tiles: transferTiles,
+              },
+              bitmaps
+            );
+          })
+          .catch(() => {
+            requestKeyframeResync();
+          });
+        return;
+      }
       const transferTiles: Array<{ x: number; y: number; width: number; height: number; buffer: ArrayBuffer }> = [];
       const transferables: ArrayBuffer[] = [];
       for (let i = 0; i < tiles.length; i++) {
@@ -453,10 +533,32 @@ function enqueueImageFrame(
     }
 
     if (fullBytes) {
-      const frameBuffer =
-        fullBytes.byteOffset === 0 && fullBytes.byteLength === fullBytes.buffer.byteLength
-          ? (fullBytes.buffer as ArrayBuffer)
-          : fullBytes.slice().buffer;
+      lastFullImageBytes = fullBytes;
+      lastFullImageMime = mime;
+      if (isStreamRequested && typeof createImageBitmap === 'function') {
+        const t0 = performance.now();
+        void decodeImageToBitmap(fullBytes, mime)
+          .then((bitmap) => {
+            const targetW = width > 0 ? width : bitmap.width;
+            const targetH = height > 0 ? height : bitmap.height;
+            canvasWidth = targetW;
+            canvasHeight = targetH;
+            const decodeUs = Math.round((performance.now() - t0) * 1000);
+            sendFrameAck(seq, decodeUs, 0);
+            recordDecodeCompletion(decodeUs, codec, targetW, targetH);
+            (self as unknown as Worker).postMessage(
+              { type: 'SCREEN_BITMAP', bitmap, width: targetW, height: targetH, seq, codec },
+              [bitmap]
+            );
+          })
+          .catch(() => {
+            requestKeyframeResync();
+          });
+        return;
+      }
+      // 1 Hz background thumbnail / legacy fallback: zero-copy ArrayBuffer transfer with view bounds
+      lastFullImageBytes = null;
+      const frameBuffer = fullBytes.buffer as ArrayBuffer;
       if (width > 0 && height > 0) {
         canvasWidth = width;
         canvasHeight = height;
@@ -467,6 +569,8 @@ function enqueueImageFrame(
         {
           type: 'SCREEN_FRAME',
           buffer: frameBuffer,
+          byteOffset: fullBytes.byteOffset,
+          byteLength: fullBytes.byteLength,
           seq,
           width,
           height,
@@ -1320,7 +1424,7 @@ function parseBinaryFrame(bytes: Uint8Array) {
     }
     const aad = bytes.subarray(0, HEADER_SIZE);
     const decStart = opcode === Opcode.OP_SCREEN_FRAME ? performance.now() : 0;
-    const dec = sessionVault.decryptFrame(payloadSlice, aad);
+    const dec = sessionVault.decryptFrameInPlace(payloadSlice, aad);
     if (!dec) {
       return;
     }
@@ -1727,22 +1831,20 @@ self.onmessage = (event: MessageEvent) => {
           workerCtx.imageSmoothingQuality = 'high';
         }
         if (lastFullImageBytes && lastFullImageBytes.byteLength > 0 && workerCtx && typeof createImageBitmap === 'function') {
-          const cachedBytes = new Uint8Array(lastFullImageBytes.byteLength);
-          cachedBytes.set(lastFullImageBytes);
           const cachedMime = lastFullImageMime;
-          void createImageBitmap(new Blob([cachedBytes], { type: cachedMime }))
-            .then((bitmap) => {
+          void decodeImageToDrawable(lastFullImageBytes, cachedMime)
+            .then((drawable) => {
               if (!workerCanvas || !workerCtx) {
-                try { bitmap.close(); } catch { /* ignore */ }
+                try { drawable.close(); } catch { /* ignore */ }
                 return;
               }
-              const w = bitmap.width;
-              const h = bitmap.height;
+              const w = 'displayWidth' in drawable ? drawable.displayWidth : drawable.width;
+              const h = 'displayHeight' in drawable ? drawable.displayHeight : drawable.height;
               ensureWorkerCanvasSize(w, h);
-              workerCtx.drawImage(bitmap, 0, 0, w, h);
+              workerCtx.drawImage(drawable, 0, 0, w, h);
               baseImageReady = true;
               recordDecodeCompletion(1000, cachedMime === 'image/webp' ? 'webp' : 'jpeg', w, h);
-              try { bitmap.close(); } catch { /* ignore */ }
+              try { drawable.close(); } catch { /* ignore */ }
             })
             .catch(() => {});
         }
