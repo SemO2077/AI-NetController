@@ -15,122 +15,138 @@ class TelemetryScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final palette = CyberPalette.of(context);
-    final d = controller.daemon;
-    final fpsTarget = d.targetFps > 0 ? d.targetFps.toDouble() : 60.0;
-    final fpsFraction = (d.captureFps / fpsTarget).clamp(0.0, 1.0);
-    final clientsFraction = (d.connectedClientsCount / 8.0).clamp(0.0, 1.0);
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final palette = CyberPalette.of(context);
+        final d = controller.daemon;
+        final fpsTarget = d.targetFps > 0 ? d.targetFps.toDouble() : 60.0;
+        final fpsFraction = (d.captureFps / fpsTarget).clamp(0.0, 1.0);
+        final clientsFraction = (d.connectedClientsCount / 8.0).clamp(0.0, 1.0);
 
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: <Widget>[
-        _HostSummaryHeader(controller: controller, daemon: d),
-        const SizedBox(height: 16),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final crossAxisCount = constraints.maxWidth >= 780 ? 4 : 2;
-            const spacing = 14.0;
-            final cardWidth =
-                (constraints.maxWidth - spacing * (crossAxisCount - 1)) /
-                    crossAxisCount;
-            return Wrap(
-              spacing: spacing,
-              runSpacing: spacing,
-              children: <Widget>[
-                SizedBox(
-                  width: cardWidth,
-                  child: TelemetryGaugeCard(
-                    key: const Key('gauge_fps'),
-                    label: 'Capture FPS',
-                    valueText: d.captureFps.toStringAsFixed(0),
-                    unit: '/ ${d.targetFps} fps',
-                    fraction: fpsFraction,
-                    accentColor: palette.primary,
-                    subtitle: d.isPaused ? 'Intake paused' : 'DXGI pipeline',
-                    history: controller.fpsHistory,
-                    maxHistoryValue: fpsTarget,
+        return ListView(
+          padding: const EdgeInsets.all(20),
+          children: <Widget>[
+            RepaintBoundary(
+              child: _HostSummaryHeader(controller: controller, daemon: d),
+            ),
+            const SizedBox(height: 16),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final crossAxisCount = constraints.maxWidth >= 780 ? 4 : 2;
+                const spacing = 14.0;
+                final cardWidth =
+                    (constraints.maxWidth - spacing * (crossAxisCount - 1)) /
+                        crossAxisCount;
+                return Wrap(
+                  spacing: spacing,
+                  runSpacing: spacing,
+                  children: <Widget>[
+                    SizedBox(
+                      width: cardWidth,
+                      child: TelemetryGaugeCard(
+                        key: const Key('gauge_fps'),
+                        label: 'Capture FPS',
+                        valueText: d.captureFps.toStringAsFixed(0),
+                        unit: '/ ${d.targetFps} fps',
+                        fraction: fpsFraction,
+                        accentColor: palette.primary,
+                        subtitle:
+                            d.isPaused ? 'Intake paused' : 'DXGI pipeline',
+                        history: controller.fpsHistory,
+                        maxHistoryValue: fpsTarget,
+                      ),
+                    ),
+                    SizedBox(
+                      width: cardWidth,
+                      child: TelemetryGaugeCard(
+                        key: const Key('gauge_clients'),
+                        label: 'Clients',
+                        valueText: '${d.connectedClientsCount}',
+                        unit: d.connectedClientsCount == 1
+                            ? 'session'
+                            : 'sessions',
+                        fraction: clientsFraction,
+                        accentColor: palette.success,
+                        subtitle:
+                            '${d.connectedClients.length} paired device(s)',
+                      ),
+                    ),
+                    SizedBox(
+                      width: cardWidth,
+                      child: TelemetryGaugeCard(
+                        key: const Key('gauge_cpu'),
+                        label: 'Host CPU',
+                        valueText: d.cpuPercent.toStringAsFixed(0),
+                        unit: '%',
+                        fraction: (d.cpuPercent / 100.0).clamp(0.0, 1.0),
+                        accentColor: d.cpuPercent >= 85
+                            ? palette.accent
+                            : (d.cpuPercent >= 65
+                                ? palette.warning
+                                : palette.secondary),
+                        subtitle: '${d.cpuCores} logical cores',
+                        history: controller.cpuHistory,
+                        maxHistoryValue: 100,
+                      ),
+                    ),
+                    SizedBox(
+                      width: cardWidth,
+                      child: TelemetryGaugeCard(
+                        key: const Key('gauge_ram'),
+                        label: 'Host RAM',
+                        valueText: d.ramPercent.toStringAsFixed(0),
+                        unit: '%',
+                        fraction: (d.ramPercent / 100.0).clamp(0.0, 1.0),
+                        accentColor: d.ramPercent >= 85
+                            ? palette.accent
+                            : palette.sky,
+                        subtitle:
+                            '${d.ramUsedGb.toStringAsFixed(1)} / ${d.ramTotalGb.toStringAsFixed(1)} GB',
+                        history: controller.ramHistory,
+                        maxHistoryValue: 100,
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+            const SizedBox(height: 16),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final sideBySide = constraints.maxWidth >= 760;
+                final clientsCard = RepaintBoundary(
+                  child: _PairedClientsCard(daemon: d),
+                );
+                final logsCard = RepaintBoundary(
+                  child: _AuditLogCard(
+                    logs: d.logs,
+                    onClear:
+                        controller.busyAction ? null : controller.clearLogs,
                   ),
-                ),
-                SizedBox(
-                  width: cardWidth,
-                  child: TelemetryGaugeCard(
-                    key: const Key('gauge_clients'),
-                    label: 'Clients',
-                    valueText: '${d.connectedClientsCount}',
-                    unit: d.connectedClientsCount == 1 ? 'session' : 'sessions',
-                    fraction: clientsFraction,
-                    accentColor: palette.success,
-                    subtitle: '${d.connectedClients.length} paired device(s)',
-                  ),
-                ),
-                SizedBox(
-                  width: cardWidth,
-                  child: TelemetryGaugeCard(
-                    key: const Key('gauge_cpu'),
-                    label: 'Host CPU',
-                    valueText: d.cpuPercent.toStringAsFixed(0),
-                    unit: '%',
-                    fraction: (d.cpuPercent / 100.0).clamp(0.0, 1.0),
-                    accentColor: d.cpuPercent >= 85
-                        ? palette.accent
-                        : (d.cpuPercent >= 65
-                            ? palette.warning
-                            : palette.secondary),
-                    subtitle: '${d.cpuCores} logical cores',
-                    history: controller.cpuHistory,
-                    maxHistoryValue: 100,
-                  ),
-                ),
-                SizedBox(
-                  width: cardWidth,
-                  child: TelemetryGaugeCard(
-                    key: const Key('gauge_ram'),
-                    label: 'Host RAM',
-                    valueText: d.ramPercent.toStringAsFixed(0),
-                    unit: '%',
-                    fraction: (d.ramPercent / 100.0).clamp(0.0, 1.0),
-                    accentColor: d.ramPercent >= 85
-                        ? palette.accent
-                        : palette.sky,
-                    subtitle:
-                        '${d.ramUsedGb.toStringAsFixed(1)} / ${d.ramTotalGb.toStringAsFixed(1)} GB',
-                    history: controller.ramHistory,
-                    maxHistoryValue: 100,
-                  ),
-                ),
-              ],
-            );
-          },
-        ),
-        const SizedBox(height: 16),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final sideBySide = constraints.maxWidth >= 760;
-            final clientsCard = _PairedClientsCard(daemon: d);
-            final logsCard = _AuditLogCard(
-              logs: d.logs,
-              onClear: controller.busyAction ? null : controller.clearLogs,
-            );
-            if (sideBySide) {
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Expanded(flex: 2, child: clientsCard),
-                  const SizedBox(width: 14),
-                  Expanded(flex: 3, child: logsCard),
-                ],
-              );
-            }
-            return Column(
-              children: <Widget>[
-                clientsCard,
-                const SizedBox(height: 14),
-                logsCard,
-              ],
-            );
-          },
-        ),
-      ],
+                );
+                if (sideBySide) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Expanded(flex: 2, child: clientsCard),
+                      const SizedBox(width: 14),
+                      Expanded(flex: 3, child: logsCard),
+                    ],
+                  );
+                }
+                return Column(
+                  children: <Widget>[
+                    clientsCard,
+                    const SizedBox(height: 14),
+                    logsCard,
+                  ],
+                );
+              },
+            ),
+          ],
+        );
+      },
     );
   }
 }

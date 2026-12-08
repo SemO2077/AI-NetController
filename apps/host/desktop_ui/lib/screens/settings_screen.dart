@@ -83,10 +83,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
-    final palette = CyberPalette.of(context);
-    final d = controller.daemon;
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final palette = CyberPalette.of(context);
+        final d = controller.daemon;
 
-    return ListView(
+        return ListView(
       padding: const EdgeInsets.all(20),
       children: <Widget>[
         GlassCard(
@@ -333,6 +336,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
       ],
+    );
+      },
     );
   }
 }

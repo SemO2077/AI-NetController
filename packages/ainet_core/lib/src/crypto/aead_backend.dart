@@ -37,11 +37,25 @@ abstract interface class AeadBackend {
   void dispose();
 }
 
+/// Optional scatter-gather AEAD interface allowing zero-copy encryption of
+/// `(prefix, payload)` directly into a single pre-allocated output packet buffer.
+abstract interface class ScatterAeadBackend implements AeadBackend {
+  void encryptPartsInto(
+    Uint8List key,
+    Uint8List nonce,
+    Uint8List prefix,
+    Uint8List payload,
+    Uint8List out,
+    int outOffset, {
+    Uint8List? aad,
+  });
+}
+
 /// Fast pure-Dart RFC 8439 ChaCha20-Poly1305 implementation (26-bit limb Poly1305).
 ///
 /// Each instance owns isolated scratch buffers so background isolates and control
 /// channels can run concurrently without shared mutable state.
-class PureDartChaCha20Poly1305Backend implements AeadBackend {
+class PureDartChaCha20Poly1305Backend implements ScatterAeadBackend {
   static final bool _isLittleEndian = Endian.host == Endian.little;
   static final Uint8List _emptyBytes = Uint8List(0);
 
@@ -434,6 +448,66 @@ class PureDartChaCha20Poly1305Backend implements AeadBackend {
         ptLen,
         out,
         outOffset + ptLen,
+      );
+    } finally {
+      _scrubScratch();
+    }
+  }
+
+  @override
+  void encryptPartsInto(
+    Uint8List key,
+    Uint8List nonce,
+    Uint8List prefix,
+    Uint8List payload,
+    Uint8List out,
+    int outOffset, {
+    Uint8List? aad,
+  }) {
+    final int prefixLen = prefix.length;
+    final int payloadLen = payload.length;
+    final int totalLen = prefixLen + payloadLen;
+    if (key.length != 32 || nonce.length != 12) {
+      throw ArgumentError(
+        'ChaCha20-Poly1305 requires a 32-byte key and 12-byte nonce',
+      );
+    }
+    if (outOffset < 0 || outOffset + totalLen + 16 > out.length) {
+      throw RangeError(
+        'Output buffer too small for ciphertext + 16-byte tag at offset $outOffset',
+      );
+    }
+    if (prefixLen > 0) {
+      out.setRange(outOffset, outOffset + prefixLen, prefix);
+    }
+    if (payloadLen > 0) {
+      out.setRange(outOffset + prefixLen, outOffset + totalLen, payload);
+    }
+    final Uint8List aadData = aad ?? _emptyBytes;
+    final ByteData dstBd = ByteData.sublistView(out);
+    try {
+      _prepareKeyState(key, nonce);
+      _chachaBlockToScratch(0);
+      _polyKey.setRange(0, 32, _blockBytes);
+
+      int ctr = 1;
+      int offset = 0;
+      while (offset < totalLen) {
+        _chachaBlockToScratch(ctr);
+        final int take = min(64, totalLen - offset);
+        _xorChunk(dstBd, outOffset + offset, dstBd, outOffset + offset, take);
+        offset += take;
+        ctr++;
+      }
+
+      _computeAeadTagInto(
+        aadData,
+        out,
+        dstBd,
+        outOffset,
+        totalLen,
+        out,
+        outOffset + totalLen,
       );
     } finally {
       _scrubScratch();

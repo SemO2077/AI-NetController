@@ -38,6 +38,8 @@ using ainet::detail::wideToUtf8;
 constexpr int kDefaultFps = 60;
 constexpr int kDefaultBitrateBps = 8'000'000;
 constexpr int kNv12PoolSize = 4;
+constexpr size_t kOutRingSize = 4;
+constexpr size_t kInitialFfiSlotBytes = 2 * 1024 * 1024;
 constexpr double kCooldownSeconds = 1.5;
 
 uint64_t packU32Pair(uint32_t hi, uint32_t lo) noexcept {
@@ -139,26 +141,29 @@ struct Box {
   }
 };
 
-std::vector<AinetDirtyRect> coalesceDirtyRects(
+void coalesceDirtyRectsScratch(
     const std::vector<AinetDirtyRect>& raw,
     int32_t frameW,
     int32_t frameH,
+    std::vector<Box>& boxes,
+    std::vector<Box>& merged,
+    std::vector<AinetDirtyRect>& out,
     int32_t align = 16,
     int32_t pad = 2,
     size_t maxTiles = 32,
     double maxAreaRatio = 0.55,
     bool* outFullFrame = nullptr) {
+  out.clear();
   if (outFullFrame) *outFullFrame = false;
   if (frameW <= 0 || frameH <= 0) {
     if (outFullFrame) *outFullFrame = true;
-    return {};
+    return;
   }
   if (raw.empty()) {
-    return {};
+    return;
   }
 
-  std::vector<Box> boxes;
-  boxes.reserve(raw.size());
+  boxes.clear();
   for (const auto& r : raw) {
     if (r.width <= 0 || r.height <= 0) continue;
     int32_t x0 = std::max<int32_t>(0, r.x - pad);
@@ -175,7 +180,7 @@ std::vector<AinetDirtyRect> coalesceDirtyRects(
       boxes.push_back({x0, y0, x1, y1});
     }
   }
-  if (boxes.empty()) return {};
+  if (boxes.empty()) return;
 
   const int64_t slack = static_cast<int64_t>(align) * align * 2;
   bool changed = true;
@@ -184,8 +189,7 @@ std::vector<AinetDirtyRect> coalesceDirtyRects(
     std::sort(boxes.begin(), boxes.end(), [](const Box& a, const Box& b) {
       return (a.y0 != b.y0) ? (a.y0 < b.y0) : (a.x0 < b.x0);
     });
-    std::vector<Box> merged;
-    merged.reserve(boxes.size());
+    merged.clear();
     for (const auto& b : boxes) {
       bool didMerge = false;
       const int64_t bArea = b.area();
@@ -204,7 +208,7 @@ std::vector<AinetDirtyRect> coalesceDirtyRects(
       }
       if (!didMerge) merged.push_back(b);
     }
-    boxes = std::move(merged);
+    boxes.swap(merged);
   }
 
   while (boxes.size() > maxTiles) {
@@ -237,30 +241,31 @@ std::vector<AinetDirtyRect> coalesceDirtyRects(
   const int64_t frameArea = static_cast<int64_t>(frameW) * frameH;
   if (dirtyArea > static_cast<int64_t>(static_cast<double>(frameArea) * maxAreaRatio)) {
     if (outFullFrame) *outFullFrame = true;
-    return {};
+    return;
   }
 
-  std::vector<AinetDirtyRect> res;
-  res.reserve(boxes.size());
   for (const auto& b : boxes) {
-    res.push_back({b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0});
+    out.push_back({b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0});
   }
-  return res;
 }
 
 // --------------------------------------------------------------------------
-// Annex-B NALU Splitter & H.264 / HEVC Parameter-Set Normalizer
+// Annex-B NALU Splitter & H.264 / HEVC Parameter-Set Normalizer (Zero-Alloc)
 // --------------------------------------------------------------------------
 struct NaluSpan {
   size_t offset;
   size_t length;
 };
 
-std::vector<NaluSpan> findAnnexBNalus(const uint8_t* data, size_t len) {
-  std::vector<NaluSpan> nalus;
-  if (!data || len < 4) return nalus;
+void findAnnexBNalusScratch(
+    const uint8_t* data,
+    size_t len,
+    std::vector<std::pair<size_t, size_t>>& starts,
+    std::vector<NaluSpan>& nalus) {
+  starts.clear();
+  nalus.clear();
+  if (!data || len < 4) return;
 
-  std::vector<std::pair<size_t, size_t>> starts;
   size_t i = 0;
   while (i + 2 < len) {
     if (data[i] == 0 && data[i + 1] == 0) {
@@ -285,7 +290,6 @@ std::vector<NaluSpan> findAnnexBNalus(const uint8_t* data, size_t len) {
       nalus.push_back({bodyStart, bodyEnd - bodyStart});
     }
   }
-  return nalus;
 }
 
 void appendAnnexBNal(std::vector<uint8_t>& out, const uint8_t* nal, size_t len) {
@@ -294,6 +298,14 @@ void appendAnnexBNal(std::vector<uint8_t>& out, const uint8_t* nal, size_t len) 
   out.insert(out.end(), nal, nal + len);
 }
 
+struct NaluScratch {
+  std::vector<std::pair<size_t, size_t>> starts;
+  std::vector<NaluSpan> spans;
+  std::vector<NaluSpan> other;
+};
+
+// Normalizes an encoded Annex-B access unit directly into a sink buffer or
+// `std::vector<uint8_t>` without per-frame heap allocations.
 bool normalizeAccessUnit(
     int32_t codec,
     const uint8_t* raw,
@@ -301,22 +313,24 @@ bool normalizeAccessUnit(
     std::vector<uint8_t>& cachedVps,
     std::vector<uint8_t>& cachedSps,
     std::vector<uint8_t>& cachedPps,
+    NaluScratch& scratch,
     std::vector<uint8_t>& outNorm,
-    bool& outIsKeyframe) {
+    bool& outIsKeyframe,
+    bool* outHasSlice = nullptr) {
   outNorm.clear();
   outIsKeyframe = false;
+  if (outHasSlice) *outHasSlice = false;
   if (!raw || rawLen == 0) return false;
 
-  const auto spans = findAnnexBNalus(raw, rawLen);
-  if (spans.empty()) {
+  findAnnexBNalusScratch(raw, rawLen, scratch.starts, scratch.spans);
+  if (scratch.spans.empty()) {
     outNorm.assign(raw, raw + rawLen);
+    if (outHasSlice) *outHasSlice = true;
     return true;
   }
 
-  std::vector<NaluSpan> other;
-  other.reserve(spans.size());
-
-  for (const auto& s : spans) {
+  scratch.other.clear();
+  for (const auto& s : scratch.spans) {
     const uint8_t b0 = raw[s.offset];
     if (codec == AINET_CODEC_HEVC) {
       const uint8_t nalType = static_cast<uint8_t>((b0 >> 1) & 0x3F);
@@ -330,7 +344,8 @@ bool normalizeAccessUnit(
         continue;  // Strip HEVC AUD
       } else {
         if (nalType >= 16 && nalType <= 21) outIsKeyframe = true;
-        other.push_back(s);
+        if (nalType <= 31 && outHasSlice) *outHasSlice = true;
+        scratch.other.push_back(s);
       }
     } else {
       const uint8_t nalType = static_cast<uint8_t>(b0 & 0x1F);
@@ -342,10 +357,21 @@ bool normalizeAccessUnit(
         continue;  // Strip H.264 AUD
       } else {
         if (nalType == 5) outIsKeyframe = true;
-        other.push_back(s);
+        if (nalType >= 1 && nalType <= 5 && outHasSlice) *outHasSlice = true;
+        scratch.other.push_back(s);
       }
     }
   }
+
+  // Exact capacity reservation eliminates vector reallocations during append
+  size_t needed = 0;
+  if (outIsKeyframe) {
+    if (codec == AINET_CODEC_HEVC && !cachedVps.empty()) needed += 4 + cachedVps.size();
+    if (!cachedSps.empty()) needed += 4 + cachedSps.size();
+    if (!cachedPps.empty()) needed += 4 + cachedPps.size();
+  }
+  for (const auto& s : scratch.other) needed += 4 + s.length;
+  if (outNorm.capacity() < needed) outNorm.reserve(needed);
 
   if (outIsKeyframe) {
     if (codec == AINET_CODEC_HEVC && !cachedVps.empty()) {
@@ -359,7 +385,7 @@ bool normalizeAccessUnit(
     }
   }
 
-  for (const auto& s : other) {
+  for (const auto& s : scratch.other) {
     appendAnnexBNal(outNorm, raw + s.offset, s.length);
   }
 
@@ -375,6 +401,104 @@ bool normalizeAccessUnit(
     }
   }
   return !outNorm.empty();
+}
+
+// Writes normalized NALUs directly into a caller-provided FFI buffer (`outBuf`)
+// with zero intermediate vector copy when `outCap` suffices.
+int32_t normalizeAccessUnitDirect(
+    int32_t codec,
+    const uint8_t* raw,
+    size_t rawLen,
+    std::vector<uint8_t>& cachedVps,
+    std::vector<uint8_t>& cachedSps,
+    std::vector<uint8_t>& cachedPps,
+    NaluScratch& scratch,
+    uint8_t* outBuf,
+    uint32_t outCap,
+    uint32_t& outWritten,
+    bool& outIsKeyframe,
+    bool* outHasSlice = nullptr) {
+  outWritten = 0;
+  outIsKeyframe = false;
+  if (outHasSlice) *outHasSlice = false;
+  if (!raw || rawLen == 0) return AINET_STATUS_NEED_MORE;
+
+  findAnnexBNalusScratch(raw, rawLen, scratch.starts, scratch.spans);
+  if (scratch.spans.empty()) {
+    outWritten = static_cast<uint32_t>(rawLen);
+    if (outHasSlice) *outHasSlice = true;
+    if (rawLen > outCap) return AINET_ERR_BUFFER_TOO_SMALL;
+    std::memcpy(outBuf, raw, rawLen);
+    return AINET_OK;
+  }
+
+  scratch.other.clear();
+  for (const auto& s : scratch.spans) {
+    const uint8_t b0 = raw[s.offset];
+    if (codec == AINET_CODEC_HEVC) {
+      const uint8_t nalType = static_cast<uint8_t>((b0 >> 1) & 0x3F);
+      if (nalType == 32) {
+        cachedVps.assign(raw + s.offset, raw + s.offset + s.length);
+      } else if (nalType == 33) {
+        cachedSps.assign(raw + s.offset, raw + s.offset + s.length);
+      } else if (nalType == 34) {
+        cachedPps.assign(raw + s.offset, raw + s.offset + s.length);
+      } else if (nalType == 35) {
+        continue;
+      } else {
+        if (nalType >= 16 && nalType <= 21) outIsKeyframe = true;
+        if (nalType <= 31 && outHasSlice) *outHasSlice = true;
+        scratch.other.push_back(s);
+      }
+    } else {
+      const uint8_t nalType = static_cast<uint8_t>(b0 & 0x1F);
+      if (nalType == 7) {
+        cachedSps.assign(raw + s.offset, raw + s.offset + s.length);
+      } else if (nalType == 8) {
+        cachedPps.assign(raw + s.offset, raw + s.offset + s.length);
+      } else if (nalType == 9) {
+        continue;
+      } else {
+        if (nalType == 5) outIsKeyframe = true;
+        if (nalType >= 1 && nalType <= 5 && outHasSlice) *outHasSlice = true;
+        scratch.other.push_back(s);
+      }
+    }
+  }
+
+  size_t needed = 0;
+  const bool emitParamSets = outIsKeyframe || scratch.other.empty();
+  if (emitParamSets) {
+    if (codec == AINET_CODEC_HEVC && !cachedVps.empty()) needed += 4 + cachedVps.size();
+    if (!cachedSps.empty()) needed += 4 + cachedSps.size();
+    if (!cachedPps.empty()) needed += 4 + cachedPps.size();
+  }
+  for (const auto& s : scratch.other) needed += 4 + s.length;
+  if (needed == 0) return AINET_STATUS_NEED_MORE;
+
+  outWritten = static_cast<uint32_t>(needed);
+  if (needed > outCap) return AINET_ERR_BUFFER_TOO_SMALL;
+
+  size_t pos = 0;
+  auto writeNal = [&](const uint8_t* ptr, size_t len) {
+    outBuf[pos++] = 0x00;
+    outBuf[pos++] = 0x00;
+    outBuf[pos++] = 0x00;
+    outBuf[pos++] = 0x01;
+    std::memcpy(outBuf + pos, ptr, len);
+    pos += len;
+  };
+  if (emitParamSets) {
+    if (codec == AINET_CODEC_HEVC && !cachedVps.empty()) {
+      writeNal(cachedVps.data(), cachedVps.size());
+    }
+    if (!cachedSps.empty()) writeNal(cachedSps.data(), cachedSps.size());
+    if (!cachedPps.empty()) writeNal(cachedPps.data(), cachedPps.size());
+  }
+  for (const auto& s : scratch.other) {
+    writeNal(raw + s.offset, s.length);
+  }
+  return AINET_OK;
 }
 
 // --------------------------------------------------------------------------
@@ -540,15 +664,43 @@ struct AinetCaptureSession {
   std::string mft_backend_name;
 
   int32_t need_input_credits = 0;
+  int32_t in_flight_frames = 0;
   bool force_kf_supported = true;
   bool pending_force_kf = true;
   uint64_t frame_index = 0;
 
-  std::deque<std::vector<uint8_t>> pending_outputs;
+  // Last observed cursor metadata (preserved on timeout frames)
+  int32_t last_pointer_visible = 0;
+  int32_t last_pointer_x = 0;
+  int32_t last_pointer_y = 0;
+
+  // Reusable MFT output / SW-input samples & pre-allocated ring/slot buffers
+  ComPtr<IMFSample> reusable_out_sample;
+  ComPtr<IMFMediaBuffer> reusable_out_buf;
+  ComPtr<IMFSample> reusable_sw_sample;
+  ComPtr<IMFMediaBuffer> reusable_sw_buf;
+  uint32_t reusable_sw_bytes = 0;
+
+  struct PendingOutEntry {
+    size_t ring_idx = 0;
+    uint32_t size = 0;
+  };
+  std::vector<uint8_t> out_ring[kOutRingSize];
+  std::deque<PendingOutEntry> pending_queue;
+  size_t out_ring_next = 0;
+
+  std::vector<uint8_t> ffi_out_slot;
   std::vector<uint8_t> cached_vps;
   std::vector<uint8_t> cached_sps;
   std::vector<uint8_t> cached_pps;
-  std::vector<uint8_t> norm_scratch;
+  NaluScratch nalu_scratch;
+
+  // Reusable dirty-JPEG scratch vectors
+  std::vector<uint8_t> dirty_meta_scratch;
+  std::vector<AinetDirtyRect> dirty_raw_scratch;
+  std::vector<AinetDirtyRect> dirty_coalesced_scratch;
+  std::vector<Box> dirty_box_scratch;
+  std::vector<Box> dirty_merged_scratch;
 
   ~AinetCaptureSession() {
     releaseEncoder();
@@ -594,8 +746,14 @@ struct AinetCaptureSession {
       mft_activate->ShutdownObject();
       mft_activate.Reset();
     }
+    reusable_out_sample.Reset();
+    reusable_out_buf.Reset();
+    reusable_sw_sample.Reset();
+    reusable_sw_buf.Reset();
+    reusable_sw_bytes = 0;
     dxgi_manager.Reset();
-    pending_outputs.clear();
+    pending_queue.clear();
+    out_ring_next = 0;
     cached_vps.clear();
     cached_sps.clear();
     cached_pps.clear();
@@ -603,6 +761,7 @@ struct AinetCaptureSession {
     mft_is_async = false;
     mft_is_hardware = false;
     need_input_credits = 0;
+    in_flight_frames = 0;
     frame_index = 0;
     pending_force_kf = true;
   }
@@ -1140,6 +1299,8 @@ struct AinetCaptureSession {
         if (isAsync) {
           attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
         }
+        // Request strict 1-frame low-latency mode on the MFT itself.
+        attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
       }
 
       bool d3dBound = false;
@@ -1160,6 +1321,8 @@ struct AinetCaptureSession {
         capi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &pv.var);
         pv.SetUInt32(static_cast<uint32_t>(cfg.bitrate_bps));
         capi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &pv.var);
+        pv.SetUInt32(static_cast<uint32_t>(cfg.bitrate_bps));
+        capi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &pv.var);
         const uint32_t gop = (cfg.gop_size > 0) ? static_cast<uint32_t>(cfg.gop_size)
                                                 : static_cast<uint32_t>(std::max(30, cfg.fps * 2));
         pv.SetUInt32(gop);
@@ -1209,9 +1372,23 @@ struct AinetCaptureSession {
       mft_out_buf_size = std::max<uint32_t>(osi.cbSize, 1024 * 1024);
       mft_backend_name = std::move(cand.name);
       need_input_credits = 0;
+      in_flight_frames = 0;
       force_kf_supported = true;
       pending_force_kf = true;
       frame_index = 0;
+      if (ffi_out_slot.capacity() < kInitialFfiSlotBytes) {
+        ffi_out_slot.reserve(kInitialFfiSlotBytes);
+      }
+      for (auto& slot : out_ring) {
+        if (slot.capacity() < 512 * 1024) slot.reserve(512 * 1024);
+      }
+      if (!mft_provides_samples) {
+        ::MFCreateSample(reusable_out_sample.ReleaseAndGetAddressOf());
+        ::MFCreateMemoryBuffer(mft_out_buf_size, reusable_out_buf.ReleaseAndGetAddressOf());
+        if (reusable_out_sample && reusable_out_buf) {
+          reusable_out_sample->AddBuffer(reusable_out_buf.Get());
+        }
+      }
       activated = true;
       break;
     }
@@ -1280,20 +1457,22 @@ struct AinetCaptureSession {
     return true;
   }
 
-  bool pullMftOutput(std::vector<uint8_t>& outBytes) {
-    outBytes.clear();
+  bool pullMftOutputToSlot(size_t& outRingIdx, uint32_t& outSize) {
+    outSize = 0;
     if (!mft) return false;
 
     MFT_OUTPUT_DATA_BUFFER odb{};
-    ComPtr<IMFSample> providedSample;
     if (!mft_provides_samples) {
-      if (FAILED(::MFCreateSample(providedSample.ReleaseAndGetAddressOf()))) return false;
-      ComPtr<IMFMediaBuffer> buf;
-      if (FAILED(::MFCreateMemoryBuffer(mft_out_buf_size, buf.ReleaseAndGetAddressOf()))) {
-        return false;
+      if (!reusable_out_sample || !reusable_out_buf) {
+        if (FAILED(::MFCreateSample(reusable_out_sample.ReleaseAndGetAddressOf()))) return false;
+        if (FAILED(::MFCreateMemoryBuffer(mft_out_buf_size, reusable_out_buf.ReleaseAndGetAddressOf()))) {
+          return false;
+        }
+        reusable_out_sample->AddBuffer(reusable_out_buf.Get());
+      } else {
+        reusable_out_buf->SetCurrentLength(0);
       }
-      providedSample->AddBuffer(buf.Get());
-      odb.pSample = providedSample.Get();
+      odb.pSample = reusable_out_sample.Get();
     }
 
     DWORD status = 0;
@@ -1323,7 +1502,7 @@ struct AinetCaptureSession {
     if (mft_provides_samples && odb.pSample) {
       outSample.Attach(odb.pSample);
     } else if (!mft_provides_samples) {
-      outSample = providedSample;
+      outSample = reusable_out_sample;
     }
 
     if (FAILED(hr) || !outSample) {
@@ -1337,17 +1516,24 @@ struct AinetCaptureSession {
     BYTE* ptr = nullptr;
     DWORD curLen = 0;
     if (SUCCEEDED(contig->Lock(&ptr, nullptr, &curLen)) && ptr && curLen > 0) {
-      outBytes.assign(ptr, ptr + curLen);
+      const size_t idx = out_ring_next % kOutRingSize;
+      out_ring_next = (out_ring_next + 1) % kOutRingSize;
+      out_ring[idx].assign(ptr, ptr + curLen);
       contig->Unlock();
+      outRingIdx = idx;
+      outSize = static_cast<uint32_t>(curLen);
+      if (in_flight_frames > 0) --in_flight_frames;
       return true;
     }
     return false;
   }
 
-  void drainAsyncEvents(int waitMs) {
+  void drainAsyncEvents(int waitMs, bool stopOnOutput = false) {
     if (!mft_is_async || !event_gen) return;
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+        (waitMs > 0)
+            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs))
+            : std::chrono::steady_clock::time_point{};
     for (;;) {
       ComPtr<IMFMediaEvent> ev;
       HRESULT hr = event_gen->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.ReleaseAndGetAddressOf());
@@ -1357,17 +1543,20 @@ struct AinetCaptureSession {
         if (met == METransformNeedInput) {
           ++need_input_credits;
         } else if (met == METransformHaveOutput) {
-          std::vector<uint8_t> pkt;
-          if (pullMftOutput(pkt) && !pkt.empty()) {
-            pending_outputs.push_back(std::move(pkt));
+          size_t rIdx = 0;
+          uint32_t rSize = 0;
+          if (pullMftOutputToSlot(rIdx, rSize) && rSize > 0) {
+            pending_queue.push_back({rIdx, rSize});
           }
         }
         continue;
       }
       if (hr != MF_E_NO_EVENTS_AVAILABLE) break;
-      if (waitMs <= 0 || std::chrono::steady_clock::now() >= deadline) break;
-      if (need_input_credits > 0 && !pending_outputs.empty()) break;
-      std::this_thread::sleep_for(std::chrono::microseconds(500));
+      if (waitMs <= 0) break;
+      if (stopOnOutput && !pending_queue.empty()) break;
+      if (need_input_credits > 0 && !pending_queue.empty()) break;
+      if (std::chrono::steady_clock::now() >= deadline) break;
+      std::this_thread::sleep_for(std::chrono::microseconds(250));
     }
   }
 
@@ -1415,18 +1604,29 @@ struct AinetCaptureSession {
     const uint32_t w = desc.Width;
     const uint32_t h = desc.Height;
     const uint32_t nv12Bytes = w * h * 3 / 2;
-    ComPtr<IMFMediaBuffer> memBuf;
-    if (SUCCEEDED(::MFCreateMemoryBuffer(nv12Bytes, memBuf.ReleaseAndGetAddressOf())) && memBuf) {
+    if (!reusable_sw_sample || !reusable_sw_buf || reusable_sw_bytes != nv12Bytes) {
+      reusable_sw_sample.Reset();
+      reusable_sw_buf.Reset();
+      reusable_sw_bytes = 0;
+      if (SUCCEEDED(::MFCreateMemoryBuffer(nv12Bytes, reusable_sw_buf.ReleaseAndGetAddressOf())) &&
+          reusable_sw_buf &&
+          SUCCEEDED(::MFCreateSample(reusable_sw_sample.ReleaseAndGetAddressOf())) &&
+          reusable_sw_sample) {
+        reusable_sw_sample->AddBuffer(reusable_sw_buf.Get());
+        reusable_sw_bytes = nv12Bytes;
+      }
+    }
+    if (reusable_sw_buf && reusable_sw_sample) {
       BYTE* dst = nullptr;
-      if (SUCCEEDED(memBuf->Lock(&dst, nullptr, nullptr)) && dst) {
+      if (SUCCEEDED(reusable_sw_buf->Lock(&dst, nullptr, nullptr)) && dst) {
         const auto* src = static_cast<const uint8_t*>(mapped.pData);
         const uint32_t totalRows = h + h / 2;
         for (uint32_t row = 0; row < totalRows; ++row) {
           std::memcpy(dst + row * w, src + row * mapped.RowPitch, w);
         }
-        memBuf->Unlock();
-        memBuf->SetCurrentLength(nv12Bytes);
-        sample->AddBuffer(memBuf.Get());
+        reusable_sw_buf->Unlock();
+        reusable_sw_buf->SetCurrentLength(nv12Bytes);
+        sample = reusable_sw_sample;
       }
     }
     d3d_context->Unmap(nv12_staging.Get(), 0);
@@ -1439,6 +1639,10 @@ struct AinetCaptureSession {
     if (codec_api && force_kf_supported) {
       VariantGuard pv;
       pv.SetUInt32(1);
+      if (SUCCEEDED(codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &pv.var))) {
+        return;
+      }
+      pv.SetBool(true);
       if (SUCCEEDED(codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &pv.var))) {
         return;
       }
@@ -1550,14 +1754,59 @@ AINET_API int32_t AINET_CALL ainet_capture_reconfigure(
   if (!session || !config) return AINET_ERR_INVALID_ARG;
   ThreadComScope com(COINIT_MULTITHREADED);
   std::lock_guard<std::mutex> lk(session->mu);
-  session->cfg = *config;
-  session->cfg.fps = std::clamp(session->cfg.fps > 0 ? session->cfg.fps : kDefaultFps, 5, 120);
-  session->cfg.bitrate_bps = std::clamp(
-      session->cfg.bitrate_bps > 0 ? session->cfg.bitrate_bps : kDefaultBitrateBps,
+
+  AinetCaptureConfig next = *config;
+  next.fps = std::clamp(next.fps > 0 ? next.fps : kDefaultFps, 5, 120);
+  next.bitrate_bps = std::clamp(
+      next.bitrate_bps > 0 ? next.bitrate_bps : kDefaultBitrateBps,
       250'000, 50'000'000);
+
+  const AinetCaptureConfig prev = session->cfg;
+  const bool sameDevice = session->d3d_device && session->dupl &&
+      prev.monitor_index == next.monitor_index &&
+      prev.prefer_hardware == next.prefer_hardware;
+
+  session->cfg = next;
+  session->next_retry_at = {};
+
+  if (sameDevice) {
+    const int32_t rawW = (next.target_width > 0) ? next.target_width : session->out_width;
+    const int32_t rawH = (next.target_height > 0) ? next.target_height : session->out_height;
+    const int32_t newEncW = std::clamp(rawW & ~1, 160, 4096);
+    const int32_t newEncH = std::clamp(rawH & ~1, 90, 2160);
+    const bool sizeChanged = (newEncW != session->enc_width || newEncH != session->enc_height);
+    const bool encoderRebuildNeeded = sizeChanged || !session->mft ||
+        prev.codec != next.codec || prev.fps != next.fps || prev.gop_size != next.gop_size;
+
+    if (!encoderRebuildNeeded) {
+      if (prev.bitrate_bps != next.bitrate_bps && session->codec_api) {
+        VariantGuard pv;
+        pv.SetUInt32(static_cast<uint32_t>(next.bitrate_bps));
+        session->codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &pv.var);
+        session->codec_api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &pv.var);
+      }
+      return AINET_OK;
+    }
+
+    session->releaseEncoder();
+    if (sizeChanged) {
+      session->enc_width = newEncW;
+      session->enc_height = newEncH;
+      session->vp.Reset();
+      session->vp_enum.Reset();
+      session->nv12_pool.clear();
+      session->nv12_staging.Reset();
+      session->vp_src_w = 0;
+      session->vp_src_h = 0;
+    }
+    if (session->initEncoder()) {
+      return AINET_OK;
+    }
+    // Fall back to full re-init if encoder swap failed
+  }
+
   session->releaseEncoder();
   session->releaseDuplication();
-  session->next_retry_at = {};
   return session->ensureInitialized() ? AINET_OK : AINET_ERR_INIT_FAILED;
 }
 
@@ -1567,11 +1816,16 @@ AINET_API int32_t AINET_CALL ainet_capture_set_bitrate(
   if (!session) return AINET_ERR_INVALID_ARG;
   ThreadComScope com(COINIT_MULTITHREADED);
   std::lock_guard<std::mutex> lk(session->mu);
-  session->cfg.bitrate_bps = std::clamp(bitrate_bps, 250'000, 50'000'000);
+  const int32_t clamped = std::clamp(bitrate_bps, 250'000, 50'000'000);
+  if (session->cfg.bitrate_bps == clamped && session->codec_api) {
+    return AINET_OK;
+  }
+  session->cfg.bitrate_bps = clamped;
   if (!session->codec_api) return AINET_ERR_NOT_SUPPORTED;
   VariantGuard pv;
-  pv.SetUInt32(static_cast<uint32_t>(session->cfg.bitrate_bps));
+  pv.SetUInt32(static_cast<uint32_t>(clamped));
   HRESULT hr = session->codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &pv.var);
+  session->codec_api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &pv.var);
   return SUCCEEDED(hr) ? AINET_OK : AINET_ERR_OS_FAILED;
 }
 
@@ -1584,16 +1838,105 @@ AINET_API int32_t AINET_CALL ainet_capture_request_keyframe(AinetCaptureSession*
 
 namespace {
 
+void fillEncodedPacketInfo(
+    AinetCaptureSession* session,
+    uint32_t bytesWritten,
+    bool isKf,
+    AinetEncodedPacketInfo* outInfo) {
+  if (!outInfo) return;
+  outInfo->bytes_written = bytesWritten;
+  outInfo->width = static_cast<uint32_t>(session->enc_width);
+  outInfo->height = static_cast<uint32_t>(session->enc_height);
+  outInfo->is_keyframe = isKf ? 1 : 0;
+  outInfo->codec = session->cfg.codec;
+  outInfo->is_hardware = session->mft_is_hardware ? 1 : 0;
+  outInfo->pointer_visible = session->last_pointer_visible;
+  outInfo->pointer_x = session->last_pointer_x;
+  outInfo->pointer_y = session->last_pointer_y;
+  outInfo->timestamp_us = steadyNowUs();
+  copyTruncatedUtf8(
+      outInfo->backend_name, sizeof(outInfo->backend_name), session->mft_backend_name);
+}
+
+int32_t emitPendingOne(
+    AinetCaptureSession* session,
+    uint8_t* directOutBuf,
+    uint32_t directOutCap,
+    AinetEncodedPacketInfo* outInfo) {
+  while (!session->pending_queue.empty()) {
+    const auto front = session->pending_queue.front();
+    const auto& raw = session->out_ring[front.ring_idx];
+    const size_t rawLen = std::min<size_t>(front.size, raw.size());
+    bool isKf = false;
+    bool hasSlice = false;
+
+    if (directOutBuf != nullptr) {
+      uint32_t written = 0;
+      const int32_t st = normalizeAccessUnitDirect(
+          session->cfg.codec, raw.data(), rawLen,
+          session->cached_vps, session->cached_sps, session->cached_pps,
+          session->nalu_scratch, directOutBuf, directOutCap, written, isKf, &hasSlice);
+      if (st == AINET_ERR_BUFFER_TOO_SMALL) {
+        if (outInfo) fillEncodedPacketInfo(session, written, isKf, outInfo);
+        return AINET_ERR_BUFFER_TOO_SMALL;
+      }
+      session->pending_queue.pop_front();
+      if (st == AINET_OK && written > 0) {
+        if (!hasSlice && !session->pending_queue.empty()) {
+          continue;  // Parameter-set-only sample cached; emit next slice AU
+        }
+        fillEncodedPacketInfo(session, written, isKf, outInfo);
+        return AINET_OK;
+      }
+    } else {
+      session->pending_queue.pop_front();
+      if (normalizeAccessUnit(
+              session->cfg.codec, raw.data(), rawLen,
+              session->cached_vps, session->cached_sps, session->cached_pps,
+              session->nalu_scratch, session->ffi_out_slot, isKf, &hasSlice) &&
+          !session->ffi_out_slot.empty()) {
+        if (!hasSlice && !session->pending_queue.empty()) {
+          continue;
+        }
+        fillEncodedPacketInfo(
+            session, static_cast<uint32_t>(session->ffi_out_slot.size()), isKf, outInfo);
+        return AINET_OK;
+      }
+    }
+  }
+  return AINET_STATUS_NEED_MORE;
+}
+
 int32_t captureEncodeInternal(
     AinetCaptureSession* session,
     int32_t timeout_ms,
-    std::vector<uint8_t>& outEncoded,
+    uint8_t* directOutBuf,
+    uint32_t directOutCap,
     AinetEncodedPacketInfo* outInfo) {
-  outEncoded.clear();
   if (outInfo) std::memset(outInfo, 0, sizeof(*outInfo));
 
   if (!session->ensureInitialized()) {
     return AINET_ERR_INIT_FAILED;
+  }
+
+  // Drain any completed async output first before acquiring a new desktop frame
+  // to maintain strict 1-in-flight low-latency queuing with zero stale buffering.
+  if (session->mft_is_async) {
+    session->drainAsyncEvents(0, true);
+  }
+  if (!session->pending_queue.empty()) {
+    const int32_t st = emitPendingOne(session, directOutBuf, directOutCap, outInfo);
+    if (st != AINET_STATUS_NEED_MORE) return st;
+  }
+  if (session->mft_is_async && session->in_flight_frames >= 1) {
+    session->drainAsyncEvents(std::clamp(timeout_ms, 1, 16), true);
+    if (!session->pending_queue.empty()) {
+      const int32_t st = emitPendingOne(session, directOutBuf, directOutCap, outInfo);
+      if (st != AINET_STATUS_NEED_MORE) return st;
+    }
+    if (session->in_flight_frames >= 2) {
+      return AINET_STATUS_NEED_MORE;
+    }
   }
 
   DXGI_OUTDUPL_FRAME_INFO finfo{};
@@ -1602,33 +1945,11 @@ int32_t captureEncodeInternal(
       static_cast<UINT>(std::max<int32_t>(0, timeout_ms)), &finfo, res.ReleaseAndGetAddressOf());
 
   if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-    // Still drain any delayed async MFT outputs so frames are never dropped
     if (session->mft_is_async) {
-      session->drainAsyncEvents(0);
-      if (!session->pending_outputs.empty()) {
-        auto raw = std::move(session->pending_outputs.front());
-        session->pending_outputs.pop_front();
-        bool isKf = false;
-        if (normalizeAccessUnit(
-                session->cfg.codec, raw.data(), raw.size(),
-                session->cached_vps, session->cached_sps, session->cached_pps,
-                outEncoded, isKf)) {
-          if (outInfo) {
-            outInfo->bytes_written = static_cast<uint32_t>(outEncoded.size());
-            outInfo->width = static_cast<uint32_t>(session->enc_width);
-            outInfo->height = static_cast<uint32_t>(session->enc_height);
-            outInfo->is_keyframe = isKf ? 1 : 0;
-            outInfo->codec = session->cfg.codec;
-            outInfo->is_hardware = session->mft_is_hardware ? 1 : 0;
-            outInfo->pointer_visible = finfo.PointerPosition.Visible ? 1 : 0;
-            outInfo->pointer_x = finfo.PointerPosition.Position.x;
-            outInfo->pointer_y = finfo.PointerPosition.Position.y;
-            outInfo->timestamp_us = steadyNowUs();
-            copyTruncatedUtf8(
-                outInfo->backend_name, sizeof(outInfo->backend_name), session->mft_backend_name);
-          }
-          return AINET_OK;
-        }
+      session->drainAsyncEvents(0, true);
+      if (!session->pending_queue.empty()) {
+        const int32_t st = emitPendingOne(session, directOutBuf, directOutCap, outInfo);
+        if (st != AINET_STATUS_NEED_MORE) return st;
       }
     }
     return AINET_STATUS_TIMEOUT;
@@ -1644,29 +1965,35 @@ int32_t captureEncodeInternal(
     return AINET_ERR_OS_FAILED;
   }
 
-  struct FrameReleaser {
-    IDXGIOutputDuplication* d = nullptr;
-    ~FrameReleaser() {
-      if (d) d->ReleaseFrame();
-    }
-  } rel{session->dupl.Get()};
-
-  if (!session->has_first_frame && finfo.LastPresentTime.QuadPart == 0 && finfo.AccumulatedFrames == 0) {
-    return AINET_STATUS_TIMEOUT;
-  }
-
-  ComPtr<ID3D11Texture2D> desktopTex;
-  hr = res.As(&desktopTex);
-  if (FAILED(hr) || !desktopTex) {
-    session->enterCooldown(formatHr("QI ID3D11Texture2D failed", hr));
-    return AINET_ERR_OS_FAILED;
-  }
-
   ID3D11Texture2D* nv12Tex = nullptr;
-  if (!session->convertFrameInVramToNv12(desktopTex.Get(), finfo, &nv12Tex) || !nv12Tex) {
-    return AINET_ERR_ENCODE_FAILED;
+  {
+    struct FrameReleaser {
+      IDXGIOutputDuplication* d = nullptr;
+      ~FrameReleaser() {
+        if (d) d->ReleaseFrame();
+      }
+    } rel{session->dupl.Get()};
+
+    if (!session->has_first_frame && finfo.LastPresentTime.QuadPart == 0 && finfo.AccumulatedFrames == 0) {
+      return AINET_STATUS_TIMEOUT;
+    }
+
+    ComPtr<ID3D11Texture2D> desktopTex;
+    hr = res.As(&desktopTex);
+    if (FAILED(hr) || !desktopTex) {
+      session->enterCooldown(formatHr("QI ID3D11Texture2D failed", hr));
+      return AINET_ERR_OS_FAILED;
+    }
+
+    if (!session->convertFrameInVramToNv12(desktopTex.Get(), finfo, &nv12Tex) || !nv12Tex) {
+      return AINET_ERR_ENCODE_FAILED;
+    }
+    session->has_first_frame = true;
+    session->last_pointer_visible = finfo.PointerPosition.Visible ? 1 : 0;
+    session->last_pointer_x = finfo.PointerPosition.Position.x;
+    session->last_pointer_y = finfo.PointerPosition.Position.y;
+    // Release DXGI desktop surface immediately after VideoProcessorBlt into our NV12 pool.
   }
-  session->has_first_frame = true;
 
   const int64_t dur100ns = std::max<int64_t>(1, 10'000'000LL / session->cfg.fps);
   const int64_t pts100ns = static_cast<int64_t>(session->frame_index) * dur100ns;
@@ -1677,34 +2004,20 @@ int32_t captureEncodeInternal(
   }
 
   if (session->mft_is_async) {
-    session->drainAsyncEvents(15);
     if (session->need_input_credits <= 0) {
-      session->drainAsyncEvents(45);
+      session->drainAsyncEvents(15, true);
+      if (!session->pending_queue.empty()) {
+        const int32_t st = emitPendingOne(session, directOutBuf, directOutCap, outInfo);
+        if (st != AINET_STATUS_NEED_MORE) return st;
+      }
+      if (session->need_input_credits <= 0) {
+        session->drainAsyncEvents(30, true);
+      }
     }
     if (session->need_input_credits <= 0) {
-      if (!session->pending_outputs.empty()) {
-        auto raw = std::move(session->pending_outputs.front());
-        session->pending_outputs.pop_front();
-        bool isKf = false;
-        normalizeAccessUnit(
-            session->cfg.codec, raw.data(), raw.size(),
-            session->cached_vps, session->cached_sps, session->cached_pps,
-            outEncoded, isKf);
-        if (outInfo) {
-          outInfo->bytes_written = static_cast<uint32_t>(outEncoded.size());
-          outInfo->width = static_cast<uint32_t>(session->enc_width);
-          outInfo->height = static_cast<uint32_t>(session->enc_height);
-          outInfo->is_keyframe = isKf ? 1 : 0;
-          outInfo->codec = session->cfg.codec;
-          outInfo->is_hardware = session->mft_is_hardware ? 1 : 0;
-          outInfo->pointer_visible = finfo.PointerPosition.Visible ? 1 : 0;
-          outInfo->pointer_x = finfo.PointerPosition.Position.x;
-          outInfo->pointer_y = finfo.PointerPosition.Position.y;
-          outInfo->timestamp_us = steadyNowUs();
-          copyTruncatedUtf8(
-              outInfo->backend_name, sizeof(outInfo->backend_name), session->mft_backend_name);
-        }
-        return AINET_OK;
+      if (!session->pending_queue.empty()) {
+        const int32_t st = emitPendingOne(session, directOutBuf, directOutCap, outInfo);
+        if (st != AINET_STATUS_NEED_MORE) return st;
       }
       return AINET_STATUS_NEED_MORE;
     }
@@ -1721,54 +2034,19 @@ int32_t captureEncodeInternal(
     return AINET_ERR_ENCODE_FAILED;
   }
   ++session->frame_index;
+  ++session->in_flight_frames;
   if (session->mft_is_async) {
     session->need_input_credits = std::max<int32_t>(0, session->need_input_credits - 1);
-    session->drainAsyncEvents(120);
+    session->drainAsyncEvents(std::clamp(timeout_ms > 0 ? timeout_ms : 40, 12, 60), true);
   } else {
-    std::vector<uint8_t> pkt;
-    if (session->pullMftOutput(pkt) && !pkt.empty()) {
-      session->pending_outputs.push_back(std::move(pkt));
+    size_t rIdx = 0;
+    uint32_t rSize = 0;
+    if (session->pullMftOutputToSlot(rIdx, rSize) && rSize > 0) {
+      session->pending_queue.push_back({rIdx, rSize});
     }
   }
 
-  if (session->pending_outputs.empty()) {
-    return AINET_STATUS_NEED_MORE;
-  }
-
-  bool anyKf = false;
-  while (!session->pending_outputs.empty()) {
-    auto raw = std::move(session->pending_outputs.front());
-    session->pending_outputs.pop_front();
-    bool isKf = false;
-    if (normalizeAccessUnit(
-            session->cfg.codec, raw.data(), raw.size(),
-            session->cached_vps, session->cached_sps, session->cached_pps,
-            session->norm_scratch, isKf)) {
-      outEncoded.insert(
-          outEncoded.end(), session->norm_scratch.begin(), session->norm_scratch.end());
-      if (isKf) anyKf = true;
-    }
-  }
-
-  if (outEncoded.empty()) {
-    return AINET_STATUS_NEED_MORE;
-  }
-
-  if (outInfo) {
-    outInfo->bytes_written = static_cast<uint32_t>(outEncoded.size());
-    outInfo->width = static_cast<uint32_t>(session->enc_width);
-    outInfo->height = static_cast<uint32_t>(session->enc_height);
-    outInfo->is_keyframe = anyKf ? 1 : 0;
-    outInfo->codec = session->cfg.codec;
-    outInfo->is_hardware = session->mft_is_hardware ? 1 : 0;
-    outInfo->pointer_visible = finfo.PointerPosition.Visible ? 1 : 0;
-    outInfo->pointer_x = finfo.PointerPosition.Position.x;
-    outInfo->pointer_y = finfo.PointerPosition.Position.y;
-    outInfo->timestamp_us = steadyNowUs();
-    copyTruncatedUtf8(
-        outInfo->backend_name, sizeof(outInfo->backend_name), session->mft_backend_name);
-  }
-  return AINET_OK;
+  return emitPendingOne(session, directOutBuf, directOutCap, outInfo);
 }
 
 }  // namespace
@@ -1782,24 +2060,7 @@ AINET_API int32_t AINET_CALL ainet_capture_encode_next(
   if (!session || !out_buf || out_buf_capacity == 0) return AINET_ERR_INVALID_ARG;
   ThreadComScope com(COINIT_MULTITHREADED);
   std::lock_guard<std::mutex> lk(session->mu);
-
-  std::vector<uint8_t> encoded;
-  AinetEncodedPacketInfo info{};
-  const int32_t st = captureEncodeInternal(session, timeout_ms, encoded, &info);
-  if (st != AINET_OK) {
-    if (out_info) *out_info = info;
-    return st;
-  }
-  if (encoded.size() > out_buf_capacity) {
-    if (out_info) {
-      info.bytes_written = static_cast<uint32_t>(encoded.size());
-      *out_info = info;
-    }
-    return AINET_ERR_BUFFER_TOO_SMALL;
-  }
-  std::memcpy(out_buf, encoded.data(), encoded.size());
-  if (out_info) *out_info = info;
-  return AINET_OK;
+  return captureEncodeInternal(session, timeout_ms, out_buf, out_buf_capacity, out_info);
 }
 
 AINET_API int32_t AINET_CALL ainet_capture_encode_next_cb(
@@ -1811,11 +2072,14 @@ AINET_API int32_t AINET_CALL ainet_capture_encode_next_cb(
   ThreadComScope com(COINIT_MULTITHREADED);
   std::lock_guard<std::mutex> lk(session->mu);
 
-  std::vector<uint8_t> encoded;
   AinetEncodedPacketInfo info{};
-  const int32_t st = captureEncodeInternal(session, timeout_ms, encoded, &info);
-  if (st == AINET_OK && !encoded.empty()) {
-    callback(encoded.data(), static_cast<uint32_t>(encoded.size()), &info, user_data);
+  const int32_t st = captureEncodeInternal(session, timeout_ms, nullptr, 0, &info);
+  if (st == AINET_OK && !session->ffi_out_slot.empty()) {
+    callback(
+        session->ffi_out_slot.data(),
+        static_cast<uint32_t>(session->ffi_out_slot.size()),
+        &info,
+        user_data);
   }
   return st;
 }
@@ -1872,17 +2136,22 @@ AINET_API int32_t AINET_CALL ainet_capture_dirty_jpeg(
 
   const int32_t w = static_cast<int32_t>(tdesc.Width);
   const int32_t h = static_cast<int32_t>(tdesc.Height);
-  std::vector<AinetDirtyRect> coalesced;
+  auto& coalesced = session->dirty_coalesced_scratch;
+  coalesced.clear();
   bool isFullFrame = !session->has_first_frame;
 
   if (session->has_first_frame && finfo.TotalMetadataBufferSize > 0) {
-    std::vector<AinetDirtyRect> rawRects;
-    std::vector<uint8_t> meta(finfo.TotalMetadataBufferSize);
+    auto& rawRects = session->dirty_raw_scratch;
+    rawRects.clear();
+    if (session->dirty_meta_scratch.size() < finfo.TotalMetadataBufferSize) {
+      session->dirty_meta_scratch.resize(finfo.TotalMetadataBufferSize);
+    }
+    auto* metaPtr = session->dirty_meta_scratch.data();
     UINT req = 0;
     if (SUCCEEDED(session->dupl->GetFrameMoveRects(
-            finfo.TotalMetadataBufferSize, reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(meta.data()), &req))) {
+            finfo.TotalMetadataBufferSize, reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(metaPtr), &req))) {
       const size_t nMoves = req / sizeof(DXGI_OUTDUPL_MOVE_RECT);
-      const auto* moves = reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(meta.data());
+      const auto* moves = reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(metaPtr);
       for (size_t i = 0; i < nMoves; ++i) {
         const int32_t rw = moves[i].DestinationRect.right - moves[i].DestinationRect.left;
         const int32_t rh = moves[i].DestinationRect.bottom - moves[i].DestinationRect.top;
@@ -1893,9 +2162,9 @@ AINET_API int32_t AINET_CALL ainet_capture_dirty_jpeg(
       }
     }
     if (SUCCEEDED(session->dupl->GetFrameDirtyRects(
-            finfo.TotalMetadataBufferSize, reinterpret_cast<RECT*>(meta.data()), &req))) {
+            finfo.TotalMetadataBufferSize, reinterpret_cast<RECT*>(metaPtr), &req))) {
       const size_t nDirty = req / sizeof(RECT);
-      const auto* rects = reinterpret_cast<const RECT*>(meta.data());
+      const auto* rects = reinterpret_cast<const RECT*>(metaPtr);
       for (size_t i = 0; i < nDirty; ++i) {
         const int32_t rw = rects[i].right - rects[i].left;
         const int32_t rh = rects[i].bottom - rects[i].top;
@@ -1904,7 +2173,9 @@ AINET_API int32_t AINET_CALL ainet_capture_dirty_jpeg(
         }
       }
     }
-    coalesced = coalesceDirtyRects(rawRects, w, h, 16, 2, 32, 0.55, &isFullFrame);
+    coalesceDirtyRectsScratch(
+        rawRects, w, h, session->dirty_box_scratch, session->dirty_merged_scratch,
+        coalesced, 16, 2, 32, 0.55, &isFullFrame);
     if (!isFullFrame && coalesced.empty()) {
       return AINET_STATUS_TIMEOUT;
     }
@@ -2154,8 +2425,8 @@ AINET_API int32_t AINET_CALL ainet_probe_hw_encoder(
     if (!sample) return AINET_ERR_ENCODE_FAILED;
 
     if (sess.mft_is_async) {
-      sess.drainAsyncEvents(40);
-      if (sess.need_input_credits <= 0 && sess.pending_outputs.empty()) {
+      sess.drainAsyncEvents(40, true);
+      if (sess.need_input_credits <= 0 && sess.pending_queue.empty()) {
         continue;
       }
     }
@@ -2165,25 +2436,33 @@ AINET_API int32_t AINET_CALL ainet_probe_hw_encoder(
       if (FAILED(hr)) return AINET_ERR_ENCODE_FAILED;
       --sess.need_input_credits;
       ++sess.frame_index;
-      sess.drainAsyncEvents(120);
+      ++sess.in_flight_frames;
+      sess.drainAsyncEvents(120, true);
     } else if (!sess.mft_is_async) {
       hr = sess.mft->ProcessInput(0, sample.Get(), 0);
       if (FAILED(hr)) return AINET_ERR_ENCODE_FAILED;
       ++sess.frame_index;
-      std::vector<uint8_t> pkt;
-      if (sess.pullMftOutput(pkt) && !pkt.empty()) sess.pending_outputs.push_back(std::move(pkt));
+      ++sess.in_flight_frames;
+      size_t rIdx = 0;
+      uint32_t rSize = 0;
+      if (sess.pullMftOutputToSlot(rIdx, rSize) && rSize > 0) {
+        sess.pending_queue.push_back({rIdx, rSize});
+      }
     }
 
-    if (!sess.pending_outputs.empty()) {
-      std::vector<uint8_t> norm;
+    if (!sess.pending_queue.empty()) {
       bool isKf = false;
-      auto raw = std::move(sess.pending_outputs.front());
-      sess.pending_outputs.pop_front();
+      const auto front = sess.pending_queue.front();
+      sess.pending_queue.pop_front();
+      const auto& raw = sess.out_ring[front.ring_idx];
       if (normalizeAccessUnit(
-              codec, raw.data(), raw.size(),
-              sess.cached_vps, sess.cached_sps, sess.cached_pps, norm, isKf) &&
-          norm.size() >= 5) {
-        if (out_encoded_bytes) *out_encoded_bytes = static_cast<uint32_t>(norm.size());
+              codec, raw.data(), std::min<size_t>(front.size, raw.size()),
+              sess.cached_vps, sess.cached_sps, sess.cached_pps,
+              sess.nalu_scratch, sess.ffi_out_slot, isKf) &&
+          sess.ffi_out_slot.size() >= 5) {
+        if (out_encoded_bytes) {
+          *out_encoded_bytes = static_cast<uint32_t>(sess.ffi_out_slot.size());
+        }
         return AINET_OK;
       }
     }

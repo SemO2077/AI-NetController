@@ -345,26 +345,39 @@ class CryptoVaultSession {
     Uint8List plaintext, {
     int extraFlags = 0,
     int? forcedSeq,
+  }) =>
+      encryptWirePacketWithHeaderSeq(
+        opcode,
+        plaintext,
+        extraFlags: extraFlags,
+        forcedVaultSeq: forcedSeq,
+      );
+
+  /// Builds a complete canonical 12B-prefixed wire packet with an explicit
+  /// outer header `seq` (or the vault `txSeq` when `headerSeq <= 0`) in a
+  /// single allocation.
+  Uint8List encryptWirePacketWithHeaderSeq(
+    int opcode,
+    Uint8List plaintext, {
+    int extraFlags = 0,
+    int headerSeq = 0,
+    int? forcedVaultSeq,
   }) {
     if (_closed || !_isEstablished || _kSend == null) {
       throw StateError('CryptoVaultSession is not established or closed');
     }
-    final int seq = _nextTxSeq(forcedSeq);
+    final int seq = _nextTxSeq(forcedVaultSeq);
+    final int outHdrSeq = headerSeq > 0 ? headerSeq : seq;
     final int wireLen = kCryptoNonceSize + plaintext.length + kCryptoTagSize;
     final Uint8List out = Uint8List(kHeaderSize + wireLen);
-    out[0] = kMagicByte0;
-    out[1] = kMagicByte1;
-    out[2] = opcode & 0xFF;
-    out[3] = (ProtocolFlags.encrypted | extraFlags) & 0xFF;
-    out[4] = (seq >>> 24) & 0xFF;
-    out[5] = (seq >>> 16) & 0xFF;
-    out[6] = (seq >>> 8) & 0xFF;
-    out[7] = seq & 0xFF;
-    out[8] = (wireLen >>> 24) & 0xFF;
-    out[9] = (wireLen >>> 16) & 0xFF;
-    out[10] = (wireLen >>> 8) & 0xFF;
-    out[11] = wireLen & 0xFF;
-    _writeNonce(out, kHeaderSize, epoch, seq);
+    _writeWireHeaderAndNonce(
+      out,
+      opcode: opcode,
+      flags: (ProtocolFlags.encrypted | extraFlags) & 0xFF,
+      headerSeq: outHdrSeq,
+      wireLen: wireLen,
+      nonceSeq: seq,
+    );
 
     final Uint8List hdrAad = Uint8List.sublistView(out, 0, kHeaderSize);
     final Uint8List nonceView =
@@ -378,6 +391,87 @@ class CryptoVaultSession {
       aad: hdrAad,
     );
     return out;
+  }
+
+  /// Builds a complete canonical 12B-prefixed encrypted wire packet from
+  /// `(prefix, payload)` (e.g., 18-byte `FrameEnvelope` + encoded media bytes)
+  /// without allocating an intermediate concatenated plaintext buffer.
+  Uint8List encryptWirePacketParts(
+    int opcode,
+    Uint8List prefix,
+    Uint8List payload, {
+    int extraFlags = 0,
+    int headerSeq = 0,
+    int? forcedVaultSeq,
+  }) {
+    if (_closed || !_isEstablished || _kSend == null) {
+      throw StateError('CryptoVaultSession is not established or closed');
+    }
+    final int seq = _nextTxSeq(forcedVaultSeq);
+    final int outHdrSeq = headerSeq > 0 ? headerSeq : seq;
+    final int totalPtLen = prefix.length + payload.length;
+    final int wireLen = kCryptoNonceSize + totalPtLen + kCryptoTagSize;
+    final Uint8List out = Uint8List(kHeaderSize + wireLen);
+    _writeWireHeaderAndNonce(
+      out,
+      opcode: opcode,
+      flags: (ProtocolFlags.encrypted | extraFlags) & 0xFF,
+      headerSeq: outHdrSeq,
+      wireLen: wireLen,
+      nonceSeq: seq,
+    );
+
+    final Uint8List hdrAad = Uint8List.sublistView(out, 0, kHeaderSize);
+    final Uint8List nonceView =
+        Uint8List.sublistView(out, kHeaderSize, kHeaderSize + kCryptoNonceSize);
+    final AeadBackend backend = _aead;
+    if (backend is ScatterAeadBackend) {
+      backend.encryptPartsInto(
+        _kSend!,
+        nonceView,
+        prefix,
+        payload,
+        out,
+        kHeaderSize + kCryptoNonceSize,
+        aad: hdrAad,
+      );
+    } else {
+      final Uint8List combined = Uint8List(totalPtLen);
+      combined.setRange(0, prefix.length, prefix);
+      combined.setRange(prefix.length, totalPtLen, payload);
+      backend.encryptInto(
+        _kSend!,
+        nonceView,
+        combined,
+        out,
+        kHeaderSize + kCryptoNonceSize,
+        aad: hdrAad,
+      );
+    }
+    return out;
+  }
+
+  void _writeWireHeaderAndNonce(
+    Uint8List out, {
+    required int opcode,
+    required int flags,
+    required int headerSeq,
+    required int wireLen,
+    required int nonceSeq,
+  }) {
+    out[0] = kMagicByte0;
+    out[1] = kMagicByte1;
+    out[2] = opcode & 0xFF;
+    out[3] = flags & 0xFF;
+    out[4] = (headerSeq >>> 24) & 0xFF;
+    out[5] = (headerSeq >>> 16) & 0xFF;
+    out[6] = (headerSeq >>> 8) & 0xFF;
+    out[7] = headerSeq & 0xFF;
+    out[8] = (wireLen >>> 24) & 0xFF;
+    out[9] = (wireLen >>> 16) & 0xFF;
+    out[10] = (wireLen >>> 8) & 0xFF;
+    out[11] = wireLen & 0xFF;
+    _writeNonce(out, kHeaderSize, epoch, nonceSeq);
   }
 
   /// Decrypts `[12B nonce][ciphertext][16B tag]`, checking epoch, replay window, and AEAD tag.

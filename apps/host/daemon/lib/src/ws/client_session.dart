@@ -74,6 +74,9 @@ class ClientSession {
   final Set<String> heldMouseButtons = <String>{};
   Map<String, dynamic> helloCaps = <String, dynamic>{};
 
+  // Reusable 18-byte FrameEnvelope scratch header (eliminates per-frame allocs)
+  final Uint8List _envelopeScratch = Uint8List(kFrameEnvelopeHeaderSize);
+
   // Single strictly-ordered TX queue per client
   final Queue<_TxItem> _txQueue = Queue<_TxItem>();
   bool _draining = false;
@@ -165,23 +168,14 @@ class ClientSession {
             : ((opcode == BinaryOpcode.auth || opcode == BinaryOpcode.ping)
                 ? 0
                 : nextOutboundSeq());
-        final int encFlags = (ProtocolFlags.encrypted | wireExtra) & 0xFF;
-        final int wireLen =
-            kCryptoNonceSize + payloadBytes.length + kCryptoTagSize;
-        final Uint8List out = Uint8List(kHeaderSize + wireLen);
-        writeHeader(
-          out,
-          opcode: opcode,
-          payloadLength: wireLen,
-          flags: encFlags,
-          seq: hdrSeq,
+        final Uint8List out = v.encryptWirePacketWithHeaderSeq(
+          opcode,
+          payloadBytes,
+          extraFlags: wireExtra,
+          headerSeq: hdrSeq,
         );
-        final Uint8List aad = Uint8List.sublistView(out, 0, kHeaderSize);
-        final ({Uint8List framedPayload, int seq}) enc =
-            v.encryptFrame(payloadBytes, aad: aad);
-        out.setRange(kHeaderSize, out.length, enc.framedPayload);
         socket.add(out);
-        return hdrSeq > 0 ? hdrSeq : enc.seq;
+        return hdrSeq > 0 ? hdrSeq : v.txSeq;
       }
 
       int outSeq = seq;
@@ -198,6 +192,58 @@ class ClientSession {
       );
       socket.add(packet);
       return outSeq;
+    });
+  }
+
+  /// Zero-extra-copy hot-path TX for `OP_FRAME` with an 18-byte [FrameEnvelope].
+  ///
+  /// Writes the 18-byte envelope into a session scratch buffer and encrypts
+  /// `(envelope, mediaBytes)` directly into the single outbound wire packet
+  /// without allocating an intermediate `packFrameEnvelope` buffer.
+  Future<int> sendFrameEnvelope(
+    FrameEnvelope envelope,
+    Uint8List mediaBytes, {
+    int extraFlags = 0,
+  }) {
+    final int wireExtra = (ProtocolFlags.frameMeta | extraFlags) & 0xFF;
+    return _enqueue(() {
+      if (_closed) return 0;
+      envelope.writeHeaderTo(_envelopeScratch, 0);
+      final int hdrSeq = nextOutboundSeq();
+      final CryptoVaultSession? v = vault;
+      if (v != null && v.isEstablished) {
+        final Uint8List out = v.encryptWirePacketParts(
+          BinaryOpcode.frame,
+          _envelopeScratch,
+          mediaBytes,
+          extraFlags: wireExtra,
+          headerSeq: hdrSeq,
+        );
+        socket.add(out);
+        return hdrSeq;
+      }
+
+      final int payloadLen = kFrameEnvelopeHeaderSize + mediaBytes.length;
+      final Uint8List out = Uint8List(kHeaderSize + payloadLen);
+      writeHeader(
+        out,
+        opcode: BinaryOpcode.frame,
+        payloadLength: payloadLen,
+        flags: wireExtra,
+        seq: hdrSeq,
+      );
+      out.setRange(
+        kHeaderSize,
+        kHeaderSize + kFrameEnvelopeHeaderSize,
+        _envelopeScratch,
+      );
+      out.setRange(
+        kHeaderSize + kFrameEnvelopeHeaderSize,
+        out.length,
+        mediaBytes,
+      );
+      socket.add(out);
+      return hdrSeq;
     });
   }
 

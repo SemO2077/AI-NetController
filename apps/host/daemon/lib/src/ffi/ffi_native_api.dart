@@ -1,11 +1,14 @@
 /// `dart:ffi` implementation of [NativeApi] over `ainet_native.dll` (ABI v1).
 ///
-/// Long-running native calls (`encodeNext`, `dirtyJpeg`, `grabThumbnailBgra`,
-/// `execSandboxed`) run in `Isolate.run` so the daemon event loop stays responsive.
+/// Each [FfiCaptureSession] owns a persistent background worker isolate with
+/// pre-allocated native output buffers and `TransferableTypedData` zero-copy
+/// return paths so 60/120fps capture never pays per-frame isolate-spawn or
+/// `calloc` churn. Long-running `execSandboxed` calls run in `Isolate.run`.
 /// Native thread callbacks (`clipboardWatchStart`, `trayStart`) use
 /// `NativeCallable.listener` for safe cross-thread marshaling into Dart.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -20,6 +23,11 @@ import '../native/native_api.dart';
 import 'ainet_native_bindings.dart';
 import 'native_aead_backend.dart';
 
+const int _kCmdEncode = 1;
+const int _kCmdDirtyJpeg = 2;
+const int _kCmdThumb = 3;
+const int _kCmdStop = 4;
+
 class FfiCaptureSession implements CaptureSession {
   FfiCaptureSession(this._api, this._dllPath, this._handle);
 
@@ -30,6 +38,13 @@ class FfiCaptureSession implements CaptureSession {
   int _inFlight = 0;
   bool _destroyPending = false;
 
+  ReceivePort? _replyPort;
+  SendPort? _workerPort;
+  Future<SendPort>? _workerFuture;
+  int _nextReqId = 1;
+  final Map<int, Completer<Object?>> _pending = <int, Completer<Object?>>{};
+  bool _workerStopped = false;
+
   @override
   bool get isDestroyed => _destroyed;
 
@@ -39,30 +54,125 @@ class FfiCaptureSession implements CaptureSession {
     }
   }
 
+  Future<SendPort> _ensureWorker() {
+    if (_workerPort != null) return Future<SendPort>.value(_workerPort!);
+    if (_workerFuture != null) return _workerFuture!;
+
+    final ReceivePort port = ReceivePort();
+    _replyPort = port;
+    final Completer<SendPort> ready = Completer<SendPort>();
+
+    port.listen((Object? msg) {
+      if (msg is SendPort) {
+        _workerPort = msg;
+        if (!ready.isCompleted) ready.complete(msg);
+        return;
+      }
+      if (msg is (int, Object?)) {
+        final (int id, Object? payload) = msg;
+        if (id == -1) {
+          _workerStopped = true;
+          _replyPort?.close();
+          _replyPort = null;
+          _workerPort = null;
+          _finalizeDestroyIfReady();
+          return;
+        }
+        final Completer<Object?>? c = _pending.remove(id);
+        c?.complete(payload);
+      }
+    });
+
+    final String dllPath = _dllPath;
+    final int handleAddr = _handle.address;
+    final SendPort mainSend = port.sendPort;
+    _workerFuture = Isolate.spawn(
+      _captureWorkerEntry,
+      (mainSend, dllPath, handleAddr),
+      debugName: 'ainet_capture_worker',
+    ).then((_) => ready.future);
+    return _workerFuture!;
+  }
+
   void _finalizeDestroyIfReady() {
-    if (_destroyPending && _inFlight == 0 && _handle != nullptr) {
-      final Pointer<AinetCaptureSession> ptr = _handle;
-      _handle = nullptr;
-      _api._bindings.captureDestroy(ptr);
+    if (!_destroyPending || _inFlight != 0 || _handle == nullptr) return;
+    if (_workerPort != null && !_workerStopped) {
+      _workerPort!.send((_kCmdStop, -1));
+      return;
     }
+    if (_workerFuture != null && _workerPort == null && !_workerStopped) {
+      return;
+    }
+    final Pointer<AinetCaptureSession> ptr = _handle;
+    _handle = nullptr;
+    _api._bindings.captureDestroy(ptr);
   }
 
   @override
   Future<EncodedPacket?> encodeNext({int timeoutMs = 100}) async {
     _checkAlive();
-    final int handleAddr = _handle.address;
-    final String dllPath = _dllPath;
     _inFlight++;
     try {
-      final ({int status, String error, EncodedPacket? packet}) res =
-          await Isolate.run(() => _encodeNextWorker(dllPath, handleAddr, timeoutMs));
+      final SendPort worker = await _ensureWorker();
+      if (_destroyed) {
+        return null;
+      }
+      final int id = _nextReqId++;
+      final Completer<Object?> c = Completer<Object?>();
+      _pending[id] = c;
+      worker.send((_kCmdEncode, id, timeoutMs));
+      final ({
+        int status,
+        String error,
+        int width,
+        int height,
+        bool isKeyframe,
+        int codec,
+        bool isHardware,
+        bool pointerVisible,
+        int pointerX,
+        int pointerY,
+        int timestampUs,
+        String backendName,
+        TransferableTypedData? data,
+      }) res = await c.future as ({
+        int status,
+        String error,
+        int width,
+        int height,
+        bool isKeyframe,
+        int codec,
+        bool isHardware,
+        bool pointerVisible,
+        int pointerX,
+        int pointerY,
+        int timestampUs,
+        String backendName,
+        TransferableTypedData? data,
+      });
+
       if (res.status == NativeStatus.timeout || res.status == NativeStatus.needMore) {
         return null;
       }
       if (res.status != NativeStatus.ok) {
         throw NativeException(res.status, res.error);
       }
-      return res.packet;
+      final Uint8List bytes = res.data != null
+          ? res.data!.materialize().asUint8List()
+          : Uint8List(0);
+      return EncodedPacket(
+        data: bytes,
+        width: res.width,
+        height: res.height,
+        isKeyframe: res.isKeyframe,
+        codec: res.codec,
+        isHardware: res.isHardware,
+        pointerVisible: res.pointerVisible,
+        pointerX: res.pointerX,
+        pointerY: res.pointerY,
+        timestampUs: res.timestampUs,
+        backendName: res.backendName,
+      );
     } finally {
       _inFlight--;
       _finalizeDestroyIfReady();
@@ -76,25 +186,62 @@ class FfiCaptureSession implements CaptureSession {
     int maxDirtyRects = 64,
   }) async {
     _checkAlive();
-    final int handleAddr = _handle.address;
-    final String dllPath = _dllPath;
     _inFlight++;
     try {
-      final ({int status, String error, DirtyJpeg? frame}) res =
-          await Isolate.run(() => _dirtyJpegWorker(
-                dllPath,
-                handleAddr,
-                timeoutMs,
-                quality,
-                maxDirtyRects,
-              ));
+      final SendPort worker = await _ensureWorker();
+      if (_destroyed) {
+        return null;
+      }
+      final int id = _nextReqId++;
+      final Completer<Object?> c = Completer<Object?>();
+      _pending[id] = c;
+      worker.send((_kCmdDirtyJpeg, id, timeoutMs, quality, maxDirtyRects));
+      final ({
+        int status,
+        String error,
+        int frameWidth,
+        int frameHeight,
+        List<DirtyRect> rects,
+        bool isFullFrame,
+        bool pointerVisible,
+        int pointerX,
+        int pointerY,
+        int timestampUs,
+        TransferableTypedData? jpeg,
+      }) res = await c.future as ({
+        int status,
+        String error,
+        int frameWidth,
+        int frameHeight,
+        List<DirtyRect> rects,
+        bool isFullFrame,
+        bool pointerVisible,
+        int pointerX,
+        int pointerY,
+        int timestampUs,
+        TransferableTypedData? jpeg,
+      });
+
       if (res.status == NativeStatus.timeout || res.status == NativeStatus.needMore) {
         return null;
       }
       if (res.status != NativeStatus.ok) {
         throw NativeException(res.status, res.error);
       }
-      return res.frame;
+      final Uint8List jpegBytes = res.jpeg != null
+          ? res.jpeg!.materialize().asUint8List()
+          : Uint8List(0);
+      return DirtyJpeg(
+        jpeg: jpegBytes,
+        frameWidth: res.frameWidth,
+        frameHeight: res.frameHeight,
+        rects: res.rects,
+        isFullFrame: res.isFullFrame,
+        pointerVisible: res.pointerVisible,
+        pointerX: res.pointerX,
+        pointerY: res.pointerY,
+        timestampUs: res.timestampUs,
+      );
     } finally {
       _inFlight--;
       _finalizeDestroyIfReady();
@@ -107,19 +254,42 @@ class FfiCaptureSession implements CaptureSession {
     int maxBytes = 8 * 1024 * 1024,
   }) async {
     _checkAlive();
-    final int handleAddr = _handle.address;
-    final String dllPath = _dllPath;
     _inFlight++;
     try {
-      final ({int status, String error, BgraThumbnail? thumb}) res =
-          await Isolate.run(() => _grabThumbnailWorker(dllPath, handleAddr, timeoutMs, maxBytes));
+      final SendPort worker = await _ensureWorker();
+      if (_destroyed) {
+        return null;
+      }
+      final int id = _nextReqId++;
+      final Completer<Object?> c = Completer<Object?>();
+      _pending[id] = c;
+      worker.send((_kCmdThumb, id, timeoutMs, maxBytes));
+      final ({
+        int status,
+        String error,
+        int width,
+        int height,
+        int stride,
+        TransferableTypedData? bgra,
+      }) res = await c.future as ({
+        int status,
+        String error,
+        int width,
+        int height,
+        int stride,
+        TransferableTypedData? bgra,
+      });
+
       if (res.status == NativeStatus.timeout) {
         return null;
       }
       if (res.status != NativeStatus.ok) {
         throw NativeException(res.status, res.error);
       }
-      return res.thumb;
+      final Uint8List bgraBytes = res.bgra != null
+          ? res.bgra!.materialize().asUint8List()
+          : Uint8List(0);
+      return BgraThumbnail(bgraBytes, res.width, res.height, res.stride);
     } finally {
       _inFlight--;
       _finalizeDestroyIfReady();
@@ -165,6 +335,10 @@ class FfiCaptureSession implements CaptureSession {
     _destroyed = true;
     _destroyPending = true;
     _api._sessions.remove(this);
+    if (_workerFuture != null && _workerPort == null) {
+      _workerFuture!.then((_) => _finalizeDestroyIfReady(), onError: (_) {});
+      return;
+    }
     _finalizeDestroyIfReady();
   }
 }
@@ -192,186 +366,264 @@ String _readLastError(AinetNativeBindings bindings) {
   }
 }
 
-({int status, String error, EncodedPacket? packet}) _encodeNextWorker(
-  String dllPath,
-  int handleAddr,
-  int timeoutMs,
-) {
+void _captureWorkerEntry((SendPort, String, int) init) {
+  final (SendPort mainPort, String dllPath, int handleAddr) = init;
+  final ReceivePort cmdPort = ReceivePort();
   final AinetNativeBindings bindings =
       AinetNativeBindings(DynamicLibrary.open(dllPath));
   final Pointer<AinetCaptureSession> session =
       Pointer<AinetCaptureSession>.fromAddress(handleAddr);
-  const int initialCap = 2 * 1024 * 1024;
-  int cap = initialCap;
-  Pointer<Uint8> buf = calloc<Uint8>(cap);
-  final Pointer<AinetEncodedPacketInfo> info = calloc<AinetEncodedPacketInfo>();
-  try {
-    int st = bindings.captureEncodeNext(session, timeoutMs, buf, cap, info);
-    if (st == NativeStatus.bufferTooSmall && info.ref.bytesWritten > cap) {
-      cap = info.ref.bytesWritten + 4096;
-      calloc.free(buf);
-      buf = calloc<Uint8>(cap);
-      st = bindings.captureEncodeNext(session, timeoutMs, buf, cap, info);
-    }
-    if (st != NativeStatus.ok) {
-      return (status: st, error: _readLastError(bindings), packet: null);
-    }
-    final int bytesLen = info.ref.bytesWritten;
-    final Uint8List data = Uint8List(bytesLen);
-    if (bytesLen > 0) {
-      data.setRange(0, bytesLen, buf.asTypedList(bytesLen));
-    }
-    return (
-      status: NativeStatus.ok,
-      error: '',
-      packet: EncodedPacket(
-        data: data,
-        width: info.ref.width,
-        height: info.ref.height,
-        isKeyframe: info.ref.isKeyframe != 0,
-        codec: info.ref.codec,
-        isHardware: info.ref.isHardware != 0,
-        pointerVisible: info.ref.pointerVisible != 0,
-        pointerX: info.ref.pointerX,
-        pointerY: info.ref.pointerY,
-        timestampUs: info.ref.timestampUs,
-        backendName: readFixedUtf8Array(info.ref.backendName, 128),
-      ),
-    );
-  } finally {
-    calloc.free(buf);
-    calloc.free(info);
-  }
-}
 
-({int status, String error, DirtyJpeg? frame}) _dirtyJpegWorker(
-  String dllPath,
-  int handleAddr,
-  int timeoutMs,
-  int quality,
-  int maxDirtyRects,
-) {
-  final AinetNativeBindings bindings =
-      AinetNativeBindings(DynamicLibrary.open(dllPath));
-  final Pointer<AinetCaptureSession> session =
-      Pointer<AinetCaptureSession>.fromAddress(handleAddr);
-  int cap = 4 * 1024 * 1024;
-  Pointer<Uint8> buf = calloc<Uint8>(cap);
-  final int rectCap = maxDirtyRects.clamp(1, 64);
-  final Pointer<AinetDirtyRect> rects = calloc<AinetDirtyRect>(rectCap);
-  final Pointer<AinetDirtyJpegInfo> info = calloc<AinetDirtyJpegInfo>();
-  try {
-    int st = bindings.captureDirtyJpeg(
-      session,
-      timeoutMs,
-      quality,
-      buf,
-      cap,
-      rects,
-      rectCap,
-      info,
-    );
-    if (st == NativeStatus.bufferTooSmall && info.ref.jpegBytesWritten > cap) {
-      cap = info.ref.jpegBytesWritten + 4096;
-      calloc.free(buf);
-      buf = calloc<Uint8>(cap);
-      st = bindings.captureDirtyJpeg(
+  // Pre-allocated FFI output slot & structs reused across all frames.
+  int encCap = 2 * 1024 * 1024;
+  Pointer<Uint8> encBuf = calloc<Uint8>(encCap);
+  Uint8List encView = encBuf.asTypedList(encCap);
+  final Pointer<AinetEncodedPacketInfo> encInfo = calloc<AinetEncodedPacketInfo>();
+
+  int jpegCap = 0;
+  Pointer<Uint8> jpegBuf = nullptr;
+  Uint8List? jpegView;
+  Pointer<AinetDirtyRect> jpegRects = nullptr;
+  int jpegRectCap = 0;
+  Pointer<AinetDirtyJpegInfo> jpegInfo = nullptr;
+
+  int thumbCap = 0;
+  Pointer<Uint8> thumbBuf = nullptr;
+  Uint8List? thumbView;
+  Pointer<Uint32> outW = nullptr;
+  Pointer<Uint32> outH = nullptr;
+  Pointer<Uint32> outStride = nullptr;
+
+  mainPort.send(cmdPort.sendPort);
+
+  cmdPort.listen((Object? raw) {
+    if (raw is (int, int) && raw.$1 == _kCmdStop) {
+      calloc.free(encBuf);
+      calloc.free(encInfo);
+      if (jpegBuf != nullptr) calloc.free(jpegBuf);
+      if (jpegRects != nullptr) calloc.free(jpegRects);
+      if (jpegInfo != nullptr) calloc.free(jpegInfo);
+      if (thumbBuf != nullptr) calloc.free(thumbBuf);
+      if (outW != nullptr) calloc.free(outW);
+      if (outH != nullptr) calloc.free(outH);
+      if (outStride != nullptr) calloc.free(outStride);
+      cmdPort.close();
+      mainPort.send((-1, null));
+      return;
+    }
+
+    if (raw is (int, int, int) && raw.$1 == _kCmdEncode) {
+      final (_, int reqId, int timeoutMs) = raw;
+      int st = bindings.captureEncodeNext(session, timeoutMs, encBuf, encCap, encInfo);
+      if (st == NativeStatus.bufferTooSmall && encInfo.ref.bytesWritten > encCap) {
+        encCap = encInfo.ref.bytesWritten + 4096;
+        calloc.free(encBuf);
+        encBuf = calloc<Uint8>(encCap);
+        encView = encBuf.asTypedList(encCap);
+        st = bindings.captureEncodeNext(session, timeoutMs, encBuf, encCap, encInfo);
+      }
+      if (st != NativeStatus.ok) {
+        mainPort.send((
+          reqId,
+          (
+            status: st,
+            error: _readLastError(bindings),
+            width: 0,
+            height: 0,
+            isKeyframe: false,
+            codec: 0,
+            isHardware: false,
+            pointerVisible: false,
+            pointerX: 0,
+            pointerY: 0,
+            timestampUs: 0,
+            backendName: '',
+            data: null,
+          ),
+        ));
+        return;
+      }
+      final int bytesLen = encInfo.ref.bytesWritten;
+      final TransferableTypedData? xfer = bytesLen > 0
+          ? TransferableTypedData.fromList(
+              <Uint8List>[Uint8List.sublistView(encView, 0, bytesLen)],
+            )
+          : null;
+      mainPort.send((
+        reqId,
+        (
+          status: NativeStatus.ok,
+          error: '',
+          width: encInfo.ref.width,
+          height: encInfo.ref.height,
+          isKeyframe: encInfo.ref.isKeyframe != 0,
+          codec: encInfo.ref.codec,
+          isHardware: encInfo.ref.isHardware != 0,
+          pointerVisible: encInfo.ref.pointerVisible != 0,
+          pointerX: encInfo.ref.pointerX,
+          pointerY: encInfo.ref.pointerY,
+          timestampUs: encInfo.ref.timestampUs,
+          backendName: readFixedUtf8Array(encInfo.ref.backendName, 128),
+          data: xfer,
+        ),
+      ));
+      return;
+    }
+
+    if (raw is (int, int, int, int, int) && raw.$1 == _kCmdDirtyJpeg) {
+      final (_, int reqId, int timeoutMs, int quality, int maxDirtyRects) = raw;
+      final int wantRects = maxDirtyRects.clamp(1, 64);
+      if (jpegBuf == nullptr) {
+        jpegCap = 4 * 1024 * 1024;
+        jpegBuf = calloc<Uint8>(jpegCap);
+        jpegView = jpegBuf.asTypedList(jpegCap);
+        jpegInfo = calloc<AinetDirtyJpegInfo>();
+      }
+      if (wantRects > jpegRectCap) {
+        if (jpegRects != nullptr) calloc.free(jpegRects);
+        jpegRectCap = wantRects;
+        jpegRects = calloc<AinetDirtyRect>(jpegRectCap);
+      }
+
+      int st = bindings.captureDirtyJpeg(
         session,
         timeoutMs,
         quality,
-        buf,
-        cap,
-        rects,
-        rectCap,
-        info,
+        jpegBuf,
+        jpegCap,
+        jpegRects,
+        wantRects,
+        jpegInfo,
       );
-    }
-    if (st != NativeStatus.ok) {
-      return (status: st, error: _readLastError(bindings), frame: null);
-    }
-    final int len = info.ref.jpegBytesWritten;
-    final Uint8List jpeg = Uint8List(len);
-    if (len > 0) {
-      jpeg.setRange(0, len, buf.asTypedList(len));
-    }
-    final List<DirtyRect> rectList = <DirtyRect>[];
-    final int rectCount = info.ref.dirtyRectCount;
-    if (rectCount > 0) {
-      final int clamped = rectCount > rectCap ? rectCap : rectCount;
-      for (int i = 0; i < clamped; i++) {
-        final AinetDirtyRect r = (rects + i).ref;
-        rectList.add(DirtyRect(r.x, r.y, r.width, r.height));
+      if (st == NativeStatus.bufferTooSmall &&
+          jpegInfo.ref.jpegBytesWritten > jpegCap) {
+        jpegCap = jpegInfo.ref.jpegBytesWritten + 4096;
+        calloc.free(jpegBuf);
+        jpegBuf = calloc<Uint8>(jpegCap);
+        jpegView = jpegBuf.asTypedList(jpegCap);
+        st = bindings.captureDirtyJpeg(
+          session,
+          timeoutMs,
+          quality,
+          jpegBuf,
+          jpegCap,
+          jpegRects,
+          wantRects,
+          jpegInfo,
+        );
       }
-    }
-    return (
-      status: NativeStatus.ok,
-      error: '',
-      frame: DirtyJpeg(
-        jpeg: jpeg,
-        frameWidth: info.ref.frameWidth,
-        frameHeight: info.ref.frameHeight,
-        rects: rectList,
-        isFullFrame: info.ref.isFullFrame != 0,
-        pointerVisible: info.ref.pointerVisible != 0,
-        pointerX: info.ref.pointerX,
-        pointerY: info.ref.pointerY,
-        timestampUs: info.ref.timestampUs,
-      ),
-    );
-  } finally {
-    calloc.free(buf);
-    calloc.free(rects);
-    calloc.free(info);
-  }
-}
+      if (st != NativeStatus.ok) {
+        mainPort.send((
+          reqId,
+          (
+            status: st,
+            error: _readLastError(bindings),
+            frameWidth: 0,
+            frameHeight: 0,
+            rects: const <DirtyRect>[],
+            isFullFrame: true,
+            pointerVisible: false,
+            pointerX: 0,
+            pointerY: 0,
+            timestampUs: 0,
+            jpeg: null,
+          ),
+        ));
+        return;
+      }
 
-({int status, String error, BgraThumbnail? thumb}) _grabThumbnailWorker(
-  String dllPath,
-  int handleAddr,
-  int timeoutMs,
-  int maxBytes,
-) {
-  final AinetNativeBindings bindings =
-      AinetNativeBindings(DynamicLibrary.open(dllPath));
-  final Pointer<AinetCaptureSession> session =
-      Pointer<AinetCaptureSession>.fromAddress(handleAddr);
-  final Pointer<Uint8> buf = calloc<Uint8>(maxBytes);
-  final Pointer<Uint32> outW = calloc<Uint32>();
-  final Pointer<Uint32> outH = calloc<Uint32>();
-  final Pointer<Uint32> outStride = calloc<Uint32>();
-  try {
-    final int st = bindings.captureGrabThumbnailBgra(
-      session,
-      timeoutMs,
-      buf,
-      maxBytes,
-      outW,
-      outH,
-      outStride,
-    );
-    if (st != NativeStatus.ok) {
-      return (status: st, error: _readLastError(bindings), thumb: null);
+      final int len = jpegInfo.ref.jpegBytesWritten;
+      final TransferableTypedData? xfer = len > 0
+          ? TransferableTypedData.fromList(
+              <Uint8List>[Uint8List.sublistView(jpegView!, 0, len)],
+            )
+          : null;
+      final List<DirtyRect> rectList = <DirtyRect>[];
+      final int rectCount = jpegInfo.ref.dirtyRectCount;
+      if (rectCount > 0) {
+        final int clamped = rectCount > wantRects ? wantRects : rectCount;
+        for (int i = 0; i < clamped; i++) {
+          final AinetDirtyRect r = (jpegRects + i).ref;
+          rectList.add(DirtyRect(r.x, r.y, r.width, r.height));
+        }
+      }
+      mainPort.send((
+        reqId,
+        (
+          status: NativeStatus.ok,
+          error: '',
+          frameWidth: jpegInfo.ref.frameWidth,
+          frameHeight: jpegInfo.ref.frameHeight,
+          rects: rectList,
+          isFullFrame: jpegInfo.ref.isFullFrame != 0,
+          pointerVisible: jpegInfo.ref.pointerVisible != 0,
+          pointerX: jpegInfo.ref.pointerX,
+          pointerY: jpegInfo.ref.pointerY,
+          timestampUs: jpegInfo.ref.timestampUs,
+          jpeg: xfer,
+        ),
+      ));
+      return;
     }
-    final int w = outW.value;
-    final int h = outH.value;
-    final int stride = outStride.value;
-    final int totalBytes = stride * h;
-    final int copyLen = totalBytes <= maxBytes ? totalBytes : maxBytes;
-    final Uint8List bgra = Uint8List(copyLen);
-    if (copyLen > 0) {
-      bgra.setRange(0, copyLen, buf.asTypedList(copyLen));
+
+    if (raw is (int, int, int, int) && raw.$1 == _kCmdThumb) {
+      final (_, int reqId, int timeoutMs, int maxBytes) = raw;
+      if (maxBytes > thumbCap) {
+        if (thumbBuf != nullptr) calloc.free(thumbBuf);
+        thumbCap = maxBytes;
+        thumbBuf = calloc<Uint8>(thumbCap);
+        thumbView = thumbBuf.asTypedList(thumbCap);
+      }
+      if (outW == nullptr) outW = calloc<Uint32>();
+      if (outH == nullptr) outH = calloc<Uint32>();
+      if (outStride == nullptr) outStride = calloc<Uint32>();
+
+      final int st = bindings.captureGrabThumbnailBgra(
+        session,
+        timeoutMs,
+        thumbBuf,
+        maxBytes,
+        outW,
+        outH,
+        outStride,
+      );
+      if (st != NativeStatus.ok) {
+        mainPort.send((
+          reqId,
+          (
+            status: st,
+            error: _readLastError(bindings),
+            width: 0,
+            height: 0,
+            stride: 0,
+            bgra: null,
+          ),
+        ));
+        return;
+      }
+      final int w = outW.value;
+      final int h = outH.value;
+      final int stride = outStride.value;
+      final int totalBytes = stride * h;
+      final int copyLen = totalBytes <= maxBytes ? totalBytes : maxBytes;
+      final TransferableTypedData? xfer = copyLen > 0
+          ? TransferableTypedData.fromList(
+              <Uint8List>[Uint8List.sublistView(thumbView!, 0, copyLen)],
+            )
+          : null;
+      mainPort.send((
+        reqId,
+        (
+          status: NativeStatus.ok,
+          error: '',
+          width: w,
+          height: h,
+          stride: stride,
+          bgra: xfer,
+        ),
+      ));
     }
-    return (
-      status: NativeStatus.ok,
-      error: '',
-      thumb: BgraThumbnail(bgra, w, h, stride),
-    );
-  } finally {
-    calloc.free(buf);
-    calloc.free(outW);
-    calloc.free(outH);
-    calloc.free(outStride);
-  }
+  });
 }
 
 ({int status, String error, ExecResult? result}) _execSandboxedWorker(

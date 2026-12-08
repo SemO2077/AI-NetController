@@ -121,6 +121,9 @@ class WolScheduleEngine {
   final Map<String, String> _firedMinuteKey = <String, String>{};
   Timer? _timer;
   bool _tickRunning = false;
+  List<WolSchedule>? _cachedSchedules;
+  DateTime? _cachedModified;
+  int _cachedSize = -1;
 
   WolScheduleEngine({
     required this.storageFile,
@@ -130,17 +133,37 @@ class WolScheduleEngine {
         _clock = clock ?? DateTime.now;
 
   List<WolSchedule> loadSchedules() {
-    if (!storageFile.existsSync()) return const <WolSchedule>[];
+    if (!storageFile.existsSync()) {
+      _cachedSchedules = const <WolSchedule>[];
+      _cachedModified = null;
+      _cachedSize = -1;
+      return const <WolSchedule>[];
+    }
     try {
+      final FileStat st = storageFile.statSync();
+      if (_cachedSchedules != null &&
+          _cachedModified == st.modified &&
+          _cachedSize == st.size) {
+        return _cachedSchedules!;
+      }
       final String raw = storageFile.readAsStringSync();
-      if (raw.trim().isEmpty) return const <WolSchedule>[];
+      if (raw.trim().isEmpty) {
+        _cachedSchedules = const <WolSchedule>[];
+        _cachedModified = st.modified;
+        _cachedSize = st.size;
+        return const <WolSchedule>[];
+      }
       final Object? decoded = jsonDecode(raw);
       if (decoded is! List) return const <WolSchedule>[];
-      return decoded
+      final List<WolSchedule> parsed = decoded
           .whereType<Map<dynamic, dynamic>>()
           .map(WolSchedule.fromJson)
           .where((WolSchedule s) => s.id.isNotEmpty)
           .toList(growable: false);
+      _cachedSchedules = parsed;
+      _cachedModified = st.modified;
+      _cachedSize = st.size;
+      return parsed;
     } catch (_) {
       return const <WolSchedule>[];
     }
@@ -158,6 +181,10 @@ class WolScheduleEngine {
     try {
       tmp.writeAsStringSync(jsonText, flush: true);
       tmp.renameSync(storageFile.path);
+      _cachedSchedules = List<WolSchedule>.unmodifiable(schedules);
+      final FileStat st = storageFile.statSync();
+      _cachedModified = st.modified;
+      _cachedSize = st.size;
     } catch (_) {
       try {
         if (tmp.existsSync()) tmp.deleteSync();

@@ -290,6 +290,23 @@ void testChaCha20Poly1305Rfc8439(const NativeApi& api) {
   for (uint8_t b : sensitive) {
     CHECK_EQ(b, static_cast<uint8_t>(0));
   }
+
+  // Multi-block AVX2/SSE2 + 64-bit Poly1305 unaligned sizes roundtrip
+  for (size_t sz : {size_t{19}, size_t{64}, size_t{128}, size_t{256}, size_t{311}, size_t{1025}, size_t{65539}}) {
+    std::vector<uint8_t> bigPt(sz);
+    for (size_t i = 0; i < sz; ++i) bigPt[i] = static_cast<uint8_t>((i * 37 + 13) & 0xFF);
+    std::vector<uint8_t> bigCt(sz);
+    std::vector<uint8_t> bigDec(sz);
+    uint8_t bigTag[16]{};
+    CHECK_EQ(api.chacha_encrypt(kKey, kNonce, kAad, sizeof(kAad), bigPt.data(), sz, bigCt.data(), bigTag), AINET_OK);
+    CHECK_EQ(api.chacha_decrypt(kKey, kNonce, kAad, sizeof(kAad), bigCt.data(), sz, bigTag, bigDec.data()), AINET_OK);
+    CHECK(std::memcmp(bigDec.data(), bigPt.data(), sz) == 0);
+    // In-place big buffer roundtrip
+    CHECK_EQ(api.chacha_encrypt(kKey, kNonce, kAad, sizeof(kAad), bigDec.data(), sz, bigDec.data(), bigTag), AINET_OK);
+    CHECK(std::memcmp(bigDec.data(), bigCt.data(), sz) == 0);
+    CHECK_EQ(api.chacha_decrypt(kKey, kNonce, kAad, sizeof(kAad), bigDec.data(), sz, bigTag, bigDec.data()), AINET_OK);
+    CHECK(std::memcmp(bigDec.data(), bigPt.data(), sz) == 0);
+  }
 }
 
 void testJobsAndSandboxExec(const NativeApi& api) {
@@ -509,6 +526,9 @@ void testGpuPipeline(const NativeApi& api) {
     CHECK(sess != nullptr);
     CHECK_EQ(api.capture_request_keyframe(sess), AINET_OK);
     CHECK_EQ(api.capture_set_bitrate(sess, 5'000'000), AINET_OK);
+    // Dynamic bitrate & encoder reconfigure without device teardown
+    cfg.bitrate_bps = 6'000'000;
+    CHECK_EQ(api.capture_reconfigure(sess, &cfg), AINET_OK);
 
     std::vector<uint8_t> pktBuf(2 * 1024 * 1024);
     AinetEncodedPacketInfo pinfo{};

@@ -66,6 +66,24 @@ void main() {
         // Wired as ChaCha20Poly1305 default backend
         expect(ChaCha20Poly1305.encrypt(key, nonce, pt, aad: aad), equals(ctNative));
 
+        // Large-payload (64 KB) + ScatterAeadBackend in-place cross-interop
+        final Uint8List prefix18 = Uint8List.fromList(List<int>.generate(18, (int i) => i + 1));
+        final Uint8List bigBody = Uint8List.fromList(List<int>.generate(65537, (int i) => (i * 13) & 0xFF));
+        final Uint8List combinedBig = Uint8List.fromList(<int>[...prefix18, ...bigBody]);
+        final Uint8List ctPureBig = pure.encrypt(key, nonce, combinedBig, aad: aad);
+        final Uint8List outNativeParts = Uint8List(combinedBig.length + 16);
+        (api.aeadBackend as ScatterAeadBackend).encryptPartsInto(
+          key,
+          nonce,
+          prefix18,
+          bigBody,
+          outNativeParts,
+          0,
+          aad: aad,
+        );
+        expect(outNativeParts, equals(ctPureBig));
+        expect(api.aeadBackend.decrypt(key, nonce, outNativeParts, aad: aad), equals(combinedBig));
+
         // 2. DPAPI seal/unseal roundtrip (dpapi_v1:)
         final String? sealed = api.dpapiSeal('ainet_secret_test_value_123456');
         expect(sealed, isNotNull);

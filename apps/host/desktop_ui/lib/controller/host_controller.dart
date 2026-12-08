@@ -72,6 +72,15 @@ class HostController extends ChangeNotifier {
   final List<double> _fpsHistory = <double>[];
   final List<double> _cpuHistory = <double>[];
   final List<double> _ramHistory = <double>[];
+  List<double> _fpsHistoryView = const <double>[];
+  List<double> _cpuHistoryView = const <double>[];
+  List<double> _ramHistoryView = const <double>[];
+
+  /// Fine-grained notifiers to isolate theme, 1s PIN countdown, and telemetry
+  /// updates from rebuilding the entire widget tree.
+  final ValueNotifier<int> themeRevision = ValueNotifier<int>(0);
+  final ValueNotifier<int> pinClockRevision = ValueNotifier<int>(0);
+  final ValueNotifier<int> telemetryRevision = ValueNotifier<int>(0);
 
   // --- Read-only view ---
 
@@ -100,9 +109,9 @@ class HostController extends ChangeNotifier {
   bool get applyingUpdate => _applyingUpdate;
   bool get rotatingPin => _rotatingPin;
 
-  List<double> get fpsHistory => List<double>.unmodifiable(_fpsHistory);
-  List<double> get cpuHistory => List<double>.unmodifiable(_cpuHistory);
-  List<double> get ramHistory => List<double>.unmodifiable(_ramHistory);
+  List<double> get fpsHistory => _fpsHistoryView;
+  List<double> get cpuHistory => _cpuHistoryView;
+  List<double> get ramHistory => _ramHistoryView;
 
   int get nowEpochSeconds => _clock().millisecondsSinceEpoch ~/ 1000;
 
@@ -184,13 +193,19 @@ class HostController extends ChangeNotifier {
       if (_disposed) return;
       final hasTickingPin = activePin.isNotEmpty;
       final hasApprovals = _pendingApprovals.isNotEmpty;
+      bool approvalsChanged = false;
       if (hasApprovals) {
         final now = nowEpochSeconds;
+        final prevLen = _pendingApprovals.length;
         _pendingApprovals = _pendingApprovals
             .where((a) => a.deadline > now)
             .toList(growable: false);
+        approvalsChanged = _pendingApprovals.length != prevLen;
       }
-      if (hasTickingPin || hasApprovals) {
+      if (hasTickingPin) {
+        pinClockRevision.value++;
+      }
+      if (approvalsChanged) {
         _safeNotify();
       }
     });
@@ -267,6 +282,11 @@ class HostController extends ChangeNotifier {
     _appendSample(_fpsHistory, state.captureFps);
     _appendSample(_cpuHistory, state.cpuPercent);
     _appendSample(_ramHistory, state.ramPercent);
+    _fpsHistoryView = List<double>.unmodifiable(_fpsHistory);
+    _cpuHistoryView = List<double>.unmodifiable(_cpuHistory);
+    _ramHistoryView = List<double>.unmodifiable(_ramHistory);
+    telemetryRevision.value++;
+    pinClockRevision.value++;
   }
 
   void _syncTrackedPin(String pin) {
@@ -503,12 +523,14 @@ class HostController extends ChangeNotifier {
   void setThemeMode(AppThemeMode mode) {
     if (_themeMode == mode) return;
     _themeMode = mode;
+    themeRevision.value++;
     _safeNotify();
   }
 
   void setAccentPreset(CyberAccentPreset preset) {
     if (_accentPreset == preset) return;
     _accentPreset = preset;
+    themeRevision.value++;
     _safeNotify();
   }
 
@@ -553,6 +575,9 @@ class HostController extends ChangeNotifier {
     _disposed = true;
     _pollTimer?.cancel();
     _clockTimer?.cancel();
+    themeRevision.dispose();
+    pinClockRevision.dispose();
+    telemetryRevision.dispose();
     _api.dispose();
     super.dispose();
   }

@@ -232,6 +232,22 @@ void main() {
       zeroBytes(secret);
       expect(secret, everyElement(0));
 
+      // ScatterAeadBackend / encryptWirePacketParts zero-copy prefix+payload roundtrip
+      final Uint8List prefix18 = Uint8List.fromList(List<int>.generate(18, (int i) => i + 10));
+      final Uint8List body200 = Uint8List.fromList(List<int>.generate(200, (int i) => (i * 7) & 0xFF));
+      final Uint8List wireParts = host.encryptWirePacketParts(
+        0x01,
+        prefix18,
+        body200,
+        extraFlags: 0x04,
+        headerSeq: 77,
+      );
+      final ({Uint8List plaintext, int opcode, int flags, int seq})? decParts =
+          client.decryptWirePacket(wireParts);
+      expect(decParts, isNotNull);
+      expect(decParts!.opcode, equals(0x01));
+      expect(decParts.plaintext, equals(<int>[...prefix18, ...body200]));
+
       host.close();
       client.close();
     });

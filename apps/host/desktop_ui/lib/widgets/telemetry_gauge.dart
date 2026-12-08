@@ -33,8 +33,9 @@ class TelemetryGaugeCard extends StatelessWidget {
     final palette = CyberPalette.of(context);
     final clamped = fraction.clamp(0.0, 1.0);
 
-    return GlassCard(
-      padding: const EdgeInsets.all(14),
+    return RepaintBoundary(
+      child: GlassCard(
+        padding: const EdgeInsets.all(14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
@@ -126,6 +127,7 @@ class TelemetryGaugeCard extends StatelessWidget {
           ],
         ],
       ),
+    ),
     );
   }
 }

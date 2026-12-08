@@ -19,6 +19,7 @@ add_library(ainet_native SHARED
   src/gpu_pipeline.cpp
   src/win_os.cpp
   src/native_crypto.cpp
+  src/native_crypto_avx2.cpp
 )
 
 target_include_directories(ainet_native PUBLIC
@@ -65,6 +66,9 @@ if(MSVC)
     /EHsc
     /utf-8
     $<$<CONFIG:Release>:/GL>
+  )
+  set_source_files_properties(src/native_crypto_avx2.cpp PROPERTIES
+    COMPILE_OPTIONS "/arch:AVX2"
   )
   target_link_options(ainet_native PRIVATE
     $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
