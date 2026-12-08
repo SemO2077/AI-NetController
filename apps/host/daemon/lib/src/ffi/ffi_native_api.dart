@@ -924,6 +924,37 @@ class FfiNativeApi implements NativeApi {
   }
 
   @override
+  SystemMetrics? getSystemMetrics() {
+    if (_disposed) return null;
+    final Pointer<AinetSystemMetrics> ptr = calloc<AinetSystemMetrics>();
+    try {
+      final int st = _bindings.getSystemMetrics(ptr);
+      if (st != NativeStatus.ok) return null;
+      double clean(double v) => v.isFinite && v >= 0.0 ? v : 0.0;
+      return SystemMetrics(
+        cpuPercent: clean(ptr.ref.cpuPercent),
+        ramTotalGb: clean(ptr.ref.ramTotalGb),
+        ramUsedGb: clean(ptr.ref.ramUsedGb),
+        diskPercent: clean(ptr.ref.diskPercent),
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      calloc.free(ptr);
+    }
+  }
+
+  @override
+  bool lockWorkstation() {
+    if (_disposed) return false;
+    try {
+      return _bindings.lockWorkstation() == NativeStatus.ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
   void setAumid(String aumid) {
     final Pointer<Utf8> ptr = aumid.toNativeUtf8();
     try {

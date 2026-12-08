@@ -128,6 +128,20 @@ class DirtyJpeg {
   final bool isFullFrame, pointerVisible;
 }
 
+class SystemMetrics {
+  const SystemMetrics({
+    this.cpuPercent = 0.0,
+    this.ramTotalGb = 0.0,
+    this.ramUsedGb = 0.0,
+    this.diskPercent = 0.0,
+  });
+
+  final double cpuPercent;
+  final double ramTotalGb;
+  final double ramUsedGb;
+  final double diskPercent;
+}
+
 class BgraThumbnail {
   const BgraThumbnail(this.bgra, this.width, this.height, this.stride);
   final Uint8List bgra;
@@ -343,6 +357,10 @@ abstract class NativeApi {
   void trayStart(TrayConfig config, void Function(int menuId) onMenu);
   void trayUpdate(TrayConfig config);
   void trayStop();
+
+  // --- system metrics & power ---
+  SystemMetrics? getSystemMetrics();
+  bool lockWorkstation();
 
   // --- install / AUMID / MOTW ---
   void setAumid(String aumid);

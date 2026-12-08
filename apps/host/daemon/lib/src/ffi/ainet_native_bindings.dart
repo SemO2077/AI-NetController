@@ -222,6 +222,17 @@ final class AinetTrayConfig extends Struct {
   external Pointer<Void> userData;
 }
 
+final class AinetSystemMetrics extends Struct {
+  @Double()
+  external double cpuPercent;
+  @Double()
+  external double ramTotalGb;
+  @Double()
+  external double ramUsedGb;
+  @Double()
+  external double diskPercent;
+}
+
 final class AinetInstallRegOptions extends Struct {
   external Pointer<Utf8> targetExeUtf8;
   external Pointer<Utf8> appVersionUtf8;
@@ -513,6 +524,13 @@ class AinetNativeBindings {
   late final int Function(Pointer<Utf8>, int) writeMotwAds =
       library.lookupFunction<Int32 Function(Pointer<Utf8>, Int32),
           int Function(Pointer<Utf8>, int)>('ainet_write_motw_ads');
+
+  late final int Function(Pointer<AinetSystemMetrics>) getSystemMetrics =
+      library.lookupFunction<Int32 Function(Pointer<AinetSystemMetrics>),
+          int Function(Pointer<AinetSystemMetrics>)>('ainet_get_system_metrics');
+
+  late final int Function() lockWorkstation = library
+      .lookupFunction<Int32 Function(), int Function()>('ainet_lock_workstation');
 
   // 3. SIMD ChaCha20-Poly1305 & Zeroization
   late final int Function(
