@@ -378,6 +378,17 @@ AINET_API int32_t AINET_CALL ainet_set_aumid(const char* aumid_utf8);
 AINET_API int32_t AINET_CALL ainet_register_install(const AinetInstallRegOptions* options);
 AINET_API int32_t AINET_CALL ainet_write_motw_ads(const char* file_path_utf8, int32_t zone_id);
 
+/* System Metrics & Workstation Lock */
+typedef struct AinetSystemMetrics {
+  double cpu_percent;
+  double ram_total_gb;
+  double ram_used_gb;
+  double disk_percent;
+} AinetSystemMetrics;
+
+AINET_API int32_t AINET_CALL ainet_get_system_metrics(AinetSystemMetrics* out_metrics);
+AINET_API int32_t AINET_CALL ainet_lock_workstation(void);
+
 /* --------------------------------------------------------------------------
  * 3. Native SIMD ChaCha20-Poly1305 & Secure Memory Zeroization
  * -------------------------------------------------------------------------- */

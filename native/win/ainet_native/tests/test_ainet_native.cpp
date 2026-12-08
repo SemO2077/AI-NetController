@@ -76,6 +76,8 @@ struct NativeApi {
   decltype(&ainet_set_aumid) set_aumid = nullptr;
   decltype(&ainet_register_install) register_install = nullptr;
   decltype(&ainet_write_motw_ads) write_motw_ads = nullptr;
+  decltype(&ainet_get_system_metrics) get_system_metrics = nullptr;
+  decltype(&ainet_lock_workstation) lock_workstation = nullptr;
   decltype(&ainet_chacha20_poly1305_encrypt) chacha_encrypt = nullptr;
   decltype(&ainet_chacha20_poly1305_decrypt) chacha_decrypt = nullptr;
   decltype(&ainet_zero_memory) zero_memory = nullptr;
@@ -135,6 +137,8 @@ struct NativeApi {
     ok &= resolve(set_aumid, "ainet_set_aumid");
     ok &= resolve(register_install, "ainet_register_install");
     ok &= resolve(write_motw_ads, "ainet_write_motw_ads");
+    ok &= resolve(get_system_metrics, "ainet_get_system_metrics");
+    ok &= resolve(lock_workstation, "ainet_lock_workstation");
     ok &= resolve(chacha_encrypt, "ainet_chacha20_poly1305_encrypt");
     ok &= resolve(chacha_decrypt, "ainet_chacha20_poly1305_decrypt");
     ok &= resolve(zero_memory, "ainet_zero_memory");
@@ -419,6 +423,46 @@ void testMonitorsAndMotwAndOs(const NativeApi& api) {
     } else {
       std::printf("  Tray start unavailable in headless session\n");
     }
+  }
+
+  // Clipboard watcher start / stop twice in a row (regression test for mutex deadlock)
+  {
+    auto dummyClipCb = [](const char*, uint32_t, void*) {};
+    CHECK_EQ(api.clipboard_watch_start(nullptr, nullptr), AINET_ERR_INVALID_ARG);
+    for (int iter = 0; iter < 2; ++iter) {
+      const int32_t wst = api.clipboard_watch_start(dummyClipCb, nullptr);
+      CHECK(wst == AINET_OK || wst == AINET_ERR_INIT_FAILED);
+      api.clipboard_watch_stop();
+    }
+    // Consecutive start without explicit stop between calls
+    const int32_t wst1 = api.clipboard_watch_start(dummyClipCb, nullptr);
+    const int32_t wst2 = api.clipboard_watch_start(dummyClipCb, nullptr);
+    CHECK(wst1 == AINET_OK || wst1 == AINET_ERR_INIT_FAILED);
+    CHECK(wst2 == AINET_OK || wst2 == AINET_ERR_INIT_FAILED);
+    api.clipboard_watch_stop();
+  }
+
+  // System metrics & workstation lock export resolution (never call LockWorkStation in tests!)
+  {
+    CHECK(api.lock_workstation != nullptr);
+    CHECK_EQ(api.get_system_metrics(nullptr), AINET_ERR_INVALID_ARG);
+
+    AinetSystemMetrics m1{};
+    CHECK_EQ(api.get_system_metrics(&m1), AINET_OK);
+    CHECK(m1.cpu_percent == 0.0);
+    CHECK(m1.ram_total_gb > 0.0);
+    CHECK(m1.ram_used_gb >= 0.0 && m1.ram_used_gb <= m1.ram_total_gb);
+    CHECK(m1.disk_percent >= 0.0 && m1.disk_percent <= 100.0);
+
+    ::Sleep(50);
+    AinetSystemMetrics m2{};
+    CHECK_EQ(api.get_system_metrics(&m2), AINET_OK);
+    CHECK(m2.cpu_percent >= 0.0 && m2.cpu_percent <= 100.0);
+    CHECK(m2.ram_total_gb > 0.0);
+    CHECK(m2.ram_used_gb >= 0.0 && m2.ram_used_gb <= m2.ram_total_gb);
+    CHECK(m2.disk_percent >= 0.0 && m2.disk_percent <= 100.0);
+    std::printf("  SystemMetrics: cpu=%.2f%% ram=%.2f/%.2f GB disk=%.2f%%\n",
+                m2.cpu_percent, m2.ram_used_gb, m2.ram_total_gb, m2.disk_percent);
   }
 }
 

@@ -755,16 +755,25 @@ AINET_API int32_t AINET_CALL ainet_clipboard_watch_start(
   if (!callback) return AINET_ERR_INVALID_ARG;
   ainet_clipboard_watch_stop();
 
-  std::lock_guard<std::mutex> lk(g_clipWatch.mu);
-  g_clipWatch.callback = callback;
-  g_clipWatch.user_data = user_data;
-  g_clipWatch.running = true;
+  {
+    std::lock_guard<std::mutex> lk(g_clipWatch.mu);
+    g_clipWatch.callback = callback;
+    g_clipWatch.user_data = user_data;
+    g_clipWatch.running = true;
+  }
 
   HANDLE readyEv = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!readyEv) {
+    std::lock_guard<std::mutex> lk(g_clipWatch.mu);
+    g_clipWatch.callback = nullptr;
+    g_clipWatch.user_data = nullptr;
+    g_clipWatch.running = false;
+    return AINET_ERR_OS_FAILED;
+  }
   HandleGuard readyGuard(readyEv);
-  bool ok = false;
+  std::atomic<bool> ok{false};
 
-  g_clipWatch.worker = std::thread([readyEv, &ok]() {
+  std::thread worker([readyEv, &ok]() {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = clipWatchWndProc;
@@ -780,7 +789,7 @@ AINET_API int32_t AINET_CALL ainet_clipboard_watch_start(
         std::lock_guard<std::mutex> lk2(g_clipWatch.mu);
         g_clipWatch.hwnd = hwnd;
       }
-      ok = true;
+      ok.store(true, std::memory_order_release);
       ::SetEvent(readyEv);
       MSG msg{};
       while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -796,9 +805,14 @@ AINET_API int32_t AINET_CALL ainet_clipboard_watch_start(
     g_clipWatch.running = false;
   });
 
+  {
+    std::lock_guard<std::mutex> lk(g_clipWatch.mu);
+    g_clipWatch.worker = std::move(worker);
+  }
+
   ::WaitForSingleObject(readyEv, 3000);
-  if (!ok) {
-    if (g_clipWatch.worker.joinable()) g_clipWatch.worker.join();
+  if (!ok.load(std::memory_order_acquire)) {
+    ainet_clipboard_watch_stop();
     return AINET_ERR_INIT_FAILED;
   }
   return AINET_OK;
@@ -806,17 +820,19 @@ AINET_API int32_t AINET_CALL ainet_clipboard_watch_start(
 
 AINET_API void AINET_CALL ainet_clipboard_watch_stop(void) {
   HWND hwnd = nullptr;
+  std::thread prior;
   {
     std::lock_guard<std::mutex> lk(g_clipWatch.mu);
     hwnd = g_clipWatch.hwnd;
     g_clipWatch.callback = nullptr;
     g_clipWatch.user_data = nullptr;
+    prior = std::move(g_clipWatch.worker);
   }
   if (hwnd) {
     ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
   }
-  if (g_clipWatch.worker.joinable()) {
-    g_clipWatch.worker.join();
+  if (prior.joinable()) {
+    prior.join();
   }
 }
 
@@ -1409,6 +1425,111 @@ AINET_API int32_t AINET_CALL ainet_write_motw_ads(const char* file_path_utf8, in
   DWORD written = 0;
   if (!::WriteFile(h.Get(), payload, static_cast<DWORD>(n), &written, nullptr) ||
       written != static_cast<DWORD>(n)) {
+    return AINET_ERR_OS_FAILED;
+  }
+  return AINET_OK;
+}
+
+// --------------------------------------------------------------------------
+// System Metrics & Workstation Lock
+// --------------------------------------------------------------------------
+namespace {
+
+uint64_t fileTimeToU64(const FILETIME& ft) noexcept {
+  return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) |
+         static_cast<uint64_t>(ft.dwLowDateTime);
+}
+
+struct CpuSampleState {
+  std::mutex mu;
+  bool has_prev = false;
+  uint64_t prev_idle = 0;
+  uint64_t prev_kernel = 0;
+  uint64_t prev_user = 0;
+} g_cpuSample;
+
+}  // namespace
+
+AINET_API int32_t AINET_CALL ainet_get_system_metrics(AinetSystemMetrics* out_metrics) {
+  if (!out_metrics) return AINET_ERR_INVALID_ARG;
+  *out_metrics = {};
+
+  // 1. CPU utilization via GetSystemTimes delta (kernel time includes idle time)
+  FILETIME idleFt{};
+  FILETIME kernelFt{};
+  FILETIME userFt{};
+  if (!::GetSystemTimes(&idleFt, &kernelFt, &userFt)) {
+    setLastError("GetSystemTimes failed");
+    return AINET_ERR_OS_FAILED;
+  }
+  {
+    const uint64_t idleNow = fileTimeToU64(idleFt);
+    const uint64_t kernelNow = fileTimeToU64(kernelFt);
+    const uint64_t userNow = fileTimeToU64(userFt);
+
+    std::lock_guard<std::mutex> lk(g_cpuSample.mu);
+    if (!g_cpuSample.has_prev) {
+      g_cpuSample.has_prev = true;
+      out_metrics->cpu_percent = 0.0;
+    } else {
+      const uint64_t dIdle = idleNow - g_cpuSample.prev_idle;
+      const uint64_t dKernel = kernelNow - g_cpuSample.prev_kernel;
+      const uint64_t dUser = userNow - g_cpuSample.prev_user;
+      const uint64_t total = dKernel + dUser;
+      if (total > 0 && total >= dIdle) {
+        const uint64_t busy = total - dIdle;
+        out_metrics->cpu_percent =
+            std::clamp((static_cast<double>(busy) / static_cast<double>(total)) * 100.0, 0.0, 100.0);
+      } else {
+        out_metrics->cpu_percent = 0.0;
+      }
+    }
+    g_cpuSample.prev_idle = idleNow;
+    g_cpuSample.prev_kernel = kernelNow;
+    g_cpuSample.prev_user = userNow;
+  }
+
+  // 2. Physical RAM usage via GlobalMemoryStatusEx
+  MEMORYSTATUSEX mem{};
+  mem.dwLength = sizeof(mem);
+  if (!::GlobalMemoryStatusEx(&mem)) {
+    setLastError("GlobalMemoryStatusEx failed");
+    return AINET_ERR_OS_FAILED;
+  }
+  constexpr double kBytesPerGb = 1024.0 * 1024.0 * 1024.0;
+  const double totalRam = static_cast<double>(mem.ullTotalPhys);
+  const double availRam = static_cast<double>(mem.ullAvailPhys);
+  const double usedRam = (totalRam >= availRam) ? (totalRam - availRam) : 0.0;
+  out_metrics->ram_total_gb = totalRam / kBytesPerGb;
+  out_metrics->ram_used_gb = usedRam / kBytesPerGb;
+
+  // 3. System drive disk usage via GetDiskFreeSpaceExW
+  wchar_t sysDrive[4] = L"C:\\";
+  wchar_t winDir[MAX_PATH]{};
+  const UINT winLen = ::GetWindowsDirectoryW(winDir, MAX_PATH);
+  if (winLen >= 3 && winDir[1] == L':' && (winDir[2] == L'\\' || winDir[2] == L'/')) {
+    sysDrive[0] = winDir[0];
+  }
+  ULARGE_INTEGER freeAvail{};
+  ULARGE_INTEGER totalDisk{};
+  ULARGE_INTEGER totalFree{};
+  if (!::GetDiskFreeSpaceExW(sysDrive, &freeAvail, &totalDisk, &totalFree)) {
+    setLastError("GetDiskFreeSpaceExW failed");
+    return AINET_ERR_OS_FAILED;
+  }
+  if (totalDisk.QuadPart > 0) {
+    const double totalD = static_cast<double>(totalDisk.QuadPart);
+    const double freeD = static_cast<double>(totalFree.QuadPart);
+    const double usedD = (totalD >= freeD) ? (totalD - freeD) : 0.0;
+    out_metrics->disk_percent = std::clamp((usedD / totalD) * 100.0, 0.0, 100.0);
+  }
+
+  return AINET_OK;
+}
+
+AINET_API int32_t AINET_CALL ainet_lock_workstation(void) {
+  if (!::LockWorkStation()) {
+    setLastError("LockWorkStation failed");
     return AINET_ERR_OS_FAILED;
   }
   return AINET_OK;
