@@ -1,0 +1,519 @@
+/// Per-client stream profile, closed-loop congestion control, and multi-client ABR.
+/// Ported from `agent/stream_abr.py` using `ainet_core` protocol types.
+library;
+
+import 'package:ainet_core/protocol.dart';
+
+const List<int> kQualityLadder = <int>[88, 74, 60, 45];
+const List<double> kScaleLadder = <double>[1.0, 0.85, 0.70, 0.55];
+
+class ClientStreamProfile {
+  ClientStreamProfile({
+    required this.clientId,
+    this.targetWidth = 1920,
+    this.targetHeight = 1080,
+    this.targetQuality = 80,
+    this.targetFps = 60,
+  });
+
+  final String clientId;
+  int targetWidth;
+  int targetHeight;
+  int targetQuality;
+  int targetFps;
+  bool streamEnabled = true;
+  bool isSnapshotOnly = false;
+  bool ackCapable = false;
+  int capV = 1;
+  bool frameEnvelope = false;
+  bool dirtyRects = false;
+  List<String> codecs = <String>['jpeg'];
+  String chroma = 'auto';
+  String qualityMode = 'balanced';
+  int? preferredMonitor;
+
+  void applyCaps(NormalizedClientCaps caps) {
+    if (caps.frameAck != null) {
+      ackCapable = caps.frameAck!;
+    }
+    if (caps.streamEnabled != null) {
+      streamEnabled = caps.streamEnabled!;
+      if (streamEnabled) {
+        isSnapshotOnly = false;
+      }
+    }
+
+    if (caps.snapshot && !streamEnabled) {
+      isSnapshotOnly = true;
+      return;
+    }
+
+    capV = caps.capV;
+    frameEnvelope = caps.frameEnvelope;
+    dirtyRects = caps.dirtyRects;
+    codecs = List<String>.from(caps.codecs);
+    chroma = caps.chroma;
+    qualityMode = caps.qualityMode;
+
+    if (caps.width != null && caps.height != null) {
+      targetWidth = caps.width!.clamp(kMinViewportWidth, kMaxViewportWidth);
+      targetHeight = caps.height!.clamp(kMinViewportHeight, kMaxViewportHeight);
+    } else {
+      if (caps.maxWidth != null) {
+        final int clamped =
+            caps.maxWidth!.clamp(kMinViewportWidth, kMaxViewportWidth);
+        if (clamped < targetWidth) targetWidth = clamped;
+      }
+      if (caps.maxHeight != null) {
+        final int clamped =
+            caps.maxHeight!.clamp(kMinViewportHeight, kMaxViewportHeight);
+        if (clamped < targetHeight) targetHeight = clamped;
+      }
+    }
+
+    if (caps.quality != null) {
+      targetQuality = caps.quality!.clamp(kMinStreamQuality, kMaxStreamQuality);
+    }
+    if (caps.fps != null) {
+      targetFps = caps.fps!.clamp(kMinStreamFps, kMaxStreamFps);
+    }
+    if (caps.monitor != null) {
+      preferredMonitor = caps.monitor;
+    }
+  }
+}
+
+class EffectiveStreamTarget {
+  const EffectiveStreamTarget({
+    required this.width,
+    required this.height,
+    required this.quality,
+    required this.fps,
+    required this.chroma444,
+    required this.codecId,
+    required this.useFrameEnvelope,
+    required this.useDirtyRects,
+    required this.activeClientCount,
+    required this.h264BitrateBps,
+  });
+
+  final int width;
+  final int height;
+  final int quality;
+  final int fps;
+  final bool chroma444;
+  final int codecId;
+  final bool useFrameEnvelope;
+  final bool useDirtyRects;
+  final int activeClientCount;
+  final int h264BitrateBps;
+}
+
+class ClientCongestionController {
+  ClientCongestionController({
+    int initialQuality = 80,
+    int initialFps = 60,
+  })  : _baseQuality = initialQuality.clamp(kMinStreamQuality, kMaxStreamQuality),
+        _baseFps = initialFps.clamp(kMinStreamFps, kMaxStreamFps),
+        _fpsCap = initialFps.clamp(kMinStreamFps, kMaxStreamFps);
+
+  double ewmaSendMs = 4.0;
+  double ewmaAckRttMs = 12.0;
+  double ewmaDecodeMs = 4.0;
+  int lastWriteBufferBytes = 0;
+  int lastQueueDepth = 0;
+
+  int lastSentSeq = 0;
+  int ackedSeqHwm = 0;
+  int unackedCount = 0;
+  final Map<int, double> _sentTsBySeq = <int, double>{};
+  double lastFrameSentTs = 0.0;
+
+  int _baseQuality;
+  int _baseFps;
+  int _qualityTierIdx = 0;
+  int _scaleIdx = 0;
+  int _fpsCap;
+  bool _allowChroma444 = true;
+
+  int _congestionStreak = 0;
+  int _healthyStreak = 0;
+  int _dropStreak = 0;
+  double _lastStepTs = 0.0;
+  int totalDrops = 0;
+
+  static double _nowSec() => DateTime.now().microsecondsSinceEpoch / 1e6;
+
+  void setRequestedTargets(int quality, int fps) {
+    _baseQuality = quality.clamp(kMinStreamQuality, kMaxStreamQuality);
+    _baseFps = fps.clamp(kMinStreamFps, kMaxStreamFps);
+    if (_congestionStreak == 0) {
+      _fpsCap = _baseFps;
+    }
+  }
+
+  int get effectiveQuality => _qualityTierIdx == 0
+      ? _baseQuality
+      : (_baseQuality < kQualityLadder[_qualityTierIdx]
+          ? _baseQuality
+          : kQualityLadder[_qualityTierIdx]);
+
+  double get effectiveScale => kScaleLadder[_scaleIdx];
+
+  int get effectiveFps =>
+      (_baseFps < _fpsCap ? _baseFps : _fpsCap).clamp(kMinStreamFps, kMaxStreamFps);
+
+  bool get allowChroma444 => _allowChroma444;
+
+  int creditWindow([int? targetFps]) {
+    final int fps = targetFps ?? effectiveFps;
+    if (_congestionStreak >= 2 || ewmaAckRttMs > 55.0 || lastQueueDepth >= 3) {
+      return 2;
+    }
+    if (fps >= 45 && ewmaAckRttMs <= 28.0 && ewmaDecodeMs <= 16.0) {
+      return 4;
+    }
+    if (fps >= 25 && ewmaAckRttMs <= 45.0) {
+      return 3;
+    }
+    return 2;
+  }
+
+  bool canSendFrame({double? nowSec, double stallTimeoutSec = 0.35}) {
+    final double now = nowSec ?? _nowSec();
+    if (unackedCount < creditWindow()) return true;
+    if ((now - lastFrameSentTs) >= stallTimeoutSec) {
+      unackedCount = 0;
+      return true;
+    }
+    return false;
+  }
+
+  void onFrameDispatched(
+    int seq, {
+    double sendDtMs = 0.0,
+    int writeBufferBytes = 0,
+    double? nowSec,
+  }) {
+    final double now = nowSec ?? _nowSec();
+    if (seq > lastSentSeq) lastSentSeq = seq;
+    _sentTsBySeq[seq] = now;
+    if (_sentTsBySeq.length > 32) {
+      final int oldest = _sentTsBySeq.keys.reduce((int a, int b) => a < b ? a : b);
+      _sentTsBySeq.remove(oldest);
+    }
+    lastFrameSentTs = now;
+    unackedCount++;
+    lastWriteBufferBytes = writeBufferBytes < 0 ? 0 : writeBufferBytes;
+    if (sendDtMs > 0.0) {
+      ewmaSendMs = 0.75 * ewmaSendMs + 0.25 * sendDtMs;
+    }
+    _evaluateHealth(now);
+  }
+
+  void onFrameDropped({String reason = 'backpressure', double? nowSec}) {
+    final double now = nowSec ?? _nowSec();
+    totalDrops++;
+    _dropStreak++;
+    _healthyStreak = 0;
+    _congestionStreak++;
+    if (reason == 'timeout' && unackedCount > 0) {
+      unackedCount--;
+    }
+    _maybeStepDown(now, severe: reason == 'timeout' || _dropStreak >= 3);
+  }
+
+  bool onFrameAck(FrameAckV2 ack, {double? nowSec}) {
+    final double now = nowSec ?? _nowSec();
+    final int prevUnacked = unackedCount;
+    if (ack.ackSeq > ackedSeqHwm) {
+      ackedSeqHwm = ack.ackSeq;
+      final int outstandingNewer =
+          _sentTsBySeq.keys.where((int s) => s > ack.ackSeq).length;
+      final double? sentTs = _sentTsBySeq[ack.ackSeq];
+      _sentTsBySeq.removeWhere((int k, double _) => k <= ack.ackSeq);
+      if (sentTs != null) {
+        final double rttMs = ((now - sentTs) * 1000.0).clamp(0.2, 5000.0);
+        ewmaAckRttMs = 0.70 * ewmaAckRttMs + 0.30 * rttMs;
+      }
+      final int dec = prevUnacked > 0 ? prevUnacked - 1 : 0;
+      unackedCount = dec < outstandingNewer ? dec : outstandingNewer;
+    } else {
+      unackedCount = prevUnacked > 0 ? prevUnacked - 1 : 0;
+    }
+
+    if (ack.isV2) {
+      if (ack.decodeTimeUs > 0) {
+        ewmaDecodeMs = 0.75 * ewmaDecodeMs + 0.25 * (ack.decodeTimeUs / 1000.0);
+      }
+      lastQueueDepth = ack.queueDepth;
+      if (ack.droppedDelta > 0) {
+        _dropStreak += ack.droppedDelta;
+        _healthyStreak = 0;
+        _congestionStreak++;
+      } else {
+        _dropStreak = 0;
+      }
+    }
+
+    _evaluateHealth(now);
+    return prevUnacked >= creditWindow() || unackedCount == 0;
+  }
+
+  void _evaluateHealth(double now) {
+    final double frameBudgetMs =
+        1000.0 / (effectiveFps < kMinStreamFps ? kMinStreamFps : effectiveFps);
+    final bool congested =
+        ewmaAckRttMs > (frameBudgetMs * 2.5 > 65.0 ? frameBudgetMs * 2.5 : 65.0) ||
+            ewmaSendMs > (frameBudgetMs * 1.1 > 25.0 ? frameBudgetMs * 1.1 : 25.0) ||
+            lastWriteBufferBytes > 524288 ||
+            lastQueueDepth >= 3;
+    final bool healthy = ewmaAckRttMs < 35.0 &&
+        ewmaSendMs < (frameBudgetMs * 0.65 > 12.0 ? frameBudgetMs * 0.65 : 12.0) &&
+        lastWriteBufferBytes < 131072 &&
+        lastQueueDepth <= 1 &&
+        _dropStreak == 0;
+
+    if (congested) {
+      _congestionStreak++;
+      _healthyStreak = 0;
+      if (_congestionStreak >= 3) {
+        _maybeStepDown(now, severe: false);
+      }
+    } else if (healthy) {
+      _healthyStreak++;
+      if (_congestionStreak > 0) _congestionStreak--;
+      if (_healthyStreak >= 12) {
+        _maybeStepUp(now);
+      }
+    }
+  }
+
+  void _maybeStepDown(double now, {required bool severe}) {
+    final double minInterval = severe ? 0.25 : 0.60;
+    if ((now - _lastStepTs) < minInterval) return;
+    _lastStepTs = now;
+    _congestionStreak = 0;
+
+    if (_allowChroma444) {
+      _allowChroma444 = false;
+      return;
+    }
+    if (_qualityTierIdx < kQualityLadder.length - 1) {
+      _qualityTierIdx++;
+      return;
+    }
+    if (_fpsCap > 30) {
+      _fpsCap = (_fpsCap ~/ 2) < 30 ? 30 : (_fpsCap ~/ 2);
+      return;
+    }
+    if (_fpsCap > 15) {
+      _fpsCap = 15;
+      return;
+    }
+    if (_scaleIdx < kScaleLadder.length - 1) {
+      _scaleIdx++;
+    }
+  }
+
+  void _maybeStepUp(double now) {
+    if ((now - _lastStepTs) < 2.0) return;
+    _lastStepTs = now;
+    _healthyStreak = 0;
+
+    if (_scaleIdx > 0) {
+      _scaleIdx--;
+      return;
+    }
+    if (_fpsCap < _baseFps) {
+      final int next = _fpsCap + 15;
+      _fpsCap = next > _baseFps ? _baseFps : next;
+      return;
+    }
+    if (_qualityTierIdx > 0) {
+      _qualityTierIdx--;
+      return;
+    }
+    if (!_allowChroma444) {
+      _allowChroma444 = true;
+    }
+  }
+}
+
+class StreamAbrManager {
+  StreamAbrManager({
+    int defaultWidth = 1920,
+    int defaultHeight = 1080,
+    int defaultQuality = 80,
+    int defaultFps = 60,
+  })  : defaultWidth = defaultWidth.clamp(kMinViewportWidth, kMaxViewportWidth),
+        defaultHeight =
+            defaultHeight.clamp(kMinViewportHeight, kMaxViewportHeight),
+        defaultQuality =
+            defaultQuality.clamp(kMinStreamQuality, kMaxStreamQuality),
+        defaultFps = defaultFps.clamp(kMinStreamFps, kMaxStreamFps);
+
+  int defaultWidth;
+  int defaultHeight;
+  int defaultQuality;
+  int defaultFps;
+
+  final Map<String, ClientStreamProfile> _profiles =
+      <String, ClientStreamProfile>{};
+  final Map<String, ClientCongestionController> _controllers =
+      <String, ClientCongestionController>{};
+
+  ClientStreamProfile registerClient(String clientId) {
+    return _profiles.putIfAbsent(clientId, () {
+      _controllers[clientId] = ClientCongestionController(
+        initialQuality: defaultQuality,
+        initialFps: defaultFps,
+      );
+      return ClientStreamProfile(
+        clientId: clientId,
+        targetWidth: defaultWidth,
+        targetHeight: defaultHeight,
+        targetQuality: defaultQuality,
+        targetFps: defaultFps,
+      );
+    });
+  }
+
+  void removeClient(String clientId) {
+    _profiles.remove(clientId);
+    _controllers.remove(clientId);
+  }
+
+  ClientStreamProfile getProfile(String clientId) => registerClient(clientId);
+
+  ClientCongestionController getController(String clientId) {
+    registerClient(clientId);
+    return _controllers[clientId]!;
+  }
+
+  ClientStreamProfile applyViewportCaps(
+    String clientId,
+    NormalizedClientCaps caps,
+  ) {
+    final ClientStreamProfile profile = registerClient(clientId);
+    profile.applyCaps(caps);
+    if (!(caps.snapshot && !profile.streamEnabled)) {
+      _controllers[clientId]!
+          .setRequestedTargets(profile.targetQuality, profile.targetFps);
+    }
+    return profile;
+  }
+
+  EffectiveStreamTarget computeEffectiveTarget(
+    Iterable<String> readyClientIds, {
+    bool h264Available = false,
+    bool hevcAvailable = false,
+    bool isSettling = false,
+  }) {
+    final List<ClientStreamProfile> live = <ClientStreamProfile>[];
+    for (final String cid in readyClientIds) {
+      final ClientStreamProfile p = registerClient(cid);
+      if (p.streamEnabled && !p.isSnapshotOnly) {
+        live.add(p);
+      }
+    }
+    if (live.isEmpty) {
+      return EffectiveStreamTarget(
+        width: defaultWidth,
+        height: defaultHeight,
+        quality: defaultQuality,
+        fps: defaultFps,
+        chroma444: true,
+        codecId: FrameCodec.jpeg,
+        useFrameEnvelope: false,
+        useDirtyRects: false,
+        activeClientCount: 0,
+        h264BitrateBps: 8000000,
+      );
+    }
+
+    int reqW = live.first.targetWidth;
+    int reqH = live.first.targetHeight;
+    int reqFps = live.first.targetFps;
+    for (final ClientStreamProfile p in live.skip(1)) {
+      if (p.targetWidth > reqW) reqW = p.targetWidth;
+      if (p.targetHeight > reqH) reqH = p.targetHeight;
+      if (p.targetFps > reqFps) reqFps = p.targetFps;
+    }
+
+    final List<double> scales =
+        live.map((ClientStreamProfile p) => _controllers[p.clientId]!.effectiveScale).toList();
+    final double effScale = scales.length == 1
+        ? scales.first
+        : scales.reduce((double a, double b) => a > b ? a : b);
+    final int effW = ((reqW * effScale).round() & ~1)
+        .clamp(kMinViewportWidth, kMaxViewportWidth);
+    final int effH = ((reqH * effScale).round() & ~1)
+        .clamp(kMinViewportHeight, kMaxViewportHeight);
+
+    final List<int> qs =
+        live.map((ClientStreamProfile p) => _controllers[p.clientId]!.effectiveQuality).toList();
+    final int effQ =
+        qs.length == 1 ? qs.first : qs.reduce((int a, int b) => a > b ? a : b);
+
+    final List<int> fpsList =
+        live.map((ClientStreamProfile p) => _controllers[p.clientId]!.effectiveFps).toList();
+    final int maxCtrlFps = fpsList.reduce((int a, int b) => a > b ? a : b);
+    final int effFps = reqFps < maxCtrlFps ? reqFps : maxCtrlFps;
+
+    final bool useEnvelope = live.every((ClientStreamProfile p) => p.frameEnvelope);
+    final bool useDirtyRects =
+        useEnvelope && live.every((ClientStreamProfile p) => p.dirtyRects);
+
+    final bool abrAllows444 =
+        live.every((ClientStreamProfile p) => _controllers[p.clientId]!.allowChroma444);
+    final bool anyForced420 =
+        live.any((ClientStreamProfile p) => p.chroma == '420');
+    final bool anySharp = live.any(
+        (ClientStreamProfile p) => p.chroma == '444' || p.qualityMode == 'sharp');
+    final bool chroma444 = anyForced420
+        ? false
+        : anySharp
+            ? (abrAllows444 || isSettling)
+            : (abrAllows444 && (isSettling || effQ >= 78));
+
+    int codecId = FrameCodec.jpeg;
+    if (useEnvelope) {
+      Set<String> common = live.first.codecs.toSet();
+      for (final ClientStreamProfile p in live.skip(1)) {
+        common = common.intersection(p.codecs.toSet());
+      }
+      final bool allowVideo = !live.any(
+          (ClientStreamProfile p) => p.qualityMode == 'sharp' && p.chroma == '444');
+      if (hevcAvailable && common.contains('hevc') && allowVideo && !isSettling) {
+        codecId = FrameCodec.hevcAnnexB;
+      } else if (h264Available &&
+          common.contains('h264') &&
+          allowVideo &&
+          !isSettling) {
+        codecId = FrameCodec.h264AnnexB;
+      } else if (common.contains('jpeg')) {
+        codecId = FrameCodec.jpeg;
+      } else if (common.isNotEmpty) {
+        codecId = FrameCodec.idOf(common.first) ?? FrameCodec.jpeg;
+      }
+    }
+
+    final int pixels = effW * effH;
+    final int baseBps =
+        ((pixels * effFps * 0.12) * (effQ / 80.0)).round().clamp(2500000, 35000000);
+
+    return EffectiveStreamTarget(
+      width: effW,
+      height: effH,
+      quality: effQ,
+      fps: effFps,
+      chroma444: chroma444,
+      codecId: codecId,
+      useFrameEnvelope: useEnvelope,
+      useDirtyRects: useDirtyRects,
+      activeClientCount: live.length,
+      h264BitrateBps: baseBps,
+    );
+  }
+}
