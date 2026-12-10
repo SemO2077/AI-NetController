@@ -33,7 +33,7 @@
     "test": "tsx apps/web/src/tests/verifyPillars.ts && tsx apps/web/src/tests/stressTest.ts && tsx apps/web/src/tests/verifyCryptoAndSecurity.ts && tsx apps/web/src/tests/verifyAiCompanion.ts && tsx apps/web/src/tests/verifyStreamingPipeline.ts"
   },
   "dependencies": {
-    "lucide-react": "^1.73.0",
+    "lucide-react": "^1.88.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
