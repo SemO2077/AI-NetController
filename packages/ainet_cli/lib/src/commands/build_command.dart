@@ -778,6 +778,9 @@ Future<void> buildAndroidApks({
           .trim()
           .toLowerCase();
 
+  // Omit --no-pub on the first release build so Flutter runs
+  // regeneratePlatformSpecificTooling(releaseMode: true) and strips dev-only
+  // plugins (e.g. integration_test) from GeneratedPluginRegistrant.java.
   final List<List<String>> buildCommands = fastArm64Only
       ? <List<String>>[
           <String>[
@@ -787,7 +790,6 @@ Future<void> buildAndroidApks({
             '--split-per-abi',
             '--target-platform',
             'android-arm64',
-            if (!needPubGet) '--no-pub',
           ],
         ]
       : <List<String>>[
@@ -796,7 +798,6 @@ Future<void> buildAndroidApks({
             'apk',
             '--release',
             '--split-per-abi',
-            if (!needPubGet) '--no-pub',
           ],
           <String>['build', 'apk', '--release', '--no-pub'],
         ];
