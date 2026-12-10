@@ -20,47 +20,61 @@ typedef FrameDecodedAckCallback = void Function(
   int droppedDelta,
 );
 
-/// ============================================================================
-/// DOUBLE-BUFFERED REUSABLE FRAME RING BUFFER (LAZY ZERO-HEAP STEADY STATE)
-/// ============================================================================
-class _DoubleFrameRingBuffer {
-  Uint8List? _slotA;
-  Uint8List? _slotB;
-  int _activeSlot = 0;
+/// Native display bridge for dynamic 120Hz refresh rate & `FLAG_KEEP_SCREEN_ON`.
+///
+/// Replaces `wakelock_plus` with 5 lines of native `WindowManager.LayoutParams`
+/// flags in `ThermalDisplayBridge.kt` and keeps 120Hz active only while
+/// streaming or scrolling.
+class NativeDisplayBridge {
+  static const MethodChannel _channel = MethodChannel(
+    'com.cst.autonomouslan/display',
+  );
 
-  static int _nextCapacity(int needed) {
-    int cap = 65536;
-    while (cap < needed && cap < _maxFrameBytes) {
-      cap <<= 1;
+  static int _screenAwakeRefs = 0;
+  static int _highRefreshRefs = 0;
+
+  static Future<void> acquireScreenAwake() async {
+    _screenAwakeRefs++;
+    if (_screenAwakeRefs == 1 && Platform.isAndroid) {
+      try {
+        await _channel.invokeMethod<bool>('setScreenAwake', {'enabled': true});
+      } catch (_) {}
     }
-    return cap > _maxFrameBytes ? _maxFrameBytes : cap;
   }
 
-  /// Copies incoming bytes into the alternating slot without steady-state allocations.
-  Uint8List copy(Uint8List incomingBytes) {
-    if (incomingBytes.length > _maxFrameBytes) {
-      throw ArgumentError(
-          'Incoming frame exceeds maximum size ($_maxFrameBytes bytes)');
+  static Future<void> releaseScreenAwake() async {
+    if (_screenAwakeRefs <= 0) return;
+    _screenAwakeRefs--;
+    if (_screenAwakeRefs == 0 && Platform.isAndroid) {
+      try {
+        await _channel.invokeMethod<bool>('setScreenAwake', {'enabled': false});
+      } catch (_) {}
     }
-
-    Uint8List? target = (_activeSlot == 0) ? _slotA : _slotB;
-    if (target == null || target.length < incomingBytes.length) {
-      target = Uint8List(_nextCapacity(incomingBytes.length));
-      if (_activeSlot == 0) {
-        _slotA = target;
-      } else {
-        _slotB = target;
-      }
-    }
-    _activeSlot = 1 - _activeSlot;
-
-    target.setRange(0, incomingBytes.length, incomingBytes);
-    return Uint8List.sublistView(target, 0, incomingBytes.length);
   }
 
-  void dispose() {
-    _slotA = null;
-    _slotB = null;
+  static Future<void> acquireHighRefreshRate() async {
+    _highRefreshRefs++;
+    if (_highRefreshRefs == 1 && Platform.isAndroid) {
+      try {
+        await _channel.invokeMethod<bool>(
+          'setHighRefreshRate',
+          {'enabled': true},
+        );
+      } catch (_) {}
+    }
+  }
+
+  static Future<void> releaseHighRefreshRate() async {
+    if (_highRefreshRefs <= 0) return;
+    _highRefreshRefs--;
+    if (_highRefreshRefs == 0 && Platform.isAndroid) {
+      try {
+        await _channel.invokeMethod<bool>(
+          'setHighRefreshRate',
+          {'enabled': false},
+        );
+      } catch (_) {}
+    }
   }
 }
 
@@ -69,8 +83,8 @@ class _DoubleFrameRingBuffer {
 /// ============================================================================
 /// Features:
 /// - Vsync Presentation Latch (`SchedulerBinding.scheduleFrameCallback`)
-/// - `ui.ImmutableBuffer.fromUint8List` + `ui.instantiateImageCodecFromBuffer`
-/// - Protocol v2 Full-Frame (JPEG/WebP) + Dirty-Rect GPU Tile Compositor
+/// - Zero-copy `ui.ImmutableBuffer.fromUint8List` directly over `sublistView`
+/// - Parallel dirty-rect tile decoding via `Future.wait` + GPU Tile Compositor
 /// - Sharp Text Rendering (`FilterQuality.medium` default, `high` when zoomed)
 /// - Exact `seq` & `decodeTimeUs` callback before vsync paint for `OP_FRAME_ACK`
 class ZeroGcVideoRenderer extends StatefulWidget {
@@ -116,7 +130,6 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
   static const int _maxPendingDirtyFrames = 4;
   static const Duration _resyncCooldown = Duration(milliseconds: 1500);
 
-  final _DoubleFrameRingBuffer _ringBuffer = _DoubleFrameRingBuffer();
   final ValueNotifier<ui.Image?> _activeImageNotifier =
       ValueNotifier<ui.Image?>(null);
   final ListQueue<DecryptedVideoFrame> _pendingQueue =
@@ -256,6 +269,9 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
     }
   }
 
+  /// Decodes a still JPEG/WebP frame directly from [bytes] (including Protocol
+  /// v2 `Uint8List.sublistView` slices) without an intermediate ring-buffer copy,
+  /// because `ui.ImmutableBuffer.fromUint8List` copies exact slice bounds natively.
   Future<ui.Image?> _decodeStillImage(Uint8List bytes, int codecId) async {
     if (bytes.length < 4 || bytes.length > _maxFrameBytes) {
       return null;
@@ -267,16 +283,11 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
       return null;
     }
 
-    final bool isUnsharedSlice = bytes.offsetInBytes == 0 &&
-        bytes.lengthInBytes == bytes.buffer.lengthInBytes;
-    final Uint8List frameSlice =
-        isUnsharedSlice ? bytes : _ringBuffer.copy(bytes);
-
     ui.ImmutableBuffer? buffer;
     ui.ImageDescriptor? descriptor;
     ui.Codec? codec;
     try {
-      buffer = await ui.ImmutableBuffer.fromUint8List(frameSlice);
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       descriptor = await ui.ImageDescriptor.encoded(buffer);
       codec = await descriptor.instantiateCodec();
       final ui.FrameInfo frameInfo = await codec.getNextFrame();
@@ -300,18 +311,19 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
       return null;
     }
 
-    final List<({DirtyRectTile tile, ui.Image image})> decodedTiles =
-        <({DirtyRectTile tile, ui.Image image})>[];
+    final List<ui.Image?> decodedImages = await Future.wait<ui.Image?>(
+      tiles.map((tile) => _decodeStillImage(tile.data, env.codecId)),
+    );
     ui.Picture? picture;
     try {
-      for (final tile in tiles) {
-        final ui.Image? tileImg = await _decodeStillImage(tile.data, env.codecId);
-        if (tileImg == null || _isDisposed || !mounted) {
-          tileImg?.dispose();
+      if (_isDisposed || !mounted) {
+        return null;
+      }
+      for (final img in decodedImages) {
+        if (img == null) {
           _requestKeyframeResync();
           return null;
         }
-        decodedTiles.add((tile: tile, image: tileImg));
       }
 
       final ui.PictureRecorder recorder = ui.PictureRecorder();
@@ -321,9 +333,9 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
       );
       final Paint copyPaint = Paint()..filterQuality = FilterQuality.none;
       canvas.drawImage(base, Offset.zero, copyPaint);
-      for (final item in decodedTiles) {
-        final tile = item.tile;
-        final img = item.image;
+      for (int i = 0; i < tiles.length; i++) {
+        final tile = tiles[i];
+        final img = decodedImages[i]!;
         if (img.width == tile.width && img.height == tile.height) {
           canvas.drawImage(
             img,
@@ -348,8 +360,8 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
       return await picture.toImage(env.width, env.height);
     } finally {
       picture?.dispose();
-      for (final item in decodedTiles) {
-        item.image.dispose();
+      for (final img in decodedImages) {
+        img?.dispose();
       }
     }
   }
@@ -539,7 +551,6 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
     _activeImageNotifier.value = null;
     currentImage?.dispose();
     _activeImageNotifier.dispose();
-    _ringBuffer.dispose();
     super.dispose();
   }
 
@@ -578,7 +589,7 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
   }
 }
 
-/// Result of feeding a single H.264 Annex-B access unit into [HardwareH264Decoder].
+/// Result of feeding a single H.264/HEVC Annex-B access unit into [HardwareH264Decoder].
 class H264FeedResult {
   final bool ok;
   final bool rendered;
@@ -599,7 +610,7 @@ class H264FeedResult {
   }
 }
 
-/// Hardware Android `MediaCodec` H.264 Annex-B decoder bound to a Flutter
+/// Hardware Android `MediaCodec` H.264/HEVC Annex-B decoder bound to a Flutter
 /// `TextureRegistry.SurfaceProducer` (`Texture(textureId: ...)`).
 ///
 /// Gracefully reports `isSupported() == false` on non-Android platforms or
@@ -611,6 +622,8 @@ class HardwareH264Decoder {
 
   static bool? _supportedCache;
   static Future<bool>? _probeFuture;
+  static bool? _hevcSupportedCache;
+  static Future<bool>? _hevcProbeFuture;
 
   static int _nextDecoderId = 1;
 
@@ -618,12 +631,14 @@ class HardwareH264Decoder {
   int? _textureId;
   int _width = 0;
   int _height = 0;
+  String _mime = 'video/avc';
   bool _disposed = false;
 
   int get decoderId => _decoderId;
   int? get textureId => _textureId;
   int get width => _width;
   int get height => _height;
+  String get mime => _mime;
 
   /// Probes once whether Android hardware/platform H.264 decoding is available.
   static Future<bool> isSupported() {
@@ -634,30 +649,52 @@ class HardwareH264Decoder {
       _supportedCache = false;
       return Future<bool>.value(false);
     }
-    return _probeFuture ??= _probeInternal();
+    return _probeFuture ??= _probeInternal('isSupported');
   }
 
-  static Future<bool> _probeInternal() async {
-    try {
-      final bool? res = await _channel.invokeMethod<bool>('isSupported');
-      _supportedCache = res == true;
-    } on MissingPluginException {
-      _supportedCache = false;
-    } catch (_) {
-      _supportedCache = false;
+  /// Probes once whether Android hardware HEVC (`video/hevc`) decoding is available.
+  static Future<bool> isHevcSupported() {
+    if (_hevcSupportedCache != null) {
+      return Future<bool>.value(_hevcSupportedCache!);
     }
-    return _supportedCache!;
+    if (!Platform.isAndroid) {
+      _hevcSupportedCache = false;
+      return Future<bool>.value(false);
+    }
+    return _hevcProbeFuture ??= _probeInternal('isHevcSupported', isHevc: true);
+  }
+
+  static Future<bool> _probeInternal(String method, {bool isHevc = false}) async {
+    bool result = false;
+    try {
+      final bool? res = await _channel.invokeMethod<bool>(method);
+      result = res == true;
+    } on MissingPluginException {
+      result = false;
+    } catch (_) {
+      result = false;
+    }
+    if (isHevc) {
+      _hevcSupportedCache = result;
+    } else {
+      _supportedCache = result;
+    }
+    return result;
   }
 
   Future<int?> createOrResize(
     int width,
     int height, {
     double fps = 60.0,
+    String mime = 'video/avc',
   }) async {
     if (_disposed || !Platform.isAndroid || width <= 0 || height <= 0) {
       return null;
     }
-    if (_textureId != null && _width == width && _height == height) {
+    if (_textureId != null &&
+        _width == width &&
+        _height == height &&
+        _mime == mime) {
       return _textureId;
     }
     try {
@@ -668,6 +705,7 @@ class HardwareH264Decoder {
           'width': width,
           'height': height,
           'fps': fps,
+          'mime': mime,
         },
       );
       if (_disposed) {
@@ -678,6 +716,7 @@ class HardwareH264Decoder {
       if (id != null) {
         _width = width;
         _height = height;
+        _mime = mime;
       }
       return id;
     } catch (_) {
@@ -691,6 +730,7 @@ class HardwareH264Decoder {
     required bool isKeyframe,
     int? width,
     int? height,
+    String mime = 'video/avc',
   }) async {
     if (_disposed || !Platform.isAndroid || bytes.isEmpty) {
       return const H264FeedResult(ok: false, rendered: false);
@@ -703,6 +743,7 @@ class HardwareH264Decoder {
           'bytes': bytes,
           'ptsUs': ptsUs,
           'isKeyframe': isKeyframe,
+          'mime': mime,
           if (width != null) 'width': width,
           if (height != null) 'height': height,
         },
@@ -714,6 +755,7 @@ class HardwareH264Decoder {
       if (res.ok && width != null && height != null) {
         _width = width;
         _height = height;
+        _mime = mime;
       }
       return res;
     } catch (_) {

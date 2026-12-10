@@ -13,7 +13,6 @@ dependencies:
   web_socket_channel: ^3.0.2
   flutter_riverpod: ^3.5.0
   hive_flutter: ^1.1.0
-  wakelock_plus: ^1.8.2
   crypto: ^3.0.6
   ainet_core:
     path: ../../packages/ainet_core

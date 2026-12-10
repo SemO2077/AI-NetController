@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 import 'package:ainet_core/wol.dart' as core_wol;
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:quick_actions/quick_actions.dart';
 import '../security/network_validators.dart';
 
@@ -13,46 +12,6 @@ export 'package:ainet_core/wol.dart' show WolDispatchResult;
 /// Capabilities:
 /// 1. RFC 826 Gratuitous ARP builder & 102-Byte IEEE 802.3 UDP Magic Packet (Ports 7 and 9)
 /// 2. Android Quick Settings & Launcher Shortcuts (quick_actions)
-/// 3. Native Android Home Widget Preferences Channel & 1-Tap WoL Background Entrypoint
-
-/// Background entry point for 1-tap Home Screen Widget interactions
-@pragma('vm:entry-point')
-Future<void> widgetBackgroundCallback(Uri? uri) async {
-  if (uri == null) return;
-  if (uri.host == 'wake_pc' || uri.path.contains('wake')) {
-    final String? mac = uri.queryParameters['mac']?.trim();
-    final String? ip = uri.queryParameters['ip']?.trim();
-    final String? routerIp = uri.queryParameters['router']?.trim();
-    if (mac == null ||
-        mac.isEmpty ||
-        ip == null ||
-        ip.isEmpty ||
-        NetworkValidators.parseMacBytes(mac) == null ||
-        !NetworkValidators.isValidIpv4(ip)) {
-      debugPrint('Wake widget aborted: missing or invalid target MAC/IP in widget URI');
-      return;
-    }
-
-    // Directly execute Gratuitous ARP + Magic Packet in background isolate
-    final int? parsedPort = int.tryParse(uri.queryParameters['port'] ?? '');
-    final int safePort =
-        (parsedPort != null && NetworkValidators.isValidPort(parsedPort))
-        ? parsedPort
-        : 9;
-    final String? customBroadcast = uri.queryParameters['broadcast']?.trim();
-    final int safeBurst =
-        (int.tryParse(uri.queryParameters['burst'] ?? '') ?? 1).clamp(1, 5);
-
-    await OsIntegrationsManager.instance.sendGratuitousArpAndWake(
-      targetMac: mac,
-      targetIp: ip,
-      routerIp: routerIp ?? '',
-      port: safePort,
-      customBroadcastIp: customBroadcast,
-      burstCount: safeBurst,
-    );
-  }
-}
 
 /// Re-exported from `package:ainet_core/wol.dart` ([core_wol.WolDispatchResult]).
 
@@ -60,35 +19,19 @@ class OsIntegrationsManager {
   static final OsIntegrationsManager instance = OsIntegrationsManager._internal();
   OsIntegrationsManager._internal();
 
-  static const MethodChannel _widgetChannel = MethodChannel(
-    'com.cst.autonomouslan/home_widget',
-  );
-
   final QuickActions _quickActions = const QuickActions();
   bool _isInitialized = false;
-
-  Future<void> _saveWidgetData(String id, Object? data) async {
-    try {
-      await _widgetChannel.invokeMethod<bool>('saveWidgetData', <String, Object?>{
-        'id': id,
-        'data': data,
-      });
-    } on MissingPluginException {
-      // Non-Android / unit test environment without platform channel registered
-    }
-  }
 
   /// Callback hook when launcher shortcut or QS tile is triggered
   Function(String actionType)? onQuickActionTriggered;
 
-  /// Initializes Quick Actions and Home Screen Widget listeners
+  /// Initializes Quick Actions listeners
   Future<void> initialize({Function(String actionType)? onAction}) async {
     if (onAction != null) {
       onQuickActionTriggered = onAction;
     }
     if (_isInitialized) return;
 
-    // 1. Setup Quick Actions (Launcher Shortcuts / App Icons)
     try {
       await _quickActions.initialize((String shortcutType) {
         if (kDebugMode) {
@@ -123,17 +66,6 @@ class OsIntegrationsManager {
       debugPrint('QuickActions init error: $e');
     }
 
-    // 2. Setup Home Screen Widget Native Channel
-    try {
-      await _widgetChannel.invokeMethod<bool>('setAppGroupId', <String, String>{
-        'groupId': 'group.com.cst.netcontroller',
-      });
-    } on MissingPluginException {
-      // No-op in headless/test hosts
-    } catch (e) {
-      debugPrint('HomeWidget init error: $e');
-    }
-
     _isInitialized = true;
   }
 
@@ -141,48 +73,6 @@ class OsIntegrationsManager {
   void clearQuickActionHandler(Function(String actionType) handler) {
     if (identical(onQuickActionTriggered, handler)) {
       onQuickActionTriggered = null;
-    }
-  }
-
-  /// Synchronizes current fleet status to the native Home Screen Widget preferences channel
-  Future<void> updateHomeScreenWidget({
-    required String hostName,
-    required String hostIp,
-    required String hostMac,
-    required bool isOnline,
-    required double cpuUsage,
-    required double ramUsage,
-  }) async {
-    try {
-      await _saveWidgetData('target_name', hostName);
-      await _saveWidgetData('target_ip', hostIp);
-      await _saveWidgetData('target_mac', hostMac);
-      await _saveWidgetData('is_online', isOnline);
-      await _saveWidgetData('status_text', isOnline ? 'ONLINE' : 'OFFLINE');
-      final double safeCpu = cpuUsage.isFinite ? cpuUsage.clamp(0.0, 100.0) : 0.0;
-      final double safeRam = ramUsage.isFinite ? ramUsage.clamp(0.0, 100.0) : 0.0;
-      await _saveWidgetData(
-        'metrics_text',
-        isOnline
-            ? 'CPU ${safeCpu.toStringAsFixed(0)}% • RAM ${safeRam.toStringAsFixed(0)}%'
-            : 'Ready for WoL',
-      );
-      await _saveWidgetData(
-        'last_updated',
-        '${DateTime.now().hour.toString().padLeft(2, '0')}:${DateTime.now().minute.toString().padLeft(2, '0')}',
-      );
-
-      try {
-        await _widgetChannel.invokeMethod<bool>('updateWidget', <String, String>{
-          'name': 'CstStatusWidgetProvider',
-          'androidName': 'CstStatusWidgetProvider',
-          'iOSName': 'CstStatusWidget',
-        });
-      } on MissingPluginException {
-        // No-op in headless/test hosts
-      }
-    } catch (e) {
-      debugPrint('HomeWidget sync error: $e');
     }
   }
 

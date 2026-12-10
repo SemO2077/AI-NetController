@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
+import 'dart:isolate';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -35,28 +37,63 @@ class _AiCompanionTabState extends ConsumerState<AiCompanionTab> {
   bool _showTargetPicker = false;
   final Map<String, Set<String>> _planChecks = <String, Set<String>>{};
   final Map<String, bool> _rememberChoice = <String, bool>{};
-  final Map<String, Uint8List?> _decodedVisionCache = <String, Uint8List?>{};
+  static const int _maxDecodedCacheEntries = 16;
+  final LinkedHashMap<String, Uint8List?> _decodedVisionCache =
+      LinkedHashMap<String, Uint8List?>();
+  final Set<String> _decodingVisionKeys = <String>{};
+  bool _isDisposed = false;
 
-  Uint8List? _decodeVisionCached(String rawBase64) {
+  void _evictCachedImage(Uint8List? bytes) {
+    if (bytes == null || bytes.isEmpty) return;
+    try {
+      PaintingBinding.instance.imageCache.evict(MemoryImage(bytes));
+    } catch (_) {}
+  }
+
+  Uint8List? _getOrScheduleVisionDecode(String rawBase64) {
     if (_decodedVisionCache.containsKey(rawBase64)) {
-      return _decodedVisionCache[rawBase64];
+      final hit = _decodedVisionCache.remove(rawBase64);
+      _decodedVisionCache[rawBase64] = hit;
+      return hit;
     }
-    if (_decodedVisionCache.length >= 24) {
-      _decodedVisionCache.remove(_decodedVisionCache.keys.first);
+    if (!_decodingVisionKeys.contains(rawBase64)) {
+      _decodingVisionKeys.add(rawBase64);
+      unawaited(_decodeVisionAsync(rawBase64));
     }
+    return null;
+  }
+
+  Future<void> _decodeVisionAsync(String rawBase64) async {
     Uint8List? decoded;
     try {
-      decoded = base64Decode(rawBase64);
+      if (rawBase64.length > 16384) {
+        decoded = await Isolate.run(() => base64Decode(rawBase64));
+      } else {
+        await Future<void>.delayed(Duration.zero);
+        decoded = base64Decode(rawBase64);
+      }
     } catch (_) {
       decoded = null;
     }
+    _decodingVisionKeys.remove(rawBase64);
+    if (_isDisposed || !mounted) return;
+    if (_decodedVisionCache.length >= _maxDecodedCacheEntries) {
+      final oldestKey = _decodedVisionCache.keys.first;
+      final oldestBytes = _decodedVisionCache.remove(oldestKey);
+      _evictCachedImage(oldestBytes);
+    }
     _decodedVisionCache[rawBase64] = decoded;
-    return decoded;
+    setState(() {});
   }
 
   @override
   void dispose() {
+    _isDisposed = true;
+    for (final bytes in _decodedVisionCache.values) {
+      _evictCachedImage(bytes);
+    }
     _decodedVisionCache.clear();
+    _decodingVisionKeys.clear();
     _inputCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
@@ -662,7 +699,8 @@ class _AiCompanionTabState extends ConsumerState<AiCompanionTab> {
                   separatorBuilder: (_, _) => const SizedBox(width: 8),
                   itemBuilder: (_, i) {
                     final img = msg.images[i];
-                    final Uint8List? imgBytes = _decodeVisionCached(img.base64);
+                    final Uint8List? imgBytes =
+                        _getOrScheduleVisionDecode(img.base64);
                     return ClipRRect(
                       borderRadius: BorderRadius.circular(12),
                       child: Stack(
@@ -672,6 +710,7 @@ class _AiCompanionTabState extends ConsumerState<AiCompanionTab> {
                               imgBytes,
                               width: 150,
                               height: 92,
+                              cacheWidth: 320,
                               fit: BoxFit.cover,
                               gaplessPlayback: true,
                               errorBuilder: (_, _, _) => const SizedBox(
@@ -679,6 +718,18 @@ class _AiCompanionTabState extends ConsumerState<AiCompanionTab> {
                                 height: 92,
                                 child: Center(
                                   child: Icon(Icons.broken_image_outlined, size: 22),
+                                ),
+                              ),
+                            )
+                          else if (_decodingVisionKeys.contains(img.base64))
+                            const SizedBox(
+                              width: 150,
+                              height: 92,
+                              child: Center(
+                                child: SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
                                 ),
                               ),
                             )

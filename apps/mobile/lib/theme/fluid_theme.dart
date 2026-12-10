@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../services/thermal_governor.dart';
 
 // =====================================================================
 // APPLE LIQUID GLASS DUAL-POLARITY & HERO ACCENT TOKENS
@@ -176,6 +177,9 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
   final Color textTertiary;
   final Color terminalBackground;
   final Color terminalText;
+  final double thermalBlurScale;
+  final double thermalShadowScale;
+  final bool thermalForceFlatAcrylic;
 
   const CyberPalette({
     this.themeMode = AppThemeMode.daylight,
@@ -195,7 +199,40 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
     required this.textTertiary,
     this.terminalBackground = const Color(0xB8FFFFFF),
     this.terminalText = const Color(0xFF141530),
+    this.thermalBlurScale = 1.0,
+    this.thermalShadowScale = 1.0,
+    this.thermalForceFlatAcrylic = false,
   });
+
+  double get effectiveBlurSigma {
+    if (thermalForceFlatAcrylic || glass.blurSigma <= 0.0) return 0.0;
+    return (glass.blurSigma * thermalBlurScale).clamp(0.0, glass.blurSigma);
+  }
+
+  /// Derives a thermally-adjusted palette that degrades blur and elevation
+  /// shadows automatically under thermal pressure or low battery.
+  CyberPalette withThermalConfig(ThermalConfig config) {
+    final double blurScale;
+    final double shadowScale;
+    if (config.forceFlatAcrylic || config.blurSigma <= 0.0) {
+      blurScale = 0.0;
+      shadowScale = config.targetFps <= 15 ? 0.0 : 0.3;
+    } else if (config.blurSigma <= 8.0) {
+      blurScale = (config.blurSigma / 24.0).clamp(0.0, 1.0);
+      shadowScale = 0.55;
+    } else if (config.blurSigma <= 16.0) {
+      blurScale = 0.8;
+      shadowScale = 0.85;
+    } else {
+      blurScale = 1.0;
+      shadowScale = 1.0;
+    }
+    return copyWith(
+      thermalBlurScale: blurScale,
+      thermalShadowScale: shadowScale,
+      thermalForceFlatAcrylic: config.forceFlatAcrylic,
+    );
+  }
 
   bool get isDaylight => themeMode == AppThemeMode.daylight;
   Brightness get brightness => isDaylight ? Brightness.light : Brightness.dark;
@@ -382,35 +419,43 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
     bool isSelected = false,
     Color? glowColor,
   }) {
+    if (thermalShadowScale <= 0.0) {
+      return const <BoxShadow>[];
+    }
     final glow = glowColor ?? primary;
+    final s = thermalShadowScale.clamp(0.0, 1.0);
     if (isDaylight) {
+      final primaryShadow = BoxShadow(
+        color: const Color(0xFF4C3E94)
+            .withValues(alpha: (isSelected ? 0.16 : 0.10) * s),
+        blurRadius: (isSelected ? 26 : 18) * s,
+        spreadRadius: isSelected ? 1 : -2,
+        offset: Offset(0, 10 * s),
+      );
+      if (s < 0.5) return [primaryShadow];
       return [
+        primaryShadow,
         BoxShadow(
-          color: const Color(0xFF4C3E94)
-              .withValues(alpha: isSelected ? 0.16 : 0.10),
-          blurRadius: isSelected ? 26 : 18,
-          spreadRadius: isSelected ? 1 : -2,
-          offset: const Offset(0, 10),
-        ),
-        BoxShadow(
-          color: glow.withValues(alpha: isSelected ? 0.24 : 0.08),
-          blurRadius: isSelected ? 22 : 12,
-          offset: const Offset(0, 3),
+          color: glow.withValues(alpha: (isSelected ? 0.24 : 0.08) * s),
+          blurRadius: (isSelected ? 22 : 12) * s,
+          offset: Offset(0, 3 * s),
         ),
       ];
     }
+    final darkShadow = BoxShadow(
+      color: Colors.black.withValues(alpha: (isSelected ? 0.56 : 0.44) * s),
+      blurRadius: (isSelected ? 26 : 18) * s,
+      spreadRadius: isSelected ? 1 : 0,
+      offset: Offset(0, 10 * s),
+    );
+    if (s < 0.5) return [darkShadow];
     return [
+      darkShadow,
       BoxShadow(
-        color: Colors.black.withValues(alpha: isSelected ? 0.56 : 0.44),
-        blurRadius: isSelected ? 26 : 18,
-        spreadRadius: isSelected ? 1 : 0,
-        offset: const Offset(0, 10),
-      ),
-      BoxShadow(
-        color: glow.withValues(alpha: isSelected ? 0.30 : 0.10),
-        blurRadius: isSelected ? 24 : 14,
+        color: glow.withValues(alpha: (isSelected ? 0.30 : 0.10) * s),
+        blurRadius: (isSelected ? 24 : 14) * s,
         spreadRadius: isSelected ? 1 : -2,
-        offset: const Offset(0, 2),
+        offset: Offset(0, 2 * s),
       ),
     ];
   }
@@ -434,6 +479,9 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
     Color? textTertiary,
     Color? terminalBackground,
     Color? terminalText,
+    double? thermalBlurScale,
+    double? thermalShadowScale,
+    bool? thermalForceFlatAcrylic,
   }) {
     return CyberPalette(
       themeMode: themeMode ?? this.themeMode,
@@ -453,6 +501,10 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
       textTertiary: textTertiary ?? this.textTertiary,
       terminalBackground: terminalBackground ?? this.terminalBackground,
       terminalText: terminalText ?? this.terminalText,
+      thermalBlurScale: thermalBlurScale ?? this.thermalBlurScale,
+      thermalShadowScale: thermalShadowScale ?? this.thermalShadowScale,
+      thermalForceFlatAcrylic:
+          thermalForceFlatAcrylic ?? this.thermalForceFlatAcrylic,
     );
   }
 
@@ -478,6 +530,12 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
       terminalBackground:
           Color.lerp(terminalBackground, other.terminalBackground, t)!,
       terminalText: Color.lerp(terminalText, other.terminalText, t)!,
+      thermalBlurScale:
+          thermalBlurScale + (other.thermalBlurScale - thermalBlurScale) * t,
+      thermalShadowScale: thermalShadowScale +
+          (other.thermalShadowScale - thermalShadowScale) * t,
+      thermalForceFlatAcrylic:
+          t < 0.5 ? thermalForceFlatAcrylic : other.thermalForceFlatAcrylic,
     );
   }
 
@@ -501,11 +559,14 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
         other.textSecondary == textSecondary &&
         other.textTertiary == textTertiary &&
         other.terminalBackground == terminalBackground &&
-        other.terminalText == terminalText;
+        other.terminalText == terminalText &&
+        other.thermalBlurScale == thermalBlurScale &&
+        other.thermalShadowScale == thermalShadowScale &&
+        other.thermalForceFlatAcrylic == thermalForceFlatAcrylic;
   }
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
         themeMode,
         preset,
         glass,
@@ -523,18 +584,86 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
         textTertiary,
         terminalBackground,
         terminalText,
-      );
+        thermalBlurScale,
+        thermalShadowScale,
+        thermalForceFlatAcrylic,
+      ]);
 }
 
 // =====================================================================
-// FLUID TYPOGRAPHY & RESOLUTION-INDEPENDENT SCALING ENGINE
+// FLUID TYPOGRAPHY & CACHED INHERITED METRICS ENGINE
 // =====================================================================
+class FluidMetricsData {
+  final Size size;
+  final double scaleFactor;
+  final bool isUltraCompact;
+  final bool isShortViewport;
+  final EdgeInsets pagePadding;
+  final TextScaler clampedTextScaler;
+
+  const FluidMetricsData({
+    required this.size,
+    required this.scaleFactor,
+    required this.isUltraCompact,
+    required this.isShortViewport,
+    required this.pagePadding,
+    required this.clampedTextScaler,
+  });
+
+  factory FluidMetricsData.compute(Size size, TextScaler rawScaler) {
+    final scale = FluidSize.computeScaleFactor(size);
+    final h = size.width < 340 ? 12.0 : (size.width < 600 ? 16.0 : 20.0);
+    final v = size.height < 460 ? 10.0 : 14.0;
+    final maxScale = (size.width < 340 || size.height < 440) ? 1.08 : 1.20;
+    return FluidMetricsData(
+      size: size,
+      scaleFactor: scale,
+      isUltraCompact: size.width < 340,
+      isShortViewport: size.height < 480,
+      pagePadding: EdgeInsets.symmetric(horizontal: h, vertical: v),
+      clampedTextScaler: rawScaler.clamp(
+        minScaleFactor: 0.85,
+        maxScaleFactor: maxScale,
+      ),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is FluidMetricsData &&
+        other.size == size &&
+        other.scaleFactor == scaleFactor &&
+        other.clampedTextScaler == clampedTextScaler;
+  }
+
+  @override
+  int get hashCode => Object.hash(size, scaleFactor, clampedTextScaler);
+}
+
+/// Caches viewport dimensions, scale factor, and clamped [TextScaler] once at
+/// the app root so leaf widgets never churn on `MediaQuery.sizeOf(context)`.
+class FluidMetrics extends InheritedWidget {
+  final FluidMetricsData data;
+
+  const FluidMetrics({
+    super.key,
+    required this.data,
+    required super.child,
+  });
+
+  static FluidMetricsData? maybeOf(BuildContext context) {
+    return context.dependOnInheritedWidgetOfExactType<FluidMetrics>()?.data;
+  }
+
+  @override
+  bool updateShouldNotify(FluidMetrics oldWidget) => data != oldWidget.data;
+}
+
 class FluidSize {
   static const double baselineWidth = 390.0;
   static const double baselineHeight = 780.0;
 
-  static double getScaleFactor(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
+  static double computeScaleFactor(Size size) {
     final shortest = size.shortestSide;
     final widthRatio = size.width / baselineWidth;
     final shortRatio = shortest / baselineWidth;
@@ -546,13 +675,23 @@ class FluidSize {
     return raw.clamp(0.75, 1.22);
   }
 
+  static double getScaleFactor(BuildContext context) {
+    final cached = FluidMetrics.maybeOf(context);
+    if (cached != null) return cached.scaleFactor;
+    return computeScaleFactor(MediaQuery.sizeOf(context));
+  }
+
   static bool isUltraCompact(BuildContext context) =>
-      MediaQuery.sizeOf(context).width < 340;
+      FluidMetrics.maybeOf(context)?.isUltraCompact ??
+      (MediaQuery.sizeOf(context).width < 340);
 
   static bool isShortViewport(BuildContext context) =>
-      MediaQuery.sizeOf(context).height < 480;
+      FluidMetrics.maybeOf(context)?.isShortViewport ??
+      (MediaQuery.sizeOf(context).height < 480);
 
   static EdgeInsets pagePadding(BuildContext context) {
+    final cached = FluidMetrics.maybeOf(context);
+    if (cached != null) return cached.pagePadding;
     final size = MediaQuery.sizeOf(context);
     final h = size.width < 340 ? 12.0 : (size.width < 600 ? 16.0 : 20.0);
     final v = size.height < 460 ? 10.0 : 14.0;
@@ -568,6 +707,8 @@ class FluidSize {
   }
 
   static TextScaler clampedTextScaler(BuildContext context) {
+    final cached = FluidMetrics.maybeOf(context);
+    if (cached != null) return cached.clampedTextScaler;
     final size = MediaQuery.sizeOf(context);
     final maxScale = (size.width < 340 || size.height < 440) ? 1.08 : 1.20;
     return MediaQuery.textScalerOf(context).clamp(
@@ -578,8 +719,10 @@ class FluidSize {
 }
 
 extension FluidContext on BuildContext {
-  double get screenWidth => MediaQuery.sizeOf(this).width;
-  double get screenHeight => MediaQuery.sizeOf(this).height;
+  double get screenWidth =>
+      FluidMetrics.maybeOf(this)?.size.width ?? MediaQuery.sizeOf(this).width;
+  double get screenHeight =>
+      FluidMetrics.maybeOf(this)?.size.height ?? MediaQuery.sizeOf(this).height;
   double get devicePixelRatio => MediaQuery.devicePixelRatioOf(this);
   EdgeInsets get viewPadding => MediaQuery.paddingOf(this);
   EdgeInsets get viewInsets => MediaQuery.viewInsetsOf(this);

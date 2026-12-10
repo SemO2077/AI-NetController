@@ -8,6 +8,7 @@ import 'package:hive_flutter/hive_flutter.dart';
 
 import '../security/network_validators.dart';
 import '../theme/fluid_theme.dart';
+import 'thermal_governor.dart';
 
 const String kAppPrefsBoxName = 'app_preferences';
 const String kVaultSecretsBoxName = 'vault_secrets';
@@ -1280,15 +1281,40 @@ final appPreferencesProvider =
       return AppPreferencesNotifier();
     });
 
+final thermalConfigProvider =
+    StateNotifierProvider<_ThermalConfigNotifier, ThermalConfig>((ref) {
+      return _ThermalConfigNotifier();
+    });
+
+class _ThermalConfigNotifier extends StateNotifier<ThermalConfig> {
+  _ThermalConfigNotifier() : super(ThermalGovernor.instance.currentConfig) {
+    ThermalGovernor.instance.addListener(_onThermalChanged);
+  }
+
+  void _onThermalChanged() {
+    final next = ThermalGovernor.instance.currentConfig;
+    if (next != state) {
+      state = next;
+    }
+  }
+
+  @override
+  void dispose() {
+    ThermalGovernor.instance.removeListener(_onThermalChanged);
+    super.dispose();
+  }
+}
+
 final cyberPaletteProvider = Provider<CyberPalette>((ref) {
   final (accent, glass, themeMode) = ref.watch(
     appPreferencesProvider.select(
       (p) => (p.accent, p.glassIntensity, p.themeMode),
     ),
   );
+  final thermalConfig = ref.watch(thermalConfigProvider);
   return CyberPalette.fromPreset(
     accent,
     glass: glass,
     themeMode: themeMode,
-  );
+  ).withThermalConfig(thermalConfig);
 });

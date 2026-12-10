@@ -96,7 +96,6 @@ android {
         targetSdk 36
         versionCode resolvedVersionCode
         versionName resolvedVersionName
-        multiDexEnabled true
     }
 
     signingConfigs {

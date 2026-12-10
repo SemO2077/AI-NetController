@@ -340,7 +340,7 @@ class AdaptiveScaffold extends StatelessWidget {
   // Floating Liquid Glass Pill Dock for Mobile
   Widget _buildFloatingPillNav(BuildContext context) {
     final palette = context.palette;
-    final sigma = palette.glass.blurSigma.clamp(0.0, 14.0);
+    final sigma = palette.effectiveBlurSigma.clamp(0.0, 14.0);
     final disableAnim = MediaQuery.disableAnimationsOf(context);
     final dur = disableAnim ? Duration.zero : const Duration(milliseconds: 240);
     final isShort = context.isShortViewport;
