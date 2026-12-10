@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v0.130.0] (Beta 0.130.00) - 2026-12-10
+
+### Seamless Updatability, Language Consolidation & Extreme Performance Overhaul
+- **Verified Updatability & Auto-Rollback (`VERSION.json`, `native/win/launcher_shim/`, `apps/mobile/`, `apps/host/daemon/`, `packages/ainet_cli/`)**:
+  - Added single-source `VERSION.json` (`0.130.0`, monotonic `androidVersionCode: 130000`, `protocolVersion: 3`), schema-v2 `RELEASE_MANIFEST.json` + Ed25519 `RELEASE_MANIFEST.json.sig` verification, and persistent local release keys outside git.
+  - Built static C++20 Windows A/B Launcher Shim (`AI_NetController.exe`) with 15s `--health-file` verification, exit-code-`42` seamless swap, and automatic crash-loop rollback; added Android `ApkUpdaterBridge.kt` (`PackageInstaller.Session`, `FileProvider`, `REQUEST_INSTALL_PACKAGES`) + `AppUpdateService` + persistent RSA-4096 v2+v3 release signing.
+  - Added `OP_HELLO (0x10)` / `OP_UPDATE_TRIGGER (0x11)` wire negotiation and schema-v2 `config.json` + Hive migration safety guards.
+- **Ground-Up Consolidation (`packages/ainet_core/`, `native/win/ainet_native/`, `apps/host/`, `packages/ainet_cli/`)**:
+  - Eliminated Python (`agent/`, `scripts/*.py`) and Node.js server (`server.ts`, `agentRpc.ts`, `aiCompanionService.ts`, `releaseUpdater.ts`) runtimes (`-55,116` net LOC), unifying protocol, constant-time X25519/HKDF/ChaCha20-Poly1305/Ed25519, AST firewall, AI orchestrator, WoL, and updater in `packages/ainet_core/`.
+  - Built 0-copy C++20 `ainet_native.dll` (`DXGI 1.5 -> D3D11 VideoProcessor -> IMFDXGIDeviceManager -> NVENC/Intel QSV` + AVX2 AEAD + Win32 primitives), single-binary Dart AOT `ainet_host.exe` (`9.06 MiB`, `~160 ms` cold start, `~21.6 MiB` idle RSS), Flutter Desktop Control Panel (`apps/host/desktop_ui/`), and typed Dart CLI (`packages/ainet_cli/`).
+- **Security, Stability & Extreme Optimization (`apps/mobile/`, `apps/web/`, `apps/host/`, `native/win/`)**:
+  - Fixed Windows `cmd.exe` single-quote AST firewall bypass, `VideoProcessorMFT` Frame #2 COM leak + 24B `PROPVARIANT`, AEAD wire ordering, clipboard watcher deadlock, Android `FrameDecryptIsolate` deadlock, Android Keystore transient wipe, and WebCodecs `VideoFrame.close()` async race.
+  - Implemented single-hop fused Android `VideoCryptoBridge.kt` (`decryptAndDecode` -> async `MediaCodec.Callback` -> `SurfaceProducer`), `.select()` + `RepaintBoundary` UI isolation, native `FLAG_KEEP_SCREEN_ON`, dynamic 120Hz switching, zero-copy WebCodecs + in-place AEAD (`cryptoVault.ts`), isolated 1 Hz telemetry stores, removed `recharts`/`motion`/`d3`/`jszip`/`feTurbulence`, and trimmed Web eager load to `124.7 KiB` Brotli (`148.6 KiB` Gzip).
+
+---
+
 ## [v0.120.0] (Beta 0.120.00) - 2026-12-03
 
 ### Ultra-Smooth, High-Resolution Streaming Overhaul (`agent/`, `apps/mobile/`, `apps/web/`, `docs/`)

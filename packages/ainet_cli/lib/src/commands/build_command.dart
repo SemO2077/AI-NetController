@@ -408,6 +408,7 @@ Future<String> verifyApkSignatures(
 /// via `vcvars64.bat` + `cmake` + `ninja`.
 Future<void> buildHostNative({
   required Directory repoRoot,
+  String? relTag,
   bool clean = false,
   bool debugMode = false,
   bool dryRun = false,
@@ -459,11 +460,31 @@ Future<void> buildHostNative({
       continue;
     }
 
-    final ProcessResult res = await runner(
-      'cmd.exe',
-      <String>['/d', '/s', '/c', cmdLine],
-      workingDirectory: srcDir.path,
+    final Directory tmpDir = Directory.systemTemp.createTempSync('ainet_native_');
+    final File batchFile = File(p.join(tmpDir.path, 'build_$targetName.cmd'));
+    batchFile.writeAsStringSync(
+      '@echo off\r\n'
+      'call "${tc.vcvars64}" >nul\r\n'
+      'if errorlevel 1 exit /b %errorlevel%\r\n'
+      '"${tc.cmake}" -S "${srcDir.path}" -B "${buildDir.path}" '
+      '-G Ninja -DCMAKE_BUILD_TYPE=$config '
+      '-DCMAKE_MAKE_PROGRAM="${tc.ninja}"\r\n'
+      'if errorlevel 1 exit /b %errorlevel%\r\n'
+      '"${tc.cmake}" --build "${buildDir.path}" --config $config\r\n'
+      'if errorlevel 1 exit /b %errorlevel%\r\n',
     );
+    late final ProcessResult res;
+    try {
+      res = await runner(
+        'cmd.exe',
+        <String>['/d', '/c', batchFile.path],
+        workingDirectory: srcDir.path,
+      );
+    } finally {
+      try {
+        tmpDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
     if (res.exitCode != 0) {
       throw StateError(
         'Native CMake/Ninja build failed for $targetName (exit ${res.exitCode}):\n'
@@ -471,6 +492,21 @@ Future<void> buildHostNative({
       );
     }
     stdoutSink.writeln('[OK] Built native target $targetName ($config).');
+    if (Platform.isWindows &&
+        relTag != null &&
+        relTag.trim().isNotEmpty &&
+        targetName == 'launcher_shim') {
+      final File shimExe = File(p.join(buildDir.path, 'AI_NetController.exe'));
+      if (shimExe.existsSync()) {
+        final Directory relDir = resolveReleaseDir(repoRoot, relTag);
+        relDir.createSync(recursive: true);
+        final File staged = File(
+          p.join(relDir.path, 'AI_NetController_Launcher_${relTag}_win64.exe'),
+        );
+        shimExe.copySync(staged.path);
+        stdoutSink.writeln('[OK] Staged Launcher Shim executable: ${staged.path}');
+      }
+    }
   }
 }
 
@@ -1034,6 +1070,7 @@ class BuildCommand extends Command<int> {
       if (doHostNative) {
         await buildHostNative(
           repoRoot: repoRoot,
+          relTag: relTag,
           clean: clean,
           debugMode: debug,
           dryRun: dryRun,

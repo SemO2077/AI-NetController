@@ -1,61 +1,51 @@
-# AI NetController Beta 0.120.00 (`v0.120.0`) — Patch Notes
+# AI NetController Beta 0.130.00 (`v0.130.0`) — Patch Notes
 
-**AI NetController Beta 0.120.00 (`v0.120.0`)** delivers an end-to-end **Ultra-Smooth, High-Resolution Streaming Overhaul** across the **Windows Host Agent (`agent/`)**, **Flutter Android Mobile Companion (`apps/mobile/`)**, **React + Express Web Console (`apps/web/`)**, and **Wire Protocol v2 (`docs/PROTOCOL.md`)** — unlocking native 1080p/1440p/4K clarity, crisp 4:4:4 desktop text, locked 60–120 FPS pacing, DXGI Desktop Duplication, dirty-rect delta tiles, hardware H.264 video transport, and rock-solid stream recovery.
-
----
-
-## What's New & Changed in Update `0.120.00` (`v0.120.0`)
-
-### 1. Windows Host Agent Streaming Engine (`agent/`)
-- **Native Windows DXGI Desktop Duplication & Pipelined Capture (`agent/dxgi_capture.py`, `agent/agent.py`, `agent/multi_monitor_streamer.py`)**:
-  - Added pure-`ctypes`/COM `DxgiDesktopDuplicator` (`dxgi.dll` + `d3d11.dll`) with multi-adapter Optimus output matching, zero-CPU timeout detection, hardware `GetFrameDirtyRects` extraction & coalescing, 2.0s self-healing cooldown on `DXGI_ERROR_ACCESS_LOST`/UAC/lock transitions, and automatic `mss` + SIMD numpy 64×64 block-diff fallback.
-  - Decoupled capture into a 3-slot triple-buffer producer thread overlapping capture `N+1` with encode/send `N`.
-- **Hardware H.264 Encoder (`agent/hw_video_encoder.py`)**:
-  - Added in-process Windows Media Foundation H.264 MFT encoder (`mfplat.dll`, auto-selecting `Intel Quick Sync Video H.264 Encoder MFT` hardware async MFT or sync MFT fallback + `VideoProcessorMFT` SIMD ARGB32→NV12), dynamic ABR bitrate control, and instant `SPS + PPS + IDR` Annex-B keyframes on `OP_FRAME_SYNC`.
-- **Precision Frame Pacing & 120 FPS Ceiling (`agent/agent.py`, `agent/daemon_config.py`)**:
-  - Scoped `WinTimerPeriodGuard` (`winmm.timeBeginPeriod(1)`) while clients are actively streaming, paired with a monotonic deadline accumulator (`next_deadline += 1 / eff_fps`) and lifted FPS caps from `60` to `120` (default `60`).
-- **Crisp Resolution, Chroma & 1-Slot Latest-Frame-Wins Sender (`agent/stream_abr.py`, `agent/agent.py`)**:
-  - Raised default target resolution to `1920×1080` (up to `5120×2160`) and default `jpeg_quality` to `80` (snapshots up to `2560×1440` on an isolated executor).
-  - Replaced nearest-neighbor downscaling with Pillow `BOX`/`BILINEAR`/`LANCZOS`, added adaptive `4:4:4` chroma + accurate DCT on crisp/settling frames, real quality-boosted `FRAME_FLAG_SETTLING` frames, and proportional cursor scaling.
-  - Raised WebSocket `write_limit=(1_048_576, 262_144)` and socket buffers (`SO_SNDBUF=1 MiB`, `SO_RCVBUF=512 KiB`), replaced silent drops with per-client 1-slot latest-frame-wins sender tasks (guaranteeing final-frame delivery before idle), split `_ws_crypto_locks` from `_ws_write_locks`, and added per-client `StreamAbrManager` congestion control & snapshot isolation.
-
-### 2. Flutter Android Mobile Companion (`apps/mobile/`)
-- **Resolution, Sharpness & Refresh Alignment (`viewport_stream_widget.dart`, `zero_gc_video_pipeline.dart`, `app_preferences.dart`, `MainActivity.kt`)**:
-  - Fixed portrait & 20:9 aspect-ratio viewport negotiation crushing, added `Crisp` (`2560×1440 Q88 4:4:4`) & `Ultra` (`3840×2160 Q92 4:4:4`) presets, `90/120` FPS toggles, zoom-aware resolution boost (`>1.5x`), and `'auto'` RTT hysteresis.
-  - Switched `RawImage` to `FilterQuality.medium` (`high` when zoomed `>1.5x`), `ImmutableBuffer.fromUint8List` + `ImageDescriptor.encoded`, vsync presentation latch, jitter-tolerant `Stopwatch` FPS gate, and `ZeroGcVideoRenderer` inside `PipStreamViewer`; removed `BackdropFilter` blur over 60 FPS video.
-  - Added Android `120Hz/60Hz` integer refresh-rate selection + `Surface.setFrameRate` (API 30+).
-- **Hardware H.264, BoringSSL AEAD, Dirty-Rects & Reliability (`MainActivity.kt`, `frame_decrypt_isolate.dart`, `host_connection_client.dart`, `host_snapshot_preview.dart`, `thermal_governor.dart`, `connection_diagnostics_sheet.dart`)**:
-  - Added Kotlin `MediaCodec` (`KEY_LOW_LATENCY=1`) + `SurfaceProducer` (`Texture`) H.264 decoder with seamless `ZeroGcVideoRenderer` fallback, Android BoringSSL `ChaCha20-Poly1305` background decryption, GPU dirty-rect tile compositing, wired `PowerManager`/`BatteryManager` thermal governor (`60 → 45 → 30 → 15`), and live diagnostics HUD metrics.
-  - Isolated `HostSnapshotPreview` via `acquireLiveStream()`/`releaseLiveStream()` + `TickerMode` guards so background cards never clobber live streams; enabled `TCP_NODELAY`; added 2.5s keyframe + 6s soft-reconnect stall watchdog.
-
-### 3. Web Console & Wire Protocol v2 (`apps/web/`, `docs/PROTOCOL.md`)
-- **Zero-BigInt AEAD, `OffscreenCanvas` & `WebCodecs` (`cryptoVault.ts`, `binaryFramer.ts`, `networkWorker.ts`, `ScreenViewerModal.tsx`, `agentRpc.ts`)**:
-  - Rewrote `poly1305AeadTag` using 26-bit limb integer math + `Uint32Array` ChaCha20 (`~1.49 ms/frame` @ 200KB, zero GC churn, plain HTTP compatible).
-  - Added `PacketReassembler`, 12B `OP_FRAME_ACK` (`!IIHH`), worker `OffscreenCanvas` rendering (`desynchronized: true`, `imageSmoothingQuality = 'high'`) + dirty-rect compositing, `[SecureContext]` `WebCodecs VideoDecoder` H.264 support (auto-falling back on plain HTTP LAN), `4K/1440p/1080p` + `Sharp Text (4:4:4)` + `120 FPS` presets, 60 Hz binary mouse moves, isolated HUD memoization, stall watchdog, and `wss://` TLS support in `agentRpc.ts`.
-  - Added backwards-compatible Protocol v2 negotiation (`OP_VIEWPORT_RESIZE` `0x0A`, `OP_TELEMETRY.stream_caps`, and 18B `FLAG_FRAME_META` `0x10` frame envelopes).
-
-### 4. Streaming Black-Screen & Pipeline Reliability Fixes
-- **Windows Host Agent (`agent/dxgi_capture.py`, `agent/hw_video_encoder.py`, `agent/agent.py`)**:
-  - Rejected initial `LastPresentTime == 0` / all-black uninitialized DXGI Desktop Duplication frames until DWM presents valid pixels (falling back seamlessly to `mss` for instant initial keyframes).
-  - Enforced COM `COINIT_MULTITHREADED` initialization inside the `ScreenCapture` thread and preserved single-thread DXGI session affinity.
-  - Set `MF_MT_DEFAULT_STRIDE` on `CLSID_VideoProcessorMFT` (`ARGB32 -> NV12`) to fix vertically flipped H.264 output, offloaded H.264 MFT startup probing so `OP_TELEMETRY` / event-loop latency never stalls, kept H.264 clients on H.264 IDR refresh across settling frames (eliminating mid-stream codec thrashing), and propagated `need_legacy_keyframe` on initial connect.
-- **Flutter Android Companion (`MainActivity.kt`, `zero_gc_video_pipeline.dart`, `viewport_stream_widget.dart`)**:
-  - Dispatched `SurfaceProducer` creation, resizing, and teardown onto the Android main thread without holding `decoderLock`.
-  - Fixed `MediaCodec` Surface frame rendering (`render = !isCodecConfig && !isEos` rather than `info.size > 0`), split Annex-B SPS/PPS NALUs into `BUFFER_FLAG_CODEC_CONFIG`, added crop-rect output sizing and non-zero `dequeueOutputBuffer` wait timeouts, exempted H.264 from UI FPS jitter drops, and gated `Texture(textureId)` activation on rendered output with automatic fallback to `ZeroGcVideoRenderer`.
-- **Web Console (`apps/web/src/utils/h264AnnexB.ts`, `networkWorker.ts`, `ScreenViewerModal.tsx`)**:
-  - Added required `avc: { format: 'annexb' }` WebCodecs `VideoDecoder` configuration, dynamic `avc1.PPCCLL` parsing from Annex-B SPS bytes, and a zero-output fallback watchdog with immediate `0x0A` renegotiation.
-  - Replaced self-resetting `OffscreenCanvas` cleanup with loop-free `WeakSet` + `canvasEpoch` element tracking, cached-frame/keyframe repaint on `ATTACH_CANVAS`, and `STREAM_STATS` `hasFrame` recovery.
+**AI NetController Beta 0.130.00 (`v0.130.0`)** is a ground-up architecture consolidation, updatability, security, and performance overhaul — eliminating Python and Node.js server runtimes completely in favor of a unified **Dart + C++20 + Flutter** architecture with **Ed25519-signed atomic self-updates**, **persistent Android release signing**, **0-copy GPU video encoding**, **AVX2 ChaCha20-Poly1305 AEAD**, and an **ultra-lean pre-compressed static Web Console**.
 
 ---
 
-## Release Deliverables (`v0.120.0` / `0.120.00`)
+## What's New & Changed in Update `0.130.00` (`v0.130.0`)
+
+### 1. Seamless, Cryptographically Verified Updatability & Auto-Rollback
+- **Single-Source Versioning & Schema-v2 Signed Manifests (`VERSION.json`, `RELEASE_MANIFEST.json`, `RELEASE_MANIFEST.json.sig`)**:
+  - Unified all version metadata across Host, Launcher Shim, Android (`versionCode 130000`), Web SPA, and CLI via `VERSION.json` and `ainet sync-version --check`.
+  - Signed canonical `RELEASE_MANIFEST.json` with an offline Ed25519 key (`RELEASE_MANIFEST.json.sig`), embedding only the public key across clients so tampered mirrors or unsigned binaries fail closed.
+- **Windows Atomic A/B Self-Updater Launcher Shim (`native/win/launcher_shim/` -> `AI_NetController_Launcher_v0.130.0_win64.exe`)**:
+  - Static C++20 shim (`274.5 KB`, `/MT` zero runtime deps) manages immutable `versions/<ver>/` directories, 15-second `--health-file` verification, exit-code-`42` seamless handoff, `N-1` pruning, and **automatic crash-loop / timeout rollback** to `previous.json`.
+  - Preserves `config.json` schema v2 unknown keys under `_extra`, creates `.pre-<ver>.bak` backups before migrations, uses a static Windows AUMID (`AINetController.HostAgent.Daemon`), and enables `JOB_OBJECT_LIMIT_BREAKAWAY_OK`.
+- **Android In-App Verified APK Updater (`ApkUpdaterBridge.kt`, `app_update_service.dart`, `hive_box_guard.dart`)**:
+  - Switched release builds to a persistent RSA-4096 PKCS#12 keystore (APK Signature Scheme **v2 + v3**) verified identically across `arm64-v8a` and universal APKs, preventing `INSTALL_FAILED_UPDATE_INCOMPATIBLE`.
+  - Added `REQUEST_INSTALL_PACKAGES`, `FileProvider`, native `PackageInstaller.Session` + SHA-256 verification, and `AppUpdateService` fetching Ed25519-verified manifests over GitHub, GitLab, or authenticated Host Agent WSS LAN relay.
+  - Added `OP_HELLO (0x10)` and `OP_UPDATE_TRIGGER (0x11)` protocol negotiation and wired real Host Agent version/update status into both Desktop UI and Web Console (`SystemUpdateModal.tsx`).
+
+> **One-Time Android Upgrade Note (`v0.120.0` -> `v0.130.0`):** Because `v0.120.0` APKs were signed with ephemeral debug keys, moving from `v0.120.0` onto the permanent `v0.130.0` release key requires a single clean reinstall (use **Export/Import Config Backup** first to keep saved hosts and settings). Every release from `v0.130.0` onward upgrades cleanly in-place.
+
+### 2. Ground-Up Language Consolidation (`packages/ainet_core/`, `apps/host/`, `packages/ainet_cli/`)
+- **Python & Node.js Server Eliminated (`-55,116` net LOC)**:
+  - Unified binary Wire Protocol v2/v3, constant-time 16-limb `Int64List` X25519, HKDF-SHA256, ChaCha20-Poly1305, RFC 6479 replay guard, Ed25519 verification, Command AST Firewall, AI Companion orchestrator, WoL engine, and updater into **`packages/ainet_core/`**.
+  - Replaced Python `agent/` + Node `server.ts` with a single **Dart AOT Host Daemon (`ainet_host.exe`, `9.06 MiB`, `~160 ms` cold start, `~21.6 MiB` idle RSS)** loading **`ainet_native.dll` (`322.0 KB` C++20)** via `dart:ffi`.
+  - Replaced Tkinter with **Flutter Windows Desktop Control Panel (`apps/host/desktop_ui/`)** and replaced `scripts/*.py` with the typed **`ainet` Dart CLI (`packages/ainet_cli/`)**.
+
+### 3. Critical Security, Pipeline & Stability Fixes
+- **Command AST Firewall Hardening**: Fixed Windows `cmd.exe` single-quote redirection bypass (`echo pwn '>' ...`), expanded denylist (`copy`, `xcopy`, `robocopy`, `move`, `ren`, `mklink`, `setx`, `attrib`, `assoc`, `ftype`, `start`, `explorer`, `certreq`, `expand`, `subst`), separated privilege-isolated HITL approval from client pairing tokens, enforced mandatory AEAD/HMAC (`'balanced'` profile no longer downgrades), restricted Ollama loopback ports, and enforced strict `Host` header DNS-rebinding & TLS fingerprint pinning checks.
+- **Encoder, Stream & Mobile Stability Fixes**: Fixed `VideoProcessorMFT` Frame #2 COM sample pointer wipe + 24-byte `PROPVARIANT`, async AEAD `tx_seq` wire-ordering race, H.264 P-frame drop IDR recovery, `ainet_clipboard_watch_start` worker join deadlock, `FrameDecryptIsolate` fallback deadlock, Android Keystore transient-error wipe bug, `VideoFrame.close()` WebCodecs async race, `host_memory.json` concurrent write race, and `ModalManager` unmount leaks.
+
+### 4. Extreme Performance Engineering
+- **Windows Host & Native C++20**: True 0-copy `DXGI 1.5 -> D3D11 VideoProcessor (BGRA->NV12 + GPU cursor) -> IMFDXGIDeviceManager -> NVENC/Intel QSV H.264 & HEVC` with 1-in-flight `MF_LOW_LATENCY`, persistent capture worker isolate + `TransferableTypedData`, and runtime-dispatched **4-block AVX2 + SSE2 ChaCha20 + 64-bit `_umul128` Poly1305 (`500+ MiB/s` C ABI / `484 MiB/s` Dart FFI on 200 KB frames)**.
+- **Android Mobile Companion**: Split `MainActivity.kt` (`1,184 -> 113` LOC) into 4 focused bridges (`VideoCryptoBridge`, `VaultKeystoreBridge`, `ThermalDisplayBridge`, `ApkUpdaterBridge`); added **single-hop fused `decryptAndDecode`** (cached `Cipher`, zero-alloc Annex-B NAL scan, multi-instance async `MediaCodec.Callback` directly to `SurfaceProducer`); offloaded X25519 to `Isolate.run`, pooled 120 Hz touch buffers, isolated fleet card rebuilds with `.select()` + `RepaintBoundary`, wired `ThermalGovernor` → `CyberPalette`, and removed `BackdropFilter` blur over live video.
+- **Ultra-Lean Web Console**: Removed `recharts`, `motion`, `d3`, `jszip`, `express`, `dotenv`, `@google/genai`, `feTurbulence` SVG backdrop filters, and 29 unused font subsets (`-55.3%` font bytes); isolated 1 Hz telemetry into Zustand leaf selectors; pre-compressed static `.br`/`.gz` bundle (**`124.7 KiB` Brotli / `148.6 KiB` Gzip eager JS+CSS**).
+
+---
+
+## Release Deliverables (`v0.130.0` / `0.130.00`)
 
 | File | Target Platform | Description |
 | :--- | :--- | :--- |
-| `AI_NetController_HostAgent_v0.120.0_win64.exe` | Windows 10/11 x64 | Standalone signed Host Agent executable with DXGI, MF H.264 & 120 FPS streaming |
-| `AI_NetController_HostAgent_v0.120.0_win64_portable.zip` | Windows x64 | Signed `--onedir` archive containing Host Agent build, source, and MSIX manifest |
-| `AI_NetController_v0.120.0_arm64-v8a.apk` | Android 7.0–16 (`arm64-v8a`) | Compact 64-bit native Flutter Android APK (`0.120.00-beta`, `versionCode 1200`) |
-| `AI_NetController_v0.120.0.apk` | Android Universal (`arm64-v8a`, `armeabi-v7a`, `x86_64`) | Multi-ABI universal native Flutter Android APK (`0.120.00-beta`, `versionCode 1200`) |
-| `SHA256SUMS.txt` | All Platforms | Authoritative SHA-256 cryptographic digests for release validation |
-| `RELEASE_MANIFEST.json` | All Platforms | Machine-readable release metadata, file sizes, and SHA-256 asset manifest |
-| `PATCH_NOTES.md` | All Platforms | Detailed changelog and release notes for `v0.120.0` (`Beta 0.120.00`) |
+| `AI_NetController_HostAgent_v0.130.0_win64.exe` | Windows 10/11 x64 | Signed Dart AOT Host Daemon & Embedded Control Server (`ainet_host.exe`) |
+| `AI_NetController_Launcher_v0.130.0_win64.exe` | Windows 10/11 x64 | Signed C++20 Atomic A/B Self-Updater Launcher Shim (`AI_NetController.exe`) |
+| `AI_NetController_HostAgent_v0.130.0_win64_portable.zip` | Windows x64 | Portable bundle with Host Daemon, `ainet_native.dll` (0-copy GPU + AVX2), A/B Launcher, and pre-compressed Web SPA |
+| `AI_NetController_v0.130.0_arm64-v8a.apk` | Android 7.0–16 (`arm64-v8a`) | Persistent RSA-4096 v2+v3 release-signed 64-bit Flutter APK (`0.130.00-beta`, `versionCode 130000`) |
+| `AI_NetController_v0.130.0.apk` | Android Universal (`arm64-v8a`, `armeabi-v7a`, `x86_64`) | Persistent RSA-4096 v2+v3 release-signed universal Flutter APK (`0.130.00-beta`, `versionCode 130000`) |
+| `SHA256SUMS.txt` | All Platforms | Authoritative SHA-256 digests for all release binaries |
+| `RELEASE_MANIFEST.json` | All Platforms | Schema-v2 machine-readable manifest with version compatibility, ABI metadata, and mirrors |
+| `RELEASE_MANIFEST.json.sig` | All Platforms | Detached Ed25519 signature over canonical `RELEASE_MANIFEST.json` |

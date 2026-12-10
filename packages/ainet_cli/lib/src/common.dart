@@ -583,8 +583,15 @@ artifactSpecsForTag(String relTag) =>
         abi: 'x86_64',
       ),
       (
+        filename: 'AI_NetController_Launcher_${relTag}_win64.exe',
+        platform: 'Windows 10/11 x64 (A/B Self-Updater Launcher Shim .EXE)',
+        kind: 'exe',
+        abi: 'x86_64',
+      ),
+      (
         filename: 'AI_NetController_HostAgent_${relTag}_win64_portable.zip',
-        platform: 'Windows Signed --onedir Bundle + Source & MSIX Manifest (.ZIP)',
+        platform:
+            'Windows x64 Portable Bundle (Host Daemon + Native GPU/Win32 DLL + A/B Launcher + Web SPA)',
         kind: 'zip',
         abi: 'x86_64',
       ),
