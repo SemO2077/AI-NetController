@@ -28,6 +28,12 @@ typedef _DecryptFrameResult = ({
   bool isFragmentPending,
 });
 
+typedef FusedNativeResult = ({
+  FusedDecodeMetadata? meta,
+  Uint8List? payload,
+  String? errorKind,
+});
+
 /// Checks whether [bytes] looks like a valid still JPEG (`0xFF 0xD8 ... 0xFF 0xD9`).
 bool isValidJpegBytes(Uint8List bytes) {
   return bytes.length >= 4 &&
@@ -90,10 +96,18 @@ String? validateDecryptedFramePayload(Uint8List plaintext, int outerFlags) {
   return null;
 }
 
-/// Optional native Android BoringSSL `ChaCha20-Poly1305` bridge running on a
-/// background `BinaryMessenger.TaskQueue` in `MainActivity.kt` (API 28+).
+/// Native Android BoringSSL `ChaCha20-Poly1305` + fused `MediaCodec` bridge
+/// running on a background `BinaryMessenger.TaskQueue` in `VideoCryptoBridge.kt`.
 ///
-/// Falls back cleanly when unavailable (non-Android, tests, or API < 28).
+/// Supports:
+/// - Session key registration (`registerSessionKey(sessionId, key32)`) so keys
+///   and `Cipher` instances are cached natively (eliminating per-frame key copy
+///   and `Cipher.getInstance`).
+/// - Single-call `decryptAndDecode` (`com.cst.autonomouslan/video_fused`) that
+///   decrypts, parses 18B `FrameEnvelope`, scans Annex-B NALs zero-alloc, feeds
+///   async `MediaCodec.Callback`, and returns only a 16-byte metadata struct.
+/// - Legacy per-packet `decryptWirePacket` fallback.
+/// - Graceful Dart isolate fallback when unavailable.
 class NativeAeadBridge {
   static const MethodChannel _controlChannel = MethodChannel(
     'com.cst.autonomouslan/native_crypto_ctrl',
@@ -103,14 +117,28 @@ class NativeAeadBridge {
     'com.cst.autonomouslan/native_crypto',
     BinaryCodec(),
   );
+  static const BasicMessageChannel<ByteData?> _fusedChannel =
+      BasicMessageChannel<ByteData?>(
+    'com.cst.autonomouslan/video_fused',
+    BinaryCodec(),
+  );
 
   static bool? _supported;
   static Future<bool>? _probeFuture;
+  static Uint8List _fusedReqScratch = Uint8List(65536);
+
   @visibleForTesting
   static Future<({Uint8List? plaintext, String? errorKind})> Function(
     Uint8List recvKey,
     Uint8List rawWirePacket,
   )? debugDecryptOverride;
+
+  @visibleForTesting
+  static Future<FusedNativeResult> Function(
+    int sessionId,
+    int decoderId,
+    Uint8List rawWirePacket,
+  )? debugFusedDecryptOverride;
 
   /// Probes once whether Android BoringSSL `ChaCha20-Poly1305` is available.
   static Future<bool> checkSupported() {
@@ -137,7 +165,114 @@ class NativeAeadBridge {
     return _supported!;
   }
 
-  /// Decrypts a canonical encrypted wire packet via native BoringSSL.
+  static Future<bool> registerSessionKey(int sessionId, Uint8List key) async {
+    if (key.length != kKeySize) return false;
+    if (debugFusedDecryptOverride != null) return true;
+    if (!Platform.isAndroid) return false;
+    try {
+      final bool? ok = await _controlChannel.invokeMethod<bool>(
+        'registerSessionKey',
+        <String, Object>{'sessionId': sessionId, 'key': key},
+      );
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> unregisterSessionKey(int sessionId) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _controlChannel.invokeMethod<bool>(
+        'unregisterSessionKey',
+        <String, Object>{'sessionId': sessionId},
+      );
+    } catch (_) {}
+  }
+
+  /// Parses a raw fused reply (`[16B metadata][optional payload]`).
+  static FusedNativeResult parseFusedReply(ByteData? reply) {
+    if (reply == null || reply.lengthInBytes < FusedDecodeMetadata.byteSize) {
+      return (meta: null, payload: null, errorKind: 'fallback');
+    }
+    final FusedDecodeMetadata? meta = FusedDecodeMetadata.fromBytes(reply);
+    if (meta == null) {
+      return (meta: null, payload: null, errorKind: 'fallback');
+    }
+    final int payloadLen = reply.lengthInBytes - FusedDecodeMetadata.byteSize;
+    Uint8List? payload;
+    if (payloadLen > 0) {
+      payload = Uint8List(payloadLen);
+      payload.setRange(
+        0,
+        payloadLen,
+        reply.buffer.asUint8List(
+          reply.offsetInBytes + FusedDecodeMetadata.byteSize,
+          payloadLen,
+        ),
+      );
+    }
+    switch (meta.status) {
+      case FusedDecodeStatus.decodedOk:
+      case FusedDecodeStatus.plaintextFrame:
+      case FusedDecodeStatus.fragmentedPlaintext:
+        return (meta: meta, payload: payload, errorKind: null);
+      case FusedDecodeStatus.aeadFail:
+        return (meta: meta, payload: null, errorKind: 'aead');
+      case FusedDecodeStatus.headerError:
+        return (meta: meta, payload: null, errorKind: 'header');
+      case FusedDecodeStatus.codecError:
+        return (meta: meta, payload: null, errorKind: 'codec');
+      case FusedDecodeStatus.fallback:
+      default:
+        return (meta: meta, payload: null, errorKind: 'fallback');
+    }
+  }
+
+  /// Single-call fused native decrypt + envelope parse + async MediaCodec feed.
+  ///
+  /// Wire request: `[4B sessionId][8B decoderId][rawWirePacket]`.
+  /// Wire reply: `[16B FusedDecodeMetadata][optional plaintext]`.
+  static Future<FusedNativeResult> decryptAndDecodeFused(
+    int sessionId,
+    int decoderId,
+    Uint8List rawWirePacket,
+  ) async {
+    final override = debugFusedDecryptOverride;
+    if (override != null) {
+      return override(sessionId, decoderId, rawWirePacket);
+    }
+
+    const int prefixLen = 12;
+    final int totalLen = prefixLen + rawWirePacket.length;
+    if (_fusedReqScratch.length < totalLen) {
+      int cap = _fusedReqScratch.length;
+      while (cap < totalLen) {
+        cap <<= 1;
+      }
+      _fusedReqScratch = Uint8List(cap);
+    }
+    final ByteData hdr = ByteData.sublistView(_fusedReqScratch, 0, prefixLen);
+    hdr.setInt32(0, sessionId, Endian.big);
+    hdr.setInt32(4, (decoderId >>> 32) & 0xFFFFFFFF, Endian.big);
+    hdr.setInt32(8, decoderId & 0xFFFFFFFF, Endian.big);
+    _fusedReqScratch.setRange(prefixLen, totalLen, rawWirePacket);
+
+    try {
+      final ByteData? reply = await _fusedChannel.send(
+        ByteData.sublistView(_fusedReqScratch, 0, totalLen),
+      );
+      return parseFusedReply(reply);
+    } on MissingPluginException {
+      return (meta: null, payload: null, errorKind: 'fallback');
+    } catch (_) {
+      return (meta: null, payload: null, errorKind: 'fallback');
+    }
+  }
+
+  /// Legacy decrypts a canonical encrypted wire packet via native BoringSSL.
   ///
   /// Wire request buffer: `[32B recvKey][rawWirePacket]`.
   /// Wire response buffer: `[1B status (0=ok, 1=aead_fail, 2=unsupported)][plaintext...]`.
@@ -373,11 +508,12 @@ void _frameDecryptWorkerEntry((SendPort, TransferableTypedData) initArgs) {
 /// Uses a 1-slot latest-frame-wins overwrite queue for unfragmented frames so
 /// stale video frames never accumulate latency, plus a bounded FIFO for
 /// fragmented frame chunks so sub-MTU fragments never get torn by overwrite.
-/// On Android API 28+, transparently prefers BoringSSL native AEAD via a
-/// background task queue when available, falling back to the Dart isolate worker
-/// or synchronous fallback cleanly.
+/// On Android API 28+, prefers fused native BoringSSL + MediaCodec decoding
+/// (`VideoCryptoBridge.kt`) when available, falling back cleanly to the Dart
+/// `TransferableTypedData` worker isolate or synchronous fallback.
 class FrameDecryptIsolate {
   static const int _maxPendingFragments = 128;
+  static int _nextSessionId = 1;
 
   final DecryptedFrameCallback? onFrameDecrypted;
   final DecryptedVideoFrameCallback? onFrameReady;
@@ -387,6 +523,7 @@ class FrameDecryptIsolate {
   final VerifiedNonceCallback? onVerifiedNonce;
   final CommitInboundNonceCallback? commitInboundNonce;
 
+  final int _sessionId = _nextSessionId++;
   final Uint8List _fallbackKey;
   final ChaCha20Poly1305Cipher _fallbackCipher = ChaCha20Poly1305Cipher();
   final PacketReassembler _localReassembler = PacketReassembler();
@@ -404,6 +541,8 @@ class FrameDecryptIsolate {
   bool _disposed = false;
   bool _isolateUnavailable = false;
   bool _useNativeAead = false;
+  bool _useFusedNative = false;
+  int _fusedDecoderId = 0;
   bool _isBusy = false;
 
   int? _inflightSeq;
@@ -459,6 +598,9 @@ class FrameDecryptIsolate {
       !_disposed && (_useNativeAead || (!_isolateUnavailable && _workerSendPort != null));
 
   bool get isNativeAeadActive => _useNativeAead;
+  bool get isFusedNativeActive => _useFusedNative;
+  int get fusedDecoderId => _fusedDecoderId;
+  int get sessionId => _sessionId;
 
   bool get isBusy => _isBusy;
 
@@ -471,9 +613,16 @@ class FrameDecryptIsolate {
   int get pendingQueueDepth =>
       (_pendingPacket != null ? 1 : 0) + (_pendingFragments.isNotEmpty ? 1 : 0);
 
+  /// Binds an active native `MediaCodec` decoder ID so H.264/HEVC frames take
+  /// the single-hop fused `decryptAndDecode` fast path directly to GPU Surface.
+  void setFusedDecoderId(int? decoderId) {
+    _fusedDecoderId = (decoderId != null && decoderId > 0) ? decoderId : 0;
+  }
+
   @visibleForTesting
-  void forceNativeAeadForTest({bool enabled = true}) {
+  void forceNativeAeadForTest({bool enabled = true, bool fused = false}) {
     _useNativeAead = enabled;
+    _useFusedNative = enabled && fused;
     if (enabled && !_readyCompleter.isCompleted) {
       _readyCompleter.complete();
     }
@@ -481,6 +630,11 @@ class FrameDecryptIsolate {
 
   Future<void> _initWorker() async {
     if (Platform.isAndroid && await NativeAeadBridge.checkSupported()) {
+      if (_disposed) return;
+      _useFusedNative = await NativeAeadBridge.registerSessionKey(
+        _sessionId,
+        _fallbackKey,
+      );
       if (_disposed) return;
       _useNativeAead = true;
       if (!_readyCompleter.isCompleted) {
@@ -617,6 +771,40 @@ class FrameDecryptIsolate {
       );
     }
     onFrameDecrypted?.call(seq, plaintext);
+  }
+
+  void _emitNativeDecodedSuccess({
+    required int seq,
+    required int nonceSeq,
+    required FusedDecodeMetadata meta,
+    bool codecError = false,
+  }) {
+    if (!_commitVerifiedNonce(nonceSeq)) {
+      return;
+    }
+    final int droppedDelta = _droppedSinceLastDelivery;
+    _droppedSinceLastDelivery = 0;
+    final int qDepth = pendingQueueDepth;
+
+    onFrameReady?.call(
+      DecryptedVideoFrame(
+        seq: seq,
+        outerFlags: meta.outerFlags,
+        plaintext: Uint8List(0),
+        decryptTimeUs: meta.elapsedUs,
+        queueDepth: qDepth,
+        droppedDelta: droppedDelta,
+        receivedAtUs: _monotonicClock.elapsedMicroseconds,
+        isNativeDecoded: true,
+        nativeTextureId: meta.textureId >= 0 ? meta.textureId : null,
+        nativeWidth: meta.width,
+        nativeHeight: meta.height,
+        nativeRendered: meta.rendered,
+        nativeCodecId: meta.codecId,
+        nativeFrameFlags: meta.frameFlags,
+        nativeCodecError: codecError,
+      ),
+    );
   }
 
   void _emitError({
@@ -759,45 +947,100 @@ class FrameDecryptIsolate {
       return;
     }
 
+    if (_useFusedNative || NativeAeadBridge.debugFusedDecryptOverride != null) {
+      final fused = await NativeAeadBridge.decryptAndDecodeFused(
+        _sessionId,
+        _fusedDecoderId,
+        rawWirePacket,
+      );
+      sw.stop();
+      if (_disposed) return;
+
+      if (fused.errorKind == 'fallback') {
+        _fallbackFromNativeToDartWorker(rawWirePacket, seq);
+        return;
+      }
+      final FusedDecodeMetadata? meta = fused.meta;
+      if (meta == null) {
+        _finishNativeJob(() {
+          _emitError(seq: seq, nonceSeq: nonceSeq, reason: fused.errorKind ?? 'aead');
+        });
+        return;
+      }
+      if (meta.status == FusedDecodeStatus.decodedOk) {
+        _finishNativeJob(() {
+          _emitNativeDecodedSuccess(
+            seq: seq,
+            nonceSeq: nonceSeq,
+            meta: meta,
+          );
+        });
+        return;
+      }
+      if (meta.status == FusedDecodeStatus.codecError) {
+        _finishNativeJob(() {
+          _emitNativeDecodedSuccess(
+            seq: seq,
+            nonceSeq: nonceSeq,
+            meta: meta,
+            codecError: true,
+          );
+        });
+        return;
+      }
+      if (fused.errorKind != null) {
+        _finishNativeJob(() {
+          _emitError(seq: seq, nonceSeq: nonceSeq, reason: fused.errorKind!);
+        });
+        return;
+      }
+
+      Uint8List finalPlaintext = fused.payload ?? Uint8List(0);
+      int finalFlags = meta.outerFlags;
+      if (meta.status == FusedDecodeStatus.fragmentedPlaintext) {
+        final ProtocolPacket? completed = _localReassembler.ingestPacket(
+          header.opcode,
+          header.flags & ~ProtocolFlags.encrypted,
+          header.seq,
+          finalPlaintext,
+        );
+        if (completed == null) {
+          _finishNativeJob(() {
+            if (nonceSeq > 0) {
+              _commitVerifiedNonce(nonceSeq);
+            }
+          });
+          return;
+        }
+        finalPlaintext = completed.payload;
+        finalFlags = completed.flags;
+      }
+
+      final String? validationError =
+          validateDecryptedFramePayload(finalPlaintext, finalFlags);
+      _finishNativeJob(() {
+        if (validationError != null) {
+          _emitError(seq: seq, nonceSeq: nonceSeq, reason: validationError);
+        } else {
+          _emitSuccess(
+            seq: seq,
+            nonceSeq: nonceSeq,
+            outerFlags: finalFlags,
+            decryptTimeUs: meta.elapsedUs > 0 ? meta.elapsedUs : sw.elapsedMicroseconds,
+            plaintext: finalPlaintext,
+          );
+        }
+      });
+      return;
+    }
+
     final nativeRes =
         await NativeAeadBridge.decryptWirePacket(_fallbackKey, rawWirePacket);
     sw.stop();
     if (_disposed) return;
 
     if (nativeRes.errorKind == 'fallback') {
-      // Native AEAD failed/unavailable: spawn Dart worker BEFORE pumping queued
-      // frames so _dispatchToWorker never deadlocks on _workerSendPort == null.
-      _useNativeAead = false;
-      if (!_isolateUnavailable && _workerSendPort == null && _isolate == null) {
-        unawaited(_spawnIsolate());
-      }
-      final _DecryptFrameResult syncRes = _decryptAndValidateWireFrame(
-        rawWirePacket,
-        _fallbackKey,
-        _fallbackCipher,
-        reassembler: _localReassembler,
-      );
-      _finishNativeJob(() {
-        if (syncRes.isFragmentPending) {
-          if (syncRes.nonceSeq > 0) {
-            _commitVerifiedNonce(syncRes.nonceSeq);
-          }
-        } else if (syncRes.plaintext != null) {
-          _emitSuccess(
-            seq: seq,
-            nonceSeq: syncRes.nonceSeq,
-            outerFlags: syncRes.outerFlags,
-            decryptTimeUs: syncRes.decryptTimeUs,
-            plaintext: syncRes.plaintext!,
-          );
-        } else {
-          _emitError(
-            seq: seq,
-            nonceSeq: syncRes.nonceSeq,
-            reason: syncRes.errorKind ?? 'aead',
-          );
-        }
-      });
+      _fallbackFromNativeToDartWorker(rawWirePacket, seq);
       return;
     }
 
@@ -845,6 +1088,43 @@ class FrameDecryptIsolate {
           outerFlags: finalFlags,
           decryptTimeUs: sw.elapsedMicroseconds,
           plaintext: finalPlaintext,
+        );
+      }
+    });
+  }
+
+  void _fallbackFromNativeToDartWorker(Uint8List rawWirePacket, int seq) {
+    // Native AEAD failed/unavailable: spawn Dart worker BEFORE pumping queued
+    // frames so _dispatchToWorker never deadlocks on _workerSendPort == null.
+    _useNativeAead = false;
+    _useFusedNative = false;
+    if (!_isolateUnavailable && _workerSendPort == null && _isolate == null) {
+      unawaited(_spawnIsolate());
+    }
+    final _DecryptFrameResult syncRes = _decryptAndValidateWireFrame(
+      rawWirePacket,
+      _fallbackKey,
+      _fallbackCipher,
+      reassembler: _localReassembler,
+    );
+    _finishNativeJob(() {
+      if (syncRes.isFragmentPending) {
+        if (syncRes.nonceSeq > 0) {
+          _commitVerifiedNonce(syncRes.nonceSeq);
+        }
+      } else if (syncRes.plaintext != null) {
+        _emitSuccess(
+          seq: seq,
+          nonceSeq: syncRes.nonceSeq,
+          outerFlags: syncRes.outerFlags,
+          decryptTimeUs: syncRes.decryptTimeUs,
+          plaintext: syncRes.plaintext!,
+        );
+      } else {
+        _emitError(
+          seq: seq,
+          nonceSeq: syncRes.nonceSeq,
+          reason: syncRes.errorKind ?? 'aead',
         );
       }
     });
@@ -985,6 +1265,11 @@ class FrameDecryptIsolate {
     _pendingFragments.clear();
     _inflightSeq = null;
     _inflightNonceSeq = null;
+
+    if (_useFusedNative) {
+      _useFusedNative = false;
+      unawaited(NativeAeadBridge.unregisterSessionKey(_sessionId));
+    }
 
     unawaited(_localSyncSub?.cancel());
     _localSyncSub = null;

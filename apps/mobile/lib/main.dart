@@ -3,10 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_riverpod/legacy.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
 import 'security/biometric_security_gate.dart';
@@ -22,905 +22,34 @@ import 'services/hive_box_guard.dart';
 import 'services/host_connection_client.dart';
 import 'services/lan_discovery_service.dart';
 import 'services/os_integrations_manager.dart';
+import 'services/zero_gc_video_pipeline.dart';
+import 'state/fleet_state.dart';
 import 'theme/fluid_theme.dart';
 import 'ui/adaptive_layout_builder.dart';
 import 'ui/ai_companion_tab.dart';
 import 'ui/connection_diagnostics_sheet.dart';
+import 'ui/dialogs/host_dialogs.dart';
+import 'ui/fleet/fleet_empty_states.dart';
 import 'ui/fullscreen_stream_page.dart';
 import 'ui/host_snapshot_preview.dart';
 import 'ui/onboarding_sheet.dart';
 import 'ui/responsive_device_card.dart';
 import 'ui/settings_command_deck.dart';
+import 'ui/terminal/terminal_console_tab.dart';
 import 'ui/viewport_stream_widget.dart';
 
+export 'state/fleet_state.dart';
 export 'ui/fullscreen_stream_page.dart';
 
-const String _kGhostDevicesBox = 'ghost_devices';
-const String _kSavedHostsKey = 'saved_hosts_v1';
-const String _kGlobalSecretKey = '__global_pairing_secret__';
-const String _kHostSecretPrefix = '__secret_';
-const String _kHostCertPrefix = '__cert_';
 const Color _kDangerColor = Color(0xFFFF3B5C);
-
-// =====================================================================
-// CREDENTIAL & FLEET PERSISTENCE HELPERS
-// =====================================================================
-Box? _resolveSecretBox() {
-  if (Hive.isBoxOpen(kVaultSecretsBoxName)) {
-    return Hive.box(kVaultSecretsBoxName);
-  }
-  if (Hive.isBoxOpen(_kGhostDevicesBox)) {
-    return Hive.box(_kGhostDevicesBox);
-  }
-  return null;
-}
-
-void _migrateLegacySecretsIfNeeded() {
-  if (!Hive.isBoxOpen(kVaultSecretsBoxName) ||
-      !Hive.isBoxOpen(_kGhostDevicesBox)) {
-    return;
-  }
-  final legacyBox = Hive.box(_kGhostDevicesBox);
-  if (legacyBox.isEmpty) return;
-
-  // Fast zero-allocation scan: skip migration entirely when no legacy secret keys exist.
-  List<dynamic>? keysToMigrate;
-  for (final k in legacyBox.keys) {
-    final keyStr = k.toString();
-    if (keyStr == _kGlobalSecretKey || keyStr.startsWith(_kHostSecretPrefix)) {
-      (keysToMigrate ??= <dynamic>[]).add(k);
-    }
-  }
-  if (keysToMigrate == null) return;
-
-  final vaultBox = Hive.box(kVaultSecretsBoxName);
-  for (final key in keysToMigrate) {
-    final val = legacyBox.get(key);
-    if (val is String) {
-      final trimmed = val.trim();
-      if (trimmed.isNotEmpty &&
-          trimmed != SecureSecretStore.legacySentinel &&
-          !vaultBox.containsKey(key)) {
-        if (appSecretStore.hasOpenVault) {
-          if (key == _kGlobalSecretKey) {
-            unawaited(
-              appSecretStore.saveToken(SecureSecretStore.globalHostKey, trimmed),
-            );
-          } else {
-            unawaited(
-              appSecretStore.saveToken(
-                key.toString().substring(_kHostSecretPrefix.length),
-                trimmed,
-              ),
-            );
-          }
-        } else {
-          vaultBox.put(key, trimmed);
-        }
-      }
-    }
-    legacyBox.delete(key);
-  }
-}
-
-String loadGlobalPairingSecret() {
-  _migrateLegacySecretsIfNeeded();
-  if (appSecretStore.hasOpenVault) {
-    final ksVal = appSecretStore.getToken(SecureSecretStore.globalHostKey);
-    if (ksVal != null && ksVal.isNotEmpty) return ksVal;
-  }
-  final box = _resolveSecretBox();
-  if (box == null) return '';
-  final val = box.get(_kGlobalSecretKey);
-  if (val is String) {
-    final trimmed = val.trim();
-    if (trimmed.isNotEmpty && trimmed != SecureSecretStore.legacySentinel) {
-      return trimmed;
-    }
-  }
-  return '';
-}
-
-String loadHostPairingSecret(String ip) {
-  _migrateLegacySecretsIfNeeded();
-  final cleanIp = ip.trim();
-  if (cleanIp.isNotEmpty && appSecretStore.hasOpenVault) {
-    final ksVal = appSecretStore.getToken(cleanIp);
-    if (ksVal != null && ksVal.isNotEmpty) return ksVal;
-  }
-  final box = _resolveSecretBox();
-  if (box == null) return loadGlobalPairingSecret();
-  if (cleanIp.isNotEmpty) {
-    final hostSecret = box.get('$_kHostSecretPrefix$cleanIp');
-    if (hostSecret is String) {
-      final trimmed = hostSecret.trim();
-      if (trimmed.isNotEmpty && trimmed != SecureSecretStore.legacySentinel) {
-        return trimmed;
-      }
-    }
-  }
-  return loadGlobalPairingSecret();
-}
-
-String loadHostCertFingerprint(String ip) {
-  final cleanIp = ip.trim();
-  if (cleanIp.isEmpty) return '';
-  final ksFp = appSecretStore.getCertFingerprint(cleanIp);
-  if (ksFp != null && ksFp.isNotEmpty) return ksFp;
-  final box = _resolveSecretBox();
-  final raw = box?.get('$_kHostCertPrefix$cleanIp');
-  if (raw is String && raw.trim() != SecureSecretStore.legacySentinel) {
-    return raw.trim();
-  }
-  return '';
-}
-
-void saveHostPairingSecret(
-  String ip,
-  String secret, {
-  String? certFingerprint,
-}) {
-  _migrateLegacySecretsIfNeeded();
-  final trimmed = secret.trim();
-  final cleanIp = ip.trim();
-  final cleanFp = (certFingerprint ?? '').trim().toLowerCase();
-
-  if (appSecretStore.hasOpenVault) {
-    if (cleanIp.isNotEmpty) {
-      unawaited(appSecretStore.saveToken(cleanIp, trimmed));
-      if (trimmed.isEmpty && Hive.isBoxOpen(kVaultSecretsBoxName)) {
-        unawaited(Hive.box(kVaultSecretsBoxName).delete('$_kHostSecretPrefix$cleanIp'));
-      }
-      if (cleanFp.isNotEmpty) {
-        unawaited(appSecretStore.saveCertFingerprint(cleanIp, cleanFp));
-      }
-    }
-    if (trimmed.isNotEmpty) {
-      unawaited(
-        appSecretStore.saveToken(SecureSecretStore.globalHostKey, trimmed),
-      );
-    }
-    return;
-  }
-
-  final box = _resolveSecretBox();
-  if (box == null) return;
-  if (cleanIp.isNotEmpty) {
-    if (trimmed.isEmpty) {
-      box.delete('$_kHostSecretPrefix$cleanIp');
-    } else {
-      box.put('$_kHostSecretPrefix$cleanIp', trimmed);
-    }
-    if (cleanFp.isNotEmpty) {
-      box.put('$_kHostCertPrefix$cleanIp', cleanFp);
-    }
-  }
-  if (trimmed.isNotEmpty) {
-    box.put(_kGlobalSecretKey, trimmed);
-  }
-}
-
-void deleteHostPairingSecret(String ip) {
-  final cleanIp = ip.trim();
-  if (cleanIp.isEmpty) return;
-  unawaited(appSecretStore.deleteHostSecrets(cleanIp));
-  for (final boxName in [kVaultSecretsBoxName, _kGhostDevicesBox]) {
-    if (!Hive.isBoxOpen(boxName)) continue;
-    final box = Hive.box(boxName);
-    box.delete('$_kHostSecretPrefix$cleanIp');
-    box.delete('$_kHostCertPrefix$cleanIp');
-  }
-}
-
-Future<void> purgeAllPairingSecrets() async {
-  await appSecretStore.clearAll();
-  for (final boxName in [kVaultSecretsBoxName, _kGhostDevicesBox]) {
-    if (!Hive.isBoxOpen(boxName)) continue;
-    final box = Hive.box(boxName);
-    final keys = box.keys
-        .where((k) {
-          final keyStr = k.toString();
-          return keyStr == _kGlobalSecretKey ||
-              keyStr.startsWith(_kHostSecretPrefix) ||
-              keyStr.startsWith(_kHostCertPrefix);
-        })
-        .toList(growable: false);
-    if (keys.isNotEmpty) {
-      await box.deleteAll(keys);
-    }
-  }
-}
-
-final globalPairingSecretProvider =
-    StateProvider<String>((ref) => loadGlobalPairingSecret());
-
-// =====================================================================
-// STATE MODELS & RIVERPOD STATE MANAGERS
-// =====================================================================
-class HostState {
-  final String id;
-  final String name;
-  final String ip;
-  final int wsPort;
-  final String mac;
-  final bool isOnline;
-  final int cpuUsage;
-  final int ramUsage;
-  final int diskUsage;
-  final int cpuCores;
-  final double ramUsedGb;
-  final double ramTotalGb;
-  final int uptimeSec;
-  final bool viewOnlyMode;
-  final String osName;
-  final String sharedSecret;
-  final bool useTls;
-  final String certFingerprint;
-  final int? latencyMs;
-  final bool isPinned;
-
-  HostState({
-    required this.id,
-    required this.name,
-    required this.ip,
-    this.wsPort = 8765,
-    required this.mac,
-    required this.isOnline,
-    this.cpuUsage = 0,
-    this.ramUsage = 0,
-    this.diskUsage = 0,
-    this.cpuCores = 0,
-    this.ramUsedGb = 0.0,
-    this.ramTotalGb = 0.0,
-    this.uptimeSec = 0,
-    this.viewOnlyMode = false,
-    this.osName = '',
-    this.sharedSecret = '',
-    this.useTls = false,
-    this.certFingerprint = '',
-    this.latencyMs,
-    this.isPinned = false,
-  });
-
-  HostState copyWith({
-    String? id,
-    String? name,
-    String? ip,
-    int? wsPort,
-    String? mac,
-    bool? isOnline,
-    int? cpuUsage,
-    int? ramUsage,
-    int? diskUsage,
-    int? cpuCores,
-    double? ramUsedGb,
-    double? ramTotalGb,
-    int? uptimeSec,
-    bool? viewOnlyMode,
-    String? osName,
-    String? sharedSecret,
-    bool? useTls,
-    String? certFingerprint,
-    int? latencyMs,
-    bool clearLatency = false,
-    bool? isPinned,
-  }) {
-    return HostState(
-      id: id ?? this.id,
-      name: name ?? this.name,
-      ip: ip ?? this.ip,
-      wsPort: wsPort ?? this.wsPort,
-      mac: mac ?? this.mac,
-      isOnline: isOnline ?? this.isOnline,
-      cpuUsage: cpuUsage ?? this.cpuUsage,
-      ramUsage: ramUsage ?? this.ramUsage,
-      diskUsage: diskUsage ?? this.diskUsage,
-      cpuCores: cpuCores ?? this.cpuCores,
-      ramUsedGb: ramUsedGb ?? this.ramUsedGb,
-      ramTotalGb: ramTotalGb ?? this.ramTotalGb,
-      uptimeSec: uptimeSec ?? this.uptimeSec,
-      viewOnlyMode: viewOnlyMode ?? this.viewOnlyMode,
-      osName: osName ?? this.osName,
-      sharedSecret: sharedSecret ?? this.sharedSecret,
-      useTls: useTls ?? this.useTls,
-      certFingerprint: certFingerprint ?? this.certFingerprint,
-      latencyMs: clearLatency ? null : (latencyMs ?? this.latencyMs),
-      isPinned: isPinned ?? this.isPinned,
-    );
-  }
-
-  Map<String, dynamic> toSavedMap() => <String, dynamic>{
-        'id': id,
-        'name': name,
-        'ip': ip,
-        'wsPort': wsPort,
-        'mac': mac,
-        'osName': osName,
-        'useTls': useTls,
-        if (isPinned) 'isPinned': true,
-      };
-
-  static HostState? fromSavedMap(Map<dynamic, dynamic> raw) {
-    final ip = (raw['ip'] ?? '').toString().trim();
-    if (!NetworkValidators.isValidIpOrHost(ip)) return null;
-    final id = (raw['id'] ?? 'PC-${ip.replaceAll('.', '-')}').toString().trim();
-    if (id.isEmpty) return null;
-    final nameRaw = (raw['name'] ?? '').toString().trim();
-    final name = nameRaw.isNotEmpty
-        ? NetworkValidators.sanitizeLabel(nameRaw)
-        : 'PC-$ip';
-    final portRaw = raw['wsPort'];
-    final wsPort =
-        portRaw is int && NetworkValidators.isValidPort(portRaw) ? portRaw : 8765;
-    final macRaw = (raw['mac'] ?? '').toString().trim();
-    final mac = NetworkValidators.normalizeMac(macRaw) ?? '00:00:00:00:00:00';
-    final osName = NetworkValidators.sanitizeLabel(
-      (raw['osName'] ?? '').toString(),
-    );
-    final useTls = raw['useTls'] == true;
-    final isPinned = raw['isPinned'] == true;
-
-    // Cold-start hosts begin offline until an active heartbeat confirms reachability.
-    return HostState(
-      id: id,
-      name: name,
-      ip: ip,
-      wsPort: wsPort,
-      mac: mac,
-      isOnline: false,
-      osName: osName,
-      sharedSecret: loadHostPairingSecret(ip),
-      useTls: useTls,
-      certFingerprint: loadHostCertFingerprint(ip),
-      isPinned: isPinned,
-    );
-  }
-}
-
-final fleetProvider =
-    StateNotifierProvider<FleetNotifier, List<HostState>>((ref) {
-  return FleetNotifier();
-});
-
-class FleetNotifier extends StateNotifier<List<HostState>> {
-  FleetNotifier({Box? hostBoxOverride})
-      : _hostBoxOverride = hostBoxOverride,
-        super(const []) {
-    _hydrateSavedHosts();
-  }
-
-  final Box? _hostBoxOverride;
-  DateTime _lastHomeWidgetSync = DateTime.fromMillisecondsSinceEpoch(0);
-
-  Box? get _hostBox {
-    if (_hostBoxOverride != null && _hostBoxOverride.isOpen) {
-      return _hostBoxOverride;
-    }
-    if (Hive.isBoxOpen(_kGhostDevicesBox)) {
-      return Hive.box(_kGhostDevicesBox);
-    }
-    return null;
-  }
-
-  void _hydrateSavedHosts() {
-    final box = _hostBox;
-    if (box == null) return;
-
-    final List<HostState> restored = [];
-    final Set<String> seenIps = {};
-    final rawSaved = box.get(_kSavedHostsKey);
-
-    if (rawSaved is List) {
-      for (final item in rawSaved) {
-        if (item is Map) {
-          final parsed = HostState.fromSavedMap(item);
-          if (parsed != null && seenIps.add(parsed.ip)) {
-            restored.add(parsed);
-          }
-        }
-      }
-    } else {
-      // Import legacy device map entries from prior versions if saved_hosts_v1 is absent.
-      for (final key in box.keys) {
-        if (key.toString().startsWith('__')) continue;
-        final val = box.get(key);
-        if (val is Map) {
-          final parsed = HostState.fromSavedMap(val);
-          if (parsed != null && seenIps.add(parsed.ip)) {
-            restored.add(parsed);
-          }
-        }
-      }
-    }
-
-    if (restored.isNotEmpty) {
-      state = restored;
-      if (rawSaved is! List) {
-        _persistHosts();
-      }
-    }
-  }
-
-  void _persistHosts() {
-    final box = _hostBox;
-    if (box == null) return;
-    final serialized = state.map((h) => h.toSavedMap()).toList(growable: false);
-    unawaited(box.put(_kSavedHostsKey, serialized));
-  }
-
-  void addHost(HostState host) {
-    final cleanIp = host.ip.trim();
-    final safeName = NetworkValidators.sanitizeLabel(
-      host.name.trim().isNotEmpty ? host.name : 'PC-$cleanIp',
-    );
-    final safeMac =
-        NetworkValidators.normalizeMac(host.mac) ?? '00:00:00:00:00:00';
-    final effectiveSecret = host.sharedSecret.trim().isNotEmpty
-        ? host.sharedSecret.trim()
-        : loadHostPairingSecret(cleanIp);
-    final effectiveFp = host.certFingerprint.trim().isNotEmpty
-        ? host.certFingerprint.trim().toLowerCase()
-        : loadHostCertFingerprint(cleanIp);
-
-    final hydrated = host.copyWith(
-      name: safeName,
-      ip: cleanIp,
-      mac: safeMac,
-      sharedSecret: effectiveSecret,
-      certFingerprint: effectiveFp,
-    );
-    if (effectiveSecret.isNotEmpty || effectiveFp.isNotEmpty) {
-      saveHostPairingSecret(
-        cleanIp,
-        effectiveSecret,
-        certFingerprint: effectiveFp,
-      );
-    }
-
-    state = [
-      ...state.where((h) => h.id != hydrated.id && h.ip != hydrated.ip),
-      hydrated,
-    ];
-    _persistHosts();
-  }
-
-  void editHost(
-    String id, {
-    required String name,
-    required String ip,
-    required int wsPort,
-    required String mac,
-    String? sharedSecret,
-    bool? useTls,
-    String? certFingerprint,
-  }) {
-    final index = state.indexWhere((h) => h.id == id);
-    if (index < 0) return;
-    final existing = state[index];
-    final nextIp = ip.trim();
-    final nextName = NetworkValidators.sanitizeLabel(
-      name.trim().isNotEmpty ? name : 'PC-$nextIp',
-    );
-    final nextMac =
-        NetworkValidators.normalizeMac(mac) ?? '00:00:00:00:00:00';
-    final nextTls = useTls ?? existing.useTls;
-    String nextFp = (certFingerprint != null && certFingerprint.trim().isNotEmpty)
-        ? certFingerprint.trim().toLowerCase()
-        : existing.certFingerprint;
-
-    final String? providedSecret =
-        (sharedSecret != null && sharedSecret.trim().isNotEmpty)
-            ? sharedSecret.trim()
-            : null;
-    String nextSecret = existing.sharedSecret;
-    if (existing.ip != nextIp) {
-      HostConnectionPool.instance.invalidate(existing.ip);
-      deleteHostPairingSecret(existing.ip);
-      final String migratedSecret = providedSecret ?? existing.sharedSecret;
-      if (migratedSecret.isNotEmpty || nextFp.isNotEmpty) {
-        saveHostPairingSecret(
-          nextIp,
-          migratedSecret,
-          certFingerprint: nextFp,
-        );
-      }
-      // Preserve migratedSecret in memory immediately without racing async Keystore sealing.
-      nextSecret = migratedSecret.isNotEmpty
-          ? migratedSecret
-          : loadHostPairingSecret(nextIp);
-      if (nextFp.isEmpty) {
-        nextFp = loadHostCertFingerprint(nextIp);
-      }
-    } else if (providedSecret != null) {
-      nextSecret = providedSecret;
-      saveHostPairingSecret(nextIp, nextSecret, certFingerprint: nextFp);
-    } else {
-      nextSecret = existing.sharedSecret.isNotEmpty
-          ? existing.sharedSecret
-          : loadHostPairingSecret(nextIp);
-      if (nextFp.isEmpty) {
-        nextFp = loadHostCertFingerprint(nextIp);
-      }
-    }
-    HostConnectionPool.instance.invalidate(nextIp);
-
-    final updated = existing.copyWith(
-      name: nextName,
-      ip: nextIp,
-      wsPort: wsPort,
-      mac: nextMac,
-      sharedSecret: nextSecret,
-      useTls: nextTls,
-      certFingerprint: nextFp,
-    );
-
-    final nextList = [...state];
-    nextList[index] = updated;
-    state = nextList;
-    _persistHosts();
-  }
-
-  void removeHost(String id, {bool purgeSecret = true}) {
-    final target = state.where((h) => h.id == id).toList(growable: false);
-    if (target.isEmpty) return;
-    HostConnectionPool.instance.invalidate(target.first.ip);
-    if (purgeSecret) {
-      deleteHostPairingSecret(target.first.ip);
-    }
-    final box = _hostBox;
-    if (box != null && box.containsKey(id)) {
-      unawaited(box.delete(id));
-    }
-    state = state.where((h) => h.id != id).toList(growable: false);
-    _persistHosts();
-  }
-
-  void togglePinHost(String id) {
-    bool changed = false;
-    final nextList = <HostState>[
-      for (final h in state)
-        if (h.id == id)
-          (() {
-            changed = true;
-            return h.copyWith(isPinned: !h.isPinned);
-          })()
-        else
-          h,
-    ];
-    if (changed) {
-      state = nextList;
-      _persistHosts();
-    }
-  }
-
-  void setHostPinned(String id, bool pinned) {
-    bool changed = false;
-    final nextList = <HostState>[
-      for (final h in state)
-        if (h.id == id && h.isPinned != pinned)
-          (() {
-            changed = true;
-            return h.copyWith(isPinned: pinned);
-          })()
-        else
-          h,
-    ];
-    if (changed) {
-      state = nextList;
-      _persistHosts();
-    }
-  }
-
-  void mergeDiscoveredMetadata(
-    String ip, {
-    String? mac,
-    String? osName,
-    int? latencyMs,
-    bool? isOnline,
-  }) {
-    final String cleanMac =
-        mac != null ? (NetworkValidators.normalizeMac(mac) ?? '') : '';
-    final String cleanOs = osName != null
-        ? NetworkValidators.sanitizeLabel(osName)
-        : '';
-    bool stateChanged = false;
-    bool persistNeeded = false;
-    final nextList = <HostState>[
-      for (final h in state)
-        if (h.ip == ip)
-          (() {
-            final nextOnline = isOnline ?? h.isOnline;
-            final nextLat = latencyMs ?? h.latencyMs;
-            final nextMac =
-                (cleanMac.isNotEmpty && h.mac == '00:00:00:00:00:00')
-                    ? cleanMac
-                    : h.mac;
-            final nextOs =
-                (cleanOs.isNotEmpty &&
-                        cleanOs != 'Unknown' &&
-                        h.osName.trim().isEmpty)
-                    ? cleanOs
-                    : h.osName;
-            if (nextMac != h.mac || nextOs != h.osName) {
-              persistNeeded = true;
-            }
-            if (nextOnline == h.isOnline &&
-                nextLat == h.latencyMs &&
-                nextMac == h.mac &&
-                nextOs == h.osName) {
-              return h;
-            }
-            stateChanged = true;
-            return h.copyWith(
-              isOnline: nextOnline,
-              latencyMs: nextLat,
-              mac: nextMac,
-              osName: nextOs,
-            );
-          })()
-        else
-          h,
-    ];
-    if (stateChanged) {
-      state = nextList;
-    }
-    if (persistNeeded) {
-      _persistHosts();
-    }
-  }
-
-  void clearAllHostSecrets() {
-    HostConnectionPool.instance.disposeAll();
-    state = [
-      for (final h in state)
-        h.copyWith(sharedSecret: '', certFingerprint: ''),
-    ];
-  }
-
-  void updateHost(
-    String id, {
-    bool? isOnline,
-    int? cpu,
-    int? ram,
-    int? latencyMs,
-    bool clearLatency = false,
-  }) {
-    bool changed = false;
-    final nextList = <HostState>[
-      for (final h in state)
-        if (h.id == id)
-          (() {
-            final nextOnline = isOnline ?? h.isOnline;
-            final nextCpu = cpu ?? h.cpuUsage;
-            final nextRam = ram ?? h.ramUsage;
-            final nextLat = clearLatency ? null : (latencyMs ?? h.latencyMs);
-            if (nextOnline == h.isOnline &&
-                nextCpu == h.cpuUsage &&
-                nextRam == h.ramUsage &&
-                nextLat == h.latencyMs) {
-              return h;
-            }
-            changed = true;
-            return h.copyWith(
-              isOnline: nextOnline,
-              cpuUsage: nextCpu,
-              ramUsage: nextRam,
-              latencyMs: nextLat,
-              clearLatency: clearLatency,
-            );
-          })()
-        else
-          h,
-    ];
-    if (changed) {
-      state = nextList;
-    }
-  }
-
-  void updateLatencyByIp(String ip, int? latencyMs, {bool? isOnline}) {
-    bool changed = false;
-    final nextList = <HostState>[
-      for (final h in state)
-        if (h.ip == ip)
-          (() {
-            final nextOnline = isOnline ?? (latencyMs != null);
-            if (h.latencyMs == latencyMs && h.isOnline == nextOnline) {
-              return h;
-            }
-            changed = true;
-            return h.copyWith(
-              latencyMs: latencyMs,
-              clearLatency: latencyMs == null,
-              isOnline: nextOnline,
-            );
-          })()
-        else
-          h,
-    ];
-    if (changed) {
-      state = nextList;
-    }
-  }
-
-  void setHostSecret(String ip, String secret, {String? certFingerprint}) {
-    saveHostPairingSecret(ip, secret, certFingerprint: certFingerprint);
-    HostConnectionPool.instance.invalidate(ip);
-    state = [
-      for (final h in state)
-        if (h.ip == ip)
-          h.copyWith(
-            sharedSecret: secret.trim(),
-            certFingerprint: (certFingerprint != null &&
-                    certFingerprint.trim().isNotEmpty)
-                ? certFingerprint.trim().toLowerCase()
-                : h.certFingerprint,
-          )
-        else
-          h,
-    ];
-  }
-
-  void updateTelemetryByIp(String ip, Map<String, dynamic> data) {
-    final cpuRaw = data['cpu_percent'];
-    final ramRaw = data['ram_percent'];
-    final diskRaw = data['disk_percent'];
-    final coresRaw = data['cpu_cores'];
-    final ramUsedRaw = data['ram_used_gb'];
-    final ramTotalRaw = data['ram_total_gb'];
-    final uptimeRaw = data['uptime_sec'];
-    final viewOnlyRaw = data['view_only_mode'];
-    final osRaw = data['os'];
-
-    final cpuVal = (cpuRaw is num && cpuRaw.isFinite)
-        ? cpuRaw.round().clamp(0, 100)
-        : null;
-    final ramVal = (ramRaw is num && ramRaw.isFinite)
-        ? ramRaw.round().clamp(0, 100)
-        : null;
-    final diskVal = (diskRaw is num && diskRaw.isFinite)
-        ? diskRaw.round().clamp(0, 100)
-        : null;
-    final coresVal =
-        (coresRaw is num && coresRaw.isFinite) ? coresRaw.toInt() : null;
-    final ramUsedVal =
-        (ramUsedRaw is num && ramUsedRaw.isFinite) ? ramUsedRaw.toDouble() : null;
-    final ramTotalVal = (ramTotalRaw is num && ramTotalRaw.isFinite)
-        ? ramTotalRaw.toDouble()
-        : null;
-    final uptimeVal =
-        (uptimeRaw is num && uptimeRaw.isFinite) ? uptimeRaw.toInt() : null;
-    final viewOnlyVal = viewOnlyRaw is bool ? viewOnlyRaw : null;
-    final osVal =
-        osRaw is String && osRaw.trim().isNotEmpty ? osRaw.trim() : null;
-
-    final hostnameRaw = data['hostname'];
-    final hostname = hostnameRaw is String
-        ? NetworkValidators.sanitizeLabel(hostnameRaw)
-        : '';
-    final macRaw = data['mac'];
-    final reportedMac = macRaw is String
-        ? (NetworkValidators.normalizeMac(macRaw) ?? '')
-        : '';
-
-    bool persistentMetadataChanged = false;
-    bool stateChanged = false;
-    final nextList = <HostState>[
-      for (final h in state)
-        if (h.ip == ip)
-          (() {
-            final placeholderName = h.name.startsWith('Host PC') ||
-                h.name.startsWith('PC-') ||
-                h.name == h.id;
-            final nextName =
-                (placeholderName && hostname.isNotEmpty) ? hostname : h.name;
-            final nextMac =
-                (reportedMac.isNotEmpty && h.mac == '00:00:00:00:00:00')
-                    ? reportedMac
-                    : h.mac;
-            if (nextName != h.name ||
-                nextMac != h.mac ||
-                (osVal != null && osVal != h.osName)) {
-              persistentMetadataChanged = true;
-            }
-            final nextCpu = cpuVal ?? h.cpuUsage;
-            final nextRam = ramVal ?? h.ramUsage;
-            final nextDisk = diskVal ?? h.diskUsage;
-            final nextCores = coresVal ?? h.cpuCores;
-            final nextRamUsed = ramUsedVal ?? h.ramUsedGb;
-            final nextRamTotal = ramTotalVal ?? h.ramTotalGb;
-            final nextUptime = uptimeVal ?? h.uptimeSec;
-            final nextViewOnly = viewOnlyVal ?? h.viewOnlyMode;
-            final nextOs = osVal ?? h.osName;
-            if (nextName == h.name &&
-                nextMac == h.mac &&
-                h.isOnline &&
-                nextCpu == h.cpuUsage &&
-                nextRam == h.ramUsage &&
-                nextDisk == h.diskUsage &&
-                nextCores == h.cpuCores &&
-                nextRamUsed == h.ramUsedGb &&
-                nextRamTotal == h.ramTotalGb &&
-                nextUptime == h.uptimeSec &&
-                nextViewOnly == h.viewOnlyMode &&
-                nextOs == h.osName) {
-              return h;
-            }
-            stateChanged = true;
-            return h.copyWith(
-              name: nextName,
-              mac: nextMac,
-              isOnline: true,
-              cpuUsage: nextCpu,
-              ramUsage: nextRam,
-              diskUsage: nextDisk,
-              cpuCores: nextCores,
-              ramUsedGb: nextRamUsed,
-              ramTotalGb: nextRamTotal,
-              uptimeSec: nextUptime,
-              viewOnlyMode: nextViewOnly,
-              osName: nextOs,
-            );
-          })()
-        else
-          h,
-    ];
-    if (stateChanged) {
-      state = nextList;
-    }
-
-    if (persistentMetadataChanged) {
-      _persistHosts();
-    }
-
-    final now = DateTime.now();
-    if ((Platform.isAndroid || Platform.isIOS) &&
-        now.difference(_lastHomeWidgetSync).inSeconds >= 5) {
-      _lastHomeWidgetSync = now;
-      final displayHost = state.where((h) => h.ip == ip).firstOrNull;
-      try {
-        unawaited(
-          OsIntegrationsManager.instance
-              .updateHomeScreenWidget(
-                hostName: displayHost?.name ??
-                    (hostname.isNotEmpty ? hostname : 'Host PC'),
-                hostIp: ip,
-                hostMac: displayHost?.mac ?? '00:00:00:00:00:00',
-                isOnline: true,
-                cpuUsage: (cpuVal ?? 0).toDouble(),
-                ramUsage: (ramVal ?? 0).toDouble(),
-              )
-              .catchError((_) {}),
-        );
-      } catch (_) {}
-    }
-  }
-}
-
-final selectedHostIdProvider = StateProvider<String>((ref) => '');
-
-class CommandLogItem {
-  static int _nextId = 1;
-  final int id;
-  final String timestamp;
-  final String hostName;
-  final String command;
-  final String status;
-  final bool isError;
-
-  CommandLogItem({
-    int? id,
-    required this.timestamp,
-    required this.hostName,
-    required this.command,
-    required this.status,
-    this.isError = false,
-  }) : id = id ?? (_nextId++);
-}
 
 // =====================================================================
 // ROOT APPLICATION ENTRY WITH PERSISTENCE & CLAMPED ACCESSIBILITY SCALER
 // =====================================================================
 final RegExp _kSixDigitPinRegex = RegExp(r'^\d{6}$');
+
+bool _hiveInitializedByMain = false;
+bool _deferredMainBootstrapPending = false;
 
 Future<void> _openHiveBoxSafely(String boxName) async {
   try {
@@ -943,31 +72,15 @@ void main() async {
     return true;
   };
 
+  // Fast cold start: open ONLY minimal theme prefs box so frame 1 renders
+  // immediately without awaiting secondary Hive boxes or Keystore migrations.
   try {
     await Hive.initFlutter();
-    await Future.wait([
-      _openHiveBoxSafely(_kGhostDevicesBox),
-      _openHiveBoxSafely(kAppPrefsBoxName),
-      _openHiveBoxSafely(kVaultSecretsBoxName),
-      _openHiveBoxSafely(kHistoryBoxName),
-    ]);
+    _hiveInitializedByMain = true;
+    _deferredMainBootstrapPending = true;
+    await _openHiveBoxSafely(kAppPrefsBoxName);
   } catch (e) {
-    debugPrint('Hive storage bootstrap warning: $e');
-  }
-
-  try {
-    await appSecretStore.init();
-    if (Hive.isBoxOpen(_kGhostDevicesBox)) {
-      await appSecretStore.migrateLegacyPairingKeys(Hive.box(_kGhostDevicesBox));
-    }
-    if (Hive.isBoxOpen(kVaultSecretsBoxName)) {
-      await appSecretStore.migrateLegacyPairingKeys(
-        Hive.box(kVaultSecretsBoxName),
-      );
-    }
-    _migrateLegacySecretsIfNeeded();
-  } catch (e) {
-    debugPrint('SecureSecretStore bootstrap warning: $e');
+    debugPrint('Hive theme bootstrap warning: $e');
   }
 
   runApp(const ProviderScope(child: AINetControllerApp()));
@@ -989,12 +102,16 @@ class AINetControllerApp extends ConsumerWidget {
       theme: CyberTheme.fromPalette(palette),
       builder: (context, child) {
         final mq = MediaQuery.of(context);
-        return MediaQuery(
-          data: mq.copyWith(
-            textScaler: FluidSize.clampedTextScaler(context),
-            disableAnimations: reducedMotion || mq.disableAnimations,
+        final metrics = FluidMetricsData.compute(mq.size, mq.textScaler);
+        return FluidMetrics(
+          data: metrics,
+          child: MediaQuery(
+            data: mq.copyWith(
+              textScaler: metrics.clampedTextScaler,
+              disableAnimations: reducedMotion || mq.disableAnimations,
+            ),
+            child: child ?? const SizedBox.shrink(),
           ),
-          child: child ?? const SizedBox.shrink(),
         );
       },
       home: const MainAdaptiveScreen(),
@@ -1014,6 +131,54 @@ class MainAdaptiveScreen extends ConsumerStatefulWidget {
 
 enum _FleetStatusFilter { all, online, sleeping, pinned }
 
+typedef _FleetStructuralHost = ({
+  String id,
+  String name,
+  String ip,
+  String mac,
+  String osName,
+  bool isOnline,
+  bool isPinned,
+  int? sortLatency,
+});
+
+@immutable
+class _FleetStructureSnapshot {
+  final List<_FleetStructuralHost> items;
+
+  const _FleetStructureSnapshot(this.items);
+
+  factory _FleetStructureSnapshot.from(
+    List<HostState> hosts, {
+    required bool includeLatency,
+  }) {
+    return _FleetStructureSnapshot(
+      hosts
+          .map(
+            (h) => (
+              id: h.id,
+              name: h.name,
+              ip: h.ip,
+              mac: h.mac,
+              osName: h.osName,
+              isOnline: h.isOnline,
+              isPinned: h.isPinned,
+              sortLatency: includeLatency ? h.latencyMs : null,
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is _FleetStructureSnapshot && listEquals(other.items, items));
+
+  @override
+  int get hashCode => Object.hashAll(items);
+}
+
 class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
   static const MethodChannel _deeplinkChannel =
       MethodChannel('com.cst.autonomouslan/deeplink');
@@ -1028,10 +193,17 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
   bool _showFleetSearch = false;
   bool _isScanning = false;
   bool _isPinging = false;
+  bool _scrollHighRefreshHeld = false;
+  bool _deferredBootstrapStarted = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_deferredStartupBootstrap());
+      }
+    });
     unawaited(ref.read(appUpdateProvider.notifier).loadIdentity());
     unawaited(ref.read(appUpdateProvider.notifier).cleanupStaleUpdateFiles());
     if (Platform.isAndroid || Platform.isIOS) {
@@ -1044,6 +216,82 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       } catch (_) {}
       _initDeepLinkListener();
     }
+  }
+
+  Future<void> _deferredStartupBootstrap() async {
+    if (_deferredBootstrapStarted || !_deferredMainBootstrapPending) return;
+    _deferredBootstrapStarted = true;
+    _deferredMainBootstrapPending = false;
+    try {
+      await Future.wait([
+        _openHiveBoxSafely(kGhostDevicesBox),
+        _openHiveBoxSafely(kVaultSecretsBoxName),
+      ]);
+    } catch (e) {
+      debugPrint('Deferred Hive fleet bootstrap warning: $e');
+    }
+    if (!mounted) return;
+    try {
+      await appSecretStore.init();
+      final prefsBox =
+          Hive.isBoxOpen(kAppPrefsBoxName) ? Hive.box(kAppPrefsBoxName) : null;
+      final bool migrationDone =
+          prefsBox?.get('startup_migration_v2_done') == true;
+      if (!migrationDone) {
+        if (Hive.isBoxOpen(kGhostDevicesBox)) {
+          await appSecretStore.migrateLegacyPairingKeys(
+            Hive.box(kGhostDevicesBox),
+          );
+        }
+        if (Hive.isBoxOpen(kVaultSecretsBoxName)) {
+          await appSecretStore.migrateLegacyPairingKeys(
+            Hive.box(kVaultSecretsBoxName),
+          );
+        }
+        migrateLegacySecretsIfNeeded();
+        if (prefsBox != null && prefsBox.isOpen) {
+          await prefsBox.put('startup_migration_v2_done', true);
+        }
+      }
+    } catch (e) {
+      debugPrint('Deferred secret store bootstrap warning: $e');
+    }
+    if (!mounted) return;
+    ref.read(fleetProvider.notifier).reloadFromStorage();
+    final currentGlobal = ref.read(globalPairingSecretProvider);
+    if (currentGlobal.trim().isEmpty) {
+      final loaded = loadGlobalPairingSecret();
+      if (loaded.isNotEmpty) {
+        ref.read(globalPairingSecretProvider.notifier).state = loaded;
+      }
+    }
+  }
+
+  Future<void> _ensureHistoryBoxReady() async {
+    if (Hive.isBoxOpen(kHistoryBoxName)) {
+      ref.read(historyProvider.notifier).reloadFromStorage();
+      return;
+    }
+    if (!_hiveInitializedByMain) return;
+    await _openHiveBoxSafely(kHistoryBoxName);
+    if (mounted) {
+      ref.read(historyProvider.notifier).reloadFromStorage();
+    }
+  }
+
+  bool _handleFleetScrollNotification(ScrollNotification notification) {
+    if (notification is ScrollStartNotification) {
+      if (!_scrollHighRefreshHeld) {
+        _scrollHighRefreshHeld = true;
+        unawaited(NativeDisplayBridge.acquireHighRefreshRate());
+      }
+    } else if (notification is ScrollEndNotification) {
+      if (_scrollHighRefreshHeld) {
+        _scrollHighRefreshHeld = false;
+        unawaited(NativeDisplayBridge.releaseHighRefreshRate());
+      }
+    }
+    return false;
   }
 
   void _initDeepLinkListener() {
@@ -1221,6 +469,10 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
 
   @override
   void dispose() {
+    if (_scrollHighRefreshHeld) {
+      _scrollHighRefreshHeld = false;
+      unawaited(NativeDisplayBridge.releaseHighRefreshRate());
+    }
     if (Platform.isAndroid || Platform.isIOS) {
       _deeplinkChannel.setMethodCallHandler(null);
       OsIntegrationsManager.instance.clearQuickActionHandler(_handleQuickAction);
@@ -1863,7 +1115,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
 
     await showDialog<void>(
       context: context,
-      builder: (_) => _HostEditorDialog(
+      builder: (_) => HostEditorDialog(
         existing: existing,
         defaultPort: defaultPort,
         defaultSecret: defaultSecret,
@@ -2172,7 +1424,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
     final payload = await showDialog<
         ({String filePath, String noteName, String noteBody})>(
       context: context,
-      builder: (_) => _SendFileDialog(hostName: host.name),
+      builder: (_) => SendFileDialog(hostName: host.name),
     );
     if (payload == null || !mounted) return;
     final filePath = payload.filePath;
@@ -3101,18 +2353,16 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final hosts = ref.watch(fleetProvider);
-    final selectedHostId = ref.watch(selectedHostIdProvider);
-    final onlineCount = hosts.where((h) => h.isOnline).length;
+    final onlineCount = ref.watch(
+      fleetProvider.select((hosts) {
+        int count = 0;
+        for (final h in hosts) {
+          if (h.isOnline) count++;
+        }
+        return count;
+      }),
+    );
     final primary = Theme.of(context).colorScheme.primary;
-
-    HostState? selectedHost;
-    if (hosts.isNotEmpty) {
-      selectedHost = hosts.firstWhere(
-        (h) => h.id == selectedHostId,
-        orElse: () => hosts.first,
-      );
-    }
 
     final navDestinations = <AdaptiveNavItem>[
       AdaptiveNavItem(
@@ -3146,7 +2396,12 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       title: 'AI NetController',
       navItems: navDestinations,
       selectedIndex: _currentTabIndex,
-      onIndexChanged: (idx) => setState(() => _currentTabIndex = idx),
+      onIndexChanged: (idx) {
+        if (idx == 1 || idx == 3) {
+          unawaited(_ensureHistoryBoxReady());
+        }
+        setState(() => _currentTabIndex = idx);
+      },
       actions: [
         IconButton(
           tooltip: isDaylight
@@ -3187,7 +2442,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           icon: Icon(Icons.explore_outlined, color: primary, size: 20),
           onPressed: () => AdaptiveOnboardingSheet.show(
             context,
-            hostCount: hosts.length,
+            hostCount: ref.read(fleetProvider).length,
             hasAiConfigured: AiProviderId.values.any(
               (p) => p.requiresApiKey && appSecretStore.hasAiApiKey(p.wireKey),
             ),
@@ -3201,24 +2456,28 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
         ),
       ],
       compactBody: Builder(
-        builder: (_) => _buildBodyForIndex(
-          tier: ScreenTier.compact,
-          hosts: hosts,
-          selectedHost: selectedHost,
-        ),
+        builder: (_) => _buildBodyForIndex(tier: ScreenTier.compact),
       ),
       mediumBody: Builder(
-        builder: (_) => _buildBodyForIndex(
-          tier: ScreenTier.medium,
-          hosts: hosts,
-          selectedHost: selectedHost,
-        ),
+        builder: (_) => _buildBodyForIndex(tier: ScreenTier.medium),
       ),
       expandedMasterPane: Builder(
-        builder: (_) => _buildMasterFleetPane(hosts, selectedHostId),
+        builder: (_) => _buildMasterFleetPane(),
       ),
-      expandedDetailPane: Builder(
-        builder: (_) => _buildDetailConsolePane(selectedHost),
+      expandedDetailPane: Consumer(
+        builder: (context, detailRef, _) {
+          final selectedId = detailRef.watch(selectedHostIdProvider);
+          final selectedHost = detailRef.watch(
+            fleetProvider.select((list) {
+              if (list.isEmpty) return null;
+              for (final h in list) {
+                if (h.id == selectedId) return h;
+              }
+              return list.first;
+            }),
+          );
+          return _buildDetailConsolePane(selectedHost);
+        },
       ),
     );
   }
@@ -3274,24 +2533,42 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
     setState(() => _currentTabIndex = 2);
   }
 
-  Widget _buildBodyForIndex({
-    required ScreenTier tier,
-    required List<HostState> hosts,
-    required HostState? selectedHost,
-  }) {
+  Widget _buildBodyForIndex({required ScreenTier tier}) {
     switch (_currentTabIndex) {
       case 0:
         return tier == ScreenTier.medium
-            ? _buildMediumGridFleet(hosts)
-            : _buildCompactListFleet(hosts);
+            ? _buildMediumGridFleet()
+            : _buildCompactListFleet();
       case 1:
-        return _buildTerminalCommandsTab(selectedHost, hosts: hosts);
+        return Consumer(
+          builder: (context, tabRef, _) {
+            final hosts = tabRef.watch(fleetProvider);
+            final selectedHostId = tabRef.watch(selectedHostIdProvider);
+            final HostState? selectedHost = hosts.isEmpty
+                ? null
+                : hosts.firstWhere(
+                    (h) => h.id == selectedHostId,
+                    orElse: () => hosts.first,
+                  );
+            return _buildTerminalConsole(selectedHost, hosts: hosts);
+          },
+        );
       case 2:
-        return AiCompanionTab(hosts: _toAiTargetHosts(hosts));
+        return Consumer(
+          builder: (context, tabRef, _) {
+            final hosts = tabRef.watch(fleetProvider);
+            return AiCompanionTab(hosts: _toAiTargetHosts(hosts));
+          },
+        );
       case 3:
-        return _buildSettingsTab(hosts);
+        return Consumer(
+          builder: (context, tabRef, _) {
+            final hosts = tabRef.watch(fleetProvider);
+            return _buildSettingsTab(hosts);
+          },
+        );
       default:
-        return _buildCompactListFleet(hosts);
+        return _buildCompactListFleet();
     }
   }
 
@@ -3307,8 +2584,8 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
     );
   }
 
-  List<HostState> _filteredHosts(
-    List<HostState> hosts, {
+  List<_FleetStructuralHost> _filteredStructuralHosts(
+    List<_FleetStructuralHost> hosts, {
     required FleetSortMode sortMode,
   }) {
     final query = _fleetSearchQuery.trim().toLowerCase();
@@ -3351,14 +2628,14 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
               : (indexById[a.id] ?? 0).compareTo(indexById[b.id] ?? 0);
         case FleetSortMode.latencyAsc:
           if (a.isOnline != b.isOnline) return a.isOnline ? -1 : 1;
-          final int latA = a.latencyMs ?? 1 << 30;
-          final int latB = b.latencyMs ?? 1 << 30;
+          final int latA = a.sortLatency ?? 1 << 30;
+          final int latB = b.sortLatency ?? 1 << 30;
           if (latA != latB) return latA.compareTo(latB);
           return a.name.toLowerCase().compareTo(b.name.toLowerCase());
       }
     });
 
-    return List<HostState>.unmodifiable(filtered);
+    return List<_FleetStructuralHost>.unmodifiable(filtered);
   }
 
   Widget _buildUpdateBanner() {
@@ -3432,7 +2709,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       appPreferencesProvider.select((p) => p.hasCompletedOnboarding),
     );
     if (hasCompletedOnboarding) return const SizedBox.shrink();
-    final hosts = ref.watch(fleetProvider);
+    final hostCount = ref.watch(fleetProvider.select((h) => h.length));
     final bool hasAiConfigured = AiProviderId.values.any(
       (p) => p.requiresApiKey && appSecretStore.hasAiApiKey(p.wireKey),
     );
@@ -3474,7 +2751,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  hosts.isEmpty
+                  hostCount == 0
                       ? 'Quick Start: Add a PC'
                       : 'Quick Start: Try AI Tab',
                   maxLines: 1,
@@ -3494,7 +2771,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                 ),
                 onPressed: () => AdaptiveOnboardingSheet.show(
                   context,
-                  hostCount: hosts.length,
+                  hostCount: hostCount,
                   hasAiConfigured: hasAiConfigured,
                   onScanWifi: _scanForPcs,
                   onAddHost: () => _showHostEditorDialog(),
@@ -3524,9 +2801,9 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           ),
           const SizedBox(height: 2),
           Text(
-            hosts.isEmpty
+            hostCount == 0
                 ? 'Run PC Agent, then tap Scan Wi-Fi or Tour.'
-                : '${hosts.length} PC paired • Screen, Terminal & AI ready.',
+                : '$hostCount PC paired • Screen, Terminal & AI ready.',
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
@@ -3540,7 +2817,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
   }
 
   Widget _buildFleetToolbar(
-    List<HostState> hosts, {
+    List<_FleetStructuralHost> hosts, {
     required FleetSortMode sortMode,
   }) {
     final palette = context.palette;
@@ -3632,7 +2909,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                         padding: const EdgeInsets.symmetric(horizontal: 8),
                         minimumSize: Size.zero,
                       ),
-                      onPressed: () => _wakeAllOfflineHosts(hosts),
+                      onPressed: () => _wakeAllOfflineHosts(ref.read(fleetProvider)),
                       icon: Icon(
                         Icons.bolt_rounded,
                         size: 15,
@@ -3902,202 +3179,36 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
   }
 
   Widget _buildNoMatchingHostsState() {
-    final palette = context.palette;
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 16),
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-      decoration: BoxDecoration(
-        gradient: palette.cardBevelGradient(isSelected: false),
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: palette.glassBorderIdle),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            Icons.filter_list_off_rounded,
-            size: 28,
-            color: palette.textTertiary,
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'No workstations match the current filter.',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: palette.textPrimary,
-              fontWeight: FontWeight.w700,
-              fontSize: context.fluidFont(13),
-            ),
-          ),
-          const SizedBox(height: 10),
-          OutlinedButton.icon(
-            key: const ValueKey('fleet-reset-filters-btn'),
-            onPressed: () {
-              _hapticTap();
-              _fleetSearchController.clear();
-              setState(() {
-                _fleetSearchQuery = '';
-                _fleetFilter = _FleetStatusFilter.all;
-              });
-            },
-            icon: const Icon(Icons.clear_all_rounded, size: 16),
-            label: const Text('Reset Filters'),
-          ),
-        ],
-      ),
+    return FleetNoMatchState(
+      onResetFilters: () {
+        _hapticTap();
+        _fleetSearchController.clear();
+        setState(() {
+          _fleetSearchQuery = '';
+          _fleetFilter = _FleetStatusFilter.all;
+        });
+      },
     );
   }
 
   Widget _buildEmptyFleetState() {
-    final palette = context.palette;
-    final primary = palette.primary;
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 16),
-      padding: const EdgeInsets.fromLTRB(24, 14, 24, 24),
-      decoration: BoxDecoration(
-        gradient: palette.cardBevelGradient(isSelected: false),
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: palette.glassBorderIdle),
-        boxShadow: palette.elevationShadows(isSelected: false),
+    return FleetEmptyState(
+      isScanning: _isScanning,
+      onScanWifi: _scanForPcs,
+      onGuidedSetup: () => AdaptiveOnboardingSheet.show(
+        context,
+        hostCount: 0,
+        hasAiConfigured: AiProviderId.values.any(
+          (p) => p.requiresApiKey && appSecretStore.hasAiApiKey(p.wireKey),
+        ),
+        onScanWifi: _scanForPcs,
+        onAddHost: () => _showHostEditorDialog(),
+        onOpenAiTab: () => setState(() => _currentTabIndex = 2),
+        onCompleted: () => ref
+            .read(appPreferencesProvider.notifier)
+            .setOnboardingCompleted(true),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const FluidSpecularBar(
-            isSelected: true,
-            height: 1.0,
-            margin: EdgeInsets.only(left: 12, right: 12, bottom: 14),
-          ),
-          Container(
-            width: 56,
-            height: 56,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: RadialGradient(
-                colors: [
-                  primary.withValues(alpha: 0.24),
-                  primary.withValues(alpha: 0.06),
-                ],
-              ),
-              border: Border.all(color: primary.withValues(alpha: 0.38)),
-              boxShadow: [
-                BoxShadow(
-                  color: primary.withValues(alpha: 0.22),
-                  blurRadius: 16,
-                ),
-              ],
-            ),
-            child: Icon(Icons.devices_rounded, color: primary, size: 24),
-          ),
-          const SizedBox(height: 14),
-          Text(
-            'Add Your First PC in 3 Easy Steps',
-            style: TextStyle(
-              color: palette.textPrimary,
-              fontSize: 15,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            '1. Run the Host Agent .EXE on your Windows PC\n'
-            '2. Tap Scan Wi-Fi or Paste Pairing Link\n'
-            '3. Stream the screen, type, or ask AI to control it.',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: palette.textSecondary,
-              fontSize: 12,
-              height: 1.45,
-            ),
-          ),
-          const SizedBox(height: 18),
-          Wrap(
-            alignment: WrapAlignment.center,
-            spacing: 10,
-            runSpacing: 10,
-            children: [
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: primary,
-                  foregroundColor: palette.onPrimary,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 12,
-                  ),
-                ),
-                icon: _isScanning
-                    ? SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: palette.onPrimary,
-                        ),
-                      )
-                    : const Icon(Icons.radar_rounded, size: 18),
-                label: Text(
-                  _isScanning ? 'Scanning...' : 'Scan Wi-Fi',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 12.5,
-                  ),
-                ),
-                onPressed: _isScanning ? null : _scanForPcs,
-              ),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: primary,
-                  side: BorderSide(color: primary.withValues(alpha: 0.45)),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 12,
-                  ),
-                ),
-                icon: const Icon(Icons.explore_outlined, size: 18),
-                label:
-                    const Text('Guided Setup', style: TextStyle(fontSize: 12)),
-                onPressed: () => AdaptiveOnboardingSheet.show(
-                  context,
-                  hostCount: 0,
-                  hasAiConfigured: AiProviderId.values.any(
-                    (p) =>
-                        p.requiresApiKey &&
-                        appSecretStore.hasAiApiKey(p.wireKey),
-                  ),
-                  onScanWifi: _scanForPcs,
-                  onAddHost: () => _showHostEditorDialog(),
-                  onOpenAiTab: () => setState(() => _currentTabIndex = 2),
-                  onCompleted: () => ref
-                      .read(appPreferencesProvider.notifier)
-                      .setOnboardingCompleted(true),
-                ),
-              ),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: palette.textPrimary,
-                  side: BorderSide(color: palette.dividerColor, width: 1.2),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 12,
-                  ),
-                ),
-                icon: const Icon(Icons.add_rounded, size: 18),
-                label: const Text('Add Manually', style: TextStyle(fontSize: 12)),
-                onPressed: () => _showHostEditorDialog(),
-              ),
-            ],
-          ),
-        ],
-      ),
+      onAddManually: () => _showHostEditorDialog(),
     );
   }
 
@@ -4391,142 +3502,30 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
     );
   }
 
-  // -------------------------------------------------------------------
-  // 1. COMPACT FLEET VIEW (SINGLE COLUMN SCROLL + PULL TO REFRESH)
-  // -------------------------------------------------------------------
-  Widget _buildCompactListFleet(List<HostState> hosts) {
-    final fleetPrefs = ref.watch(
-      appPreferencesProvider.select(
-        (p) => (
-          preferTls: p.preferTls,
-          cardSnapshotIntervalSec: p.cardSnapshotIntervalSec,
-          fleetSortMode: p.fleetSortMode,
-        ),
-      ),
-    );
-    final filtered = _filteredHosts(hosts, sortMode: fleetPrefs.fleetSortMode);
-    return RefreshIndicator(
-      onRefresh: hosts.isEmpty ? _scanForPcs : _pingAllHosts,
-      child: ListView(
-        physics: const AlwaysScrollableScrollPhysics(
-          parent: BouncingScrollPhysics(),
-        ),
-        padding: FluidSize.pagePadding(context),
-        children: [
-          _buildUpdateBanner(),
-          _buildOnboardingBanner(),
-          _buildFleetToolbar(hosts, sortMode: fleetPrefs.fleetSortMode),
-          if (hosts.isEmpty)
-            _buildEmptyFleetState()
-          else if (filtered.isEmpty)
-            _buildNoMatchingHostsState()
-          else
-            ...filtered.map(
-              (host) => _buildDeviceCardFor(
-                host,
-                preferTls: fleetPrefs.preferTls,
-                cardSnapshotIntervalSec: fleetPrefs.cardSnapshotIntervalSec,
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  // -------------------------------------------------------------------
-  // 2. MEDIUM FLEET VIEW (RESPONSIVE NON-CLIPPING 2-COLUMN LAYOUT)
-  // -------------------------------------------------------------------
-  Widget _buildMediumGridFleet(List<HostState> hosts) {
-    final fleetPrefs = ref.watch(
-      appPreferencesProvider.select(
-        (p) => (
-          preferTls: p.preferTls,
-          cardSnapshotIntervalSec: p.cardSnapshotIntervalSec,
-          fleetSortMode: p.fleetSortMode,
-        ),
-      ),
-    );
-    final filtered = _filteredHosts(hosts, sortMode: fleetPrefs.fleetSortMode);
-    final pad = FluidSize.pagePadding(context);
-
-    return RefreshIndicator(
-      onRefresh: hosts.isEmpty ? _scanForPcs : _pingAllHosts,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final isTwoCol = constraints.maxWidth >= 460;
-          final List<Widget> fleetItems;
-          if (hosts.isEmpty) {
-            fleetItems = [_buildEmptyFleetState()];
-          } else if (filtered.isEmpty) {
-            fleetItems = [_buildNoMatchingHostsState()];
-          } else if (!isTwoCol) {
-            fleetItems = [
-              for (final host in filtered)
-                _buildDeviceCardFor(
-                  host,
-                  preferTls: fleetPrefs.preferTls,
-                  cardSnapshotIntervalSec: fleetPrefs.cardSnapshotIntervalSec,
-                ),
-            ];
-          } else {
-            fleetItems = <Widget>[];
-            int i = 0;
-            while (i < filtered.length) {
-              final current = filtered[i];
-              if (current.id == _expandedHostId) {
-                fleetItems.add(
-                  _buildDeviceCardFor(
-                    current,
-                    preferTls: fleetPrefs.preferTls,
-                    cardSnapshotIntervalSec: fleetPrefs.cardSnapshotIntervalSec,
-                  ),
-                );
-                i += 1;
-                continue;
+  Widget _buildGranularHostCard(
+    String hostId, {
+    required bool preferTls,
+    required int cardSnapshotIntervalSec,
+    bool isSelected = false,
+  }) {
+    return RepaintBoundary(
+      key: ValueKey<String>('fleet-card-$hostId'),
+      child: Consumer(
+        builder: (context, cardRef, _) {
+          final host = cardRef.watch(
+            fleetProvider.select((list) {
+              for (final h in list) {
+                if (h.id == hostId) return h;
               }
-              final hasPair = i + 1 < filtered.length &&
-                  filtered[i + 1].id != _expandedHostId;
-              fleetItems.add(
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      child: _buildDeviceCardFor(
-                        current,
-                        preferTls: fleetPrefs.preferTls,
-                        cardSnapshotIntervalSec:
-                            fleetPrefs.cardSnapshotIntervalSec,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: hasPair
-                          ? _buildDeviceCardFor(
-                              filtered[i + 1],
-                              preferTls: fleetPrefs.preferTls,
-                              cardSnapshotIntervalSec:
-                                  fleetPrefs.cardSnapshotIntervalSec,
-                            )
-                          : const SizedBox.shrink(),
-                    ),
-                  ],
-                ),
-              );
-              i += hasPair ? 2 : 1;
-            }
-          }
-
-          return ListView(
-            physics: const AlwaysScrollableScrollPhysics(
-              parent: BouncingScrollPhysics(),
-            ),
-            padding: pad,
-            children: [
-              _buildUpdateBanner(),
-              _buildOnboardingBanner(),
-              _buildFleetToolbar(hosts, sortMode: fleetPrefs.fleetSortMode),
-              ...fleetItems,
-            ],
+              return null;
+            }),
+          );
+          if (host == null) return const SizedBox.shrink();
+          return _buildDeviceCardFor(
+            host,
+            preferTls: preferTls,
+            cardSnapshotIntervalSec: cardSnapshotIntervalSec,
+            isSelected: isSelected,
           );
         },
       ),
@@ -4534,9 +3533,9 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
   }
 
   // -------------------------------------------------------------------
-  // 3. EXPANDED MASTER PANE (35% WIDTH)
+  // 1. COMPACT FLEET VIEW (SINGLE COLUMN LISTVIEW.BUILDER + REPAINTBOUNDARY)
   // -------------------------------------------------------------------
-  Widget _buildMasterFleetPane(List<HostState> hosts, String selectedId) {
+  Widget _buildCompactListFleet() {
     final fleetPrefs = ref.watch(
       appPreferencesProvider.select(
         (p) => (
@@ -4546,28 +3545,218 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
         ),
       ),
     );
-    final filtered = _filteredHosts(hosts, sortMode: fleetPrefs.fleetSortMode);
-    return ListView(
-      physics: const BouncingScrollPhysics(),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      children: [
-        _buildUpdateBanner(),
-        _buildOnboardingBanner(),
-        _buildFleetToolbar(hosts, sortMode: fleetPrefs.fleetSortMode),
-        if (hosts.isEmpty)
-          _buildEmptyFleetState()
-        else if (filtered.isEmpty)
-          _buildNoMatchingHostsState()
-        else
-          ...filtered.map(
-            (host) => _buildDeviceCardFor(
-              host,
+    final structure = ref.watch(
+      fleetProvider.select(
+        (hosts) => _FleetStructureSnapshot.from(
+          hosts,
+          includeLatency: fleetPrefs.fleetSortMode == FleetSortMode.latencyAsc,
+        ),
+      ),
+    );
+    final hosts = structure.items;
+    final filtered =
+        _filteredStructuralHosts(hosts, sortMode: fleetPrefs.fleetSortMode);
+    final int tailCount = (hosts.isEmpty || filtered.isEmpty) ? 1 : filtered.length;
+
+    return RefreshIndicator(
+      onRefresh: hosts.isEmpty ? _scanForPcs : _pingAllHosts,
+      child: NotificationListener<ScrollNotification>(
+        onNotification: _handleFleetScrollNotification,
+        child: ListView.builder(
+          physics: const AlwaysScrollableScrollPhysics(
+            parent: BouncingScrollPhysics(),
+          ),
+          padding: FluidSize.pagePadding(context),
+          itemCount: 3 + tailCount,
+          itemBuilder: (context, index) {
+            if (index == 0) return _buildUpdateBanner();
+            if (index == 1) return _buildOnboardingBanner();
+            if (index == 2) {
+              return _buildFleetToolbar(hosts, sortMode: fleetPrefs.fleetSortMode);
+            }
+            if (hosts.isEmpty) return _buildEmptyFleetState();
+            if (filtered.isEmpty) return _buildNoMatchingHostsState();
+            return _buildGranularHostCard(
+              filtered[index - 3].id,
               preferTls: fleetPrefs.preferTls,
               cardSnapshotIntervalSec: fleetPrefs.cardSnapshotIntervalSec,
-              isSelected: host.id == selectedId,
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------
+  // 2. MEDIUM FLEET VIEW (RESPONSIVE NON-CLIPPING 2-COLUMN LISTVIEW.BUILDER)
+  // -------------------------------------------------------------------
+  Widget _buildMediumGridFleet() {
+    final fleetPrefs = ref.watch(
+      appPreferencesProvider.select(
+        (p) => (
+          preferTls: p.preferTls,
+          cardSnapshotIntervalSec: p.cardSnapshotIntervalSec,
+          fleetSortMode: p.fleetSortMode,
+        ),
+      ),
+    );
+    final structure = ref.watch(
+      fleetProvider.select(
+        (hosts) => _FleetStructureSnapshot.from(
+          hosts,
+          includeLatency: fleetPrefs.fleetSortMode == FleetSortMode.latencyAsc,
+        ),
+      ),
+    );
+    final hosts = structure.items;
+    final filtered =
+        _filteredStructuralHosts(hosts, sortMode: fleetPrefs.fleetSortMode);
+    final pad = FluidSize.pagePadding(context);
+
+    return RefreshIndicator(
+      onRefresh: hosts.isEmpty ? _scanForPcs : _pingAllHosts,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final isTwoCol = constraints.maxWidth >= 460;
+          final List<({String leftId, String? rightId})> rows =
+              <({String leftId, String? rightId})>[];
+          if (hosts.isNotEmpty && filtered.isNotEmpty) {
+            if (!isTwoCol) {
+              for (final h in filtered) {
+                rows.add((leftId: h.id, rightId: null));
+              }
+            } else {
+              int i = 0;
+              while (i < filtered.length) {
+                final current = filtered[i];
+                if (current.id == _expandedHostId) {
+                  rows.add((leftId: current.id, rightId: null));
+                  i += 1;
+                  continue;
+                }
+                final hasPair = i + 1 < filtered.length &&
+                    filtered[i + 1].id != _expandedHostId;
+                rows.add((
+                  leftId: current.id,
+                  rightId: hasPair ? filtered[i + 1].id : null,
+                ));
+                i += hasPair ? 2 : 1;
+              }
+            }
+          }
+
+          final int tailCount =
+              (hosts.isEmpty || filtered.isEmpty) ? 1 : rows.length;
+
+          return NotificationListener<ScrollNotification>(
+            onNotification: _handleFleetScrollNotification,
+            child: ListView.builder(
+              physics: const AlwaysScrollableScrollPhysics(
+                parent: BouncingScrollPhysics(),
+              ),
+              padding: pad,
+              itemCount: 3 + tailCount,
+              itemBuilder: (context, index) {
+                if (index == 0) return _buildUpdateBanner();
+                if (index == 1) return _buildOnboardingBanner();
+                if (index == 2) {
+                  return _buildFleetToolbar(
+                    hosts,
+                    sortMode: fleetPrefs.fleetSortMode,
+                  );
+                }
+                if (hosts.isEmpty) return _buildEmptyFleetState();
+                if (filtered.isEmpty) return _buildNoMatchingHostsState();
+                final row = rows[index - 3];
+                if (!isTwoCol || row.leftId == _expandedHostId) {
+                  return _buildGranularHostCard(
+                    row.leftId,
+                    preferTls: fleetPrefs.preferTls,
+                    cardSnapshotIntervalSec: fleetPrefs.cardSnapshotIntervalSec,
+                  );
+                }
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: _buildGranularHostCard(
+                        row.leftId,
+                        preferTls: fleetPrefs.preferTls,
+                        cardSnapshotIntervalSec:
+                            fleetPrefs.cardSnapshotIntervalSec,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: row.rightId != null
+                          ? _buildGranularHostCard(
+                              row.rightId!,
+                              preferTls: fleetPrefs.preferTls,
+                              cardSnapshotIntervalSec:
+                                  fleetPrefs.cardSnapshotIntervalSec,
+                            )
+                          : const SizedBox.shrink(),
+                    ),
+                  ],
+                );
+              },
             ),
-          ),
-      ],
+          );
+        },
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------
+  // 3. EXPANDED MASTER PANE (35% WIDTH, LISTVIEW.BUILDER + REPAINTBOUNDARY)
+  // -------------------------------------------------------------------
+  Widget _buildMasterFleetPane() {
+    final fleetPrefs = ref.watch(
+      appPreferencesProvider.select(
+        (p) => (
+          preferTls: p.preferTls,
+          cardSnapshotIntervalSec: p.cardSnapshotIntervalSec,
+          fleetSortMode: p.fleetSortMode,
+        ),
+      ),
+    );
+    final selectedId = ref.watch(selectedHostIdProvider);
+    final structure = ref.watch(
+      fleetProvider.select(
+        (hosts) => _FleetStructureSnapshot.from(
+          hosts,
+          includeLatency: fleetPrefs.fleetSortMode == FleetSortMode.latencyAsc,
+        ),
+      ),
+    );
+    final hosts = structure.items;
+    final filtered =
+        _filteredStructuralHosts(hosts, sortMode: fleetPrefs.fleetSortMode);
+    final int tailCount = (hosts.isEmpty || filtered.isEmpty) ? 1 : filtered.length;
+
+    return NotificationListener<ScrollNotification>(
+      onNotification: _handleFleetScrollNotification,
+      child: ListView.builder(
+        physics: const BouncingScrollPhysics(),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        itemCount: 3 + tailCount,
+        itemBuilder: (context, index) {
+          if (index == 0) return _buildUpdateBanner();
+          if (index == 1) return _buildOnboardingBanner();
+          if (index == 2) {
+            return _buildFleetToolbar(hosts, sortMode: fleetPrefs.fleetSortMode);
+          }
+          if (hosts.isEmpty) return _buildEmptyFleetState();
+          if (filtered.isEmpty) return _buildNoMatchingHostsState();
+          final item = filtered[index - 3];
+          return _buildGranularHostCard(
+            item.id,
+            preferTls: fleetPrefs.preferTls,
+            cardSnapshotIntervalSec: fleetPrefs.cardSnapshotIntervalSec,
+            isSelected: item.id == selectedId,
+          );
+        },
+      ),
     );
   }
 
@@ -4736,7 +3925,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
               ),
               SizedBox(height: isShortPane ? 10 : 16),
               Expanded(
-                child: _buildTerminalCommandsTab(host, isEmbedded: true),
+                child: _buildTerminalConsole(host, isEmbedded: true),
               ),
             ],
           ),
@@ -4748,400 +3937,22 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
   // -------------------------------------------------------------------
   // COMMANDS TERMINAL TAB
   // -------------------------------------------------------------------
-  Widget _buildTerminalCommandsTab(
+  Widget _buildTerminalConsole(
     HostState? host, {
     bool isEmbedded = false,
     List<HostState> hosts = const [],
   }) {
-    final palette = context.palette;
-    final primary = palette.primary;
-    final terminalHistory = ref.watch(
-      appPreferencesProvider.select((p) => p.terminalHistory),
-    );
-    final commands = const [
-      'Get-Process | Sort-Object CPU -Descending | Select -First 8',
-      'ipconfig /all',
-      'Get-Service | Where-Object Status -eq "Running"',
-      'systeminfo',
-      'nvidia-smi',
-    ];
-
-    final targetHeader = host != null
-        ? 'Command Console · ${host.name} (${host.ip})'
-        : 'Command Console · Select or Add a Host';
-
-    return ListView(
-      physics: const BouncingScrollPhysics(),
-      padding: isEmbedded ? EdgeInsets.zero : FluidSize.pagePadding(context),
-      children: [
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 8,
-          runSpacing: 6,
-          children: [
-            _buildSectionHeader(targetHeader),
-            if (!isEmbedded && hosts.length > 1 && host != null)
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 180),
-                child: DropdownButtonHideUnderline(
-                  child: DropdownButton<String>(
-                    value: host.id,
-                    isExpanded: true,
-                    isDense: true,
-                    dropdownColor: palette.surfaceElevated,
-                    style: TextStyle(
-                      color: primary,
-                      fontFamily: 'monospace',
-                      fontWeight: FontWeight.w700,
-                      fontSize: 11.5,
-                    ),
-                    items: hosts
-                        .map(
-                          (h) => DropdownMenuItem<String>(
-                            value: h.id,
-                            child: Text(
-                              h.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        )
-                        .toList(),
-                    onChanged: (nextId) {
-                      if (nextId != null) {
-                        ref.read(selectedHostIdProvider.notifier).state =
-                            nextId;
-                      }
-                    },
-                  ),
-                ),
-              ),
-          ],
-        ),
-        if (host != null) ...[
-          const SizedBox(height: 8),
-          _buildTelemetrySummaryStrip(host),
-        ],
-        const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              child: ValueListenableBuilder<TextEditingValue>(
-                valueListenable: _commandController,
-                builder: (context, cmdVal, _) {
-                  return TextField(
-                    controller: _commandController,
-                    onSubmitted: (val) => _dispatchCommand(val, host),
-                    style: TextStyle(
-                      color: palette.terminalText,
-                      fontFamily: 'monospace',
-                      fontSize: 12.5,
-                    ),
-                    decoration: InputDecoration(
-                      hintText: 'Enter PowerShell or Bash command...',
-                      hintStyle: TextStyle(
-                        color: palette.textSecondary,
-                        fontFamily: 'monospace',
-                        fontSize: 12,
-                      ),
-                      suffixIcon: cmdVal.text.isNotEmpty
-                          ? IconButton(
-                              tooltip: 'Clear command',
-                              icon: const Icon(Icons.close_rounded, size: 17),
-                              onPressed: () => _commandController.clear(),
-                            )
-                          : null,
-                      filled: true,
-                      fillColor: palette.terminalBackground,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 13,
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(24),
-                        borderSide: BorderSide(color: palette.glassBorderIdle),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(24),
-                        borderSide: BorderSide(color: palette.glassBorderIdle),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(24),
-                        borderSide: BorderSide(color: primary, width: 1.5),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-            const SizedBox(width: 8),
-            FluidPressScale(
-              pressedScale: 0.91,
-              child: ElevatedButton(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: primary,
-                  foregroundColor: palette.onPrimary,
-                  elevation: 6,
-                  shadowColor: primary.withValues(alpha: 0.45),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(24),
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 18,
-                    vertical: 14,
-                  ),
-                ),
-                onPressed: () =>
-                    _dispatchCommand(_commandController.text, host),
-                child: const Text(
-                  'Run',
-                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: commands.map((cmd) {
-            return FluidPressScale(
-              pressedScale: 0.92,
-              child: ActionChip(
-                backgroundColor: palette.terminalBackground,
-                side: BorderSide(color: primary.withValues(alpha: 0.35)),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                label: Text(
-                  cmd.split('|').first.trim(),
-                  style: TextStyle(
-                    color: primary,
-                    fontSize: context.fluidFont(11),
-                    fontWeight: FontWeight.w600,
-                    fontFamily: 'monospace',
-                  ),
-                ),
-                onPressed: () => _dispatchCommand(cmd, host),
-              ),
-            );
-          }).toList(),
-        ),
-        if (terminalHistory.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(child: _buildSectionHeader('Recent Command History')),
-              TextButton(
-                onPressed: () => ref
-                    .read(appPreferencesProvider.notifier)
-                    .clearTerminalHistory(),
-                child: Text(
-                  'Clear History',
-                  style: TextStyle(
-                    color: palette.textSecondary,
-                    fontSize: 11,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: terminalHistory.map((item) {
-                return Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: ActionChip(
-                    backgroundColor: palette.terminalBackground,
-                    side: BorderSide(color: palette.glassBorderIdle),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    label: Text(
-                      item,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: palette.terminalText,
-                        fontFamily: 'monospace',
-                        fontSize: 10.5,
-                      ),
-                    ),
-                    onPressed: () {
-                      _commandController.value = TextEditingValue(
-                        text: item,
-                        selection: TextSelection.collapsed(offset: item.length),
-                      );
-                    },
-                  ),
-                );
-              }).toList(),
-            ),
-          ),
-        ],
-        const SizedBox(height: 16),
-        Row(
-          children: [
-            Expanded(
-              child: _buildSectionHeader(
-                'Terminal Output · Sandboxed Job Object',
-              ),
-            ),
-            if (_commandLogs.isNotEmpty)
-              TextButton(
-                onPressed: () => setState(() => _commandLogs.clear()),
-                child: Text(
-                  'Clear Log',
-                  style: TextStyle(
-                    color: palette.textSecondary,
-                    fontSize: 11,
-                  ),
-                ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        RepaintBoundary(
-          child: Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: palette.terminalBackground,
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(
-                color: palette.isDaylight
-                    ? Colors.white.withValues(alpha: 0.90)
-                    : primary.withValues(alpha: 0.34),
-                width: 1.2,
-              ),
-              boxShadow: palette.elevationShadows(isSelected: false),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const FluidSpecularBar(
-                  isSelected: true,
-                  height: 1.2,
-                  margin: EdgeInsets.only(bottom: 12),
-                ),
-                _commandLogs.isEmpty
-                    ? Text(
-                        host != null
-                            ? 'Ready on ${host.name} (${host.ip}:${host.wsPort}). Select a preset or type a command above to execute.'
-                            : 'No active command session. Add a workstation in the Fleet tab to execute remote commands.',
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          color: palette.textSecondary,
-                          fontSize: context.fluidFont(11),
-                        ),
-                      )
-                    : Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: _commandLogs.map((entry) {
-                          return Padding(
-                            padding: const EdgeInsets.only(bottom: 12),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        '[${entry.timestamp}] ${entry.hostName} > ${entry.command}',
-                                        style: TextStyle(
-                                          fontFamily: 'monospace',
-                                          color: primary,
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: context.fluidFont(10.5),
-                                        ),
-                                      ),
-                                    ),
-                                    IconButton(
-                                      padding: EdgeInsets.zero,
-                                      constraints: const BoxConstraints(
-                                        minWidth: 28,
-                                        minHeight: 28,
-                                      ),
-                                      tooltip: entry.isError
-                                          ? 'Ask AI to fix error'
-                                          : 'Ask AI about output',
-                                      icon: Icon(
-                                        Icons.auto_awesome_rounded,
-                                        size: 14,
-                                        color: entry.isError
-                                            ? palette.accent
-                                            : palette.secondary,
-                                      ),
-                                      onPressed: () {
-                                        final allHosts = ref.read(fleetProvider);
-                                        HostState? target = host;
-                                        if (target == null && allHosts.isNotEmpty) {
-                                          target = allHosts.firstWhere(
-                                            (h) => h.name == entry.hostName,
-                                            orElse: () => allHosts.first,
-                                          );
-                                        }
-                                        final snippet = entry.status.length > 600
-                                            ? '${entry.status.substring(0, 600)}...'
-                                            : entry.status;
-                                        final prompt = entry.isError
-                                            ? 'This command failed on @${entry.hostName}: `${entry.command}`\nOutput:\n$snippet\nExplain the cause and suggest or run a fix.'
-                                            : 'Explain this command output from @${entry.hostName}: `${entry.command}`\nOutput:\n$snippet';
-                                        if (target != null) {
-                                          _openAiForHost(target, draftPrompt: prompt);
-                                        } else {
-                                          ref
-                                              .read(aiCompanionProvider.notifier)
-                                              .stageContextLaunch(draftPrompt: prompt);
-                                          setState(() => _currentTabIndex = 2);
-                                        }
-                                      },
-                                    ),
-                                    IconButton(
-                                      padding: EdgeInsets.zero,
-                                      constraints: const BoxConstraints(
-                                        minWidth: 28,
-                                        minHeight: 28,
-                                      ),
-                                      tooltip: 'Copy output',
-                                      icon: Icon(
-                                        Icons.copy_rounded,
-                                        size: 14,
-                                        color: palette.textSecondary,
-                                      ),
-                                      onPressed: () {
-                                        Clipboard.setData(
-                                          ClipboardData(text: entry.status),
-                                        );
-                                        _showToast('Output copied to clipboard');
-                                      },
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 2),
-                                SelectableText(
-                                  entry.status,
-                                  style: TextStyle(
-                                    fontFamily: 'monospace',
-                                    color: entry.isError
-                                        ? palette.accent
-                                        : palette.terminalText,
-                                    fontSize: context.fluidFont(10.5),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          );
-                        }).toList(),
-                      ),
-              ],
-            ),
-          ),
-        ),
-      ],
+    return TerminalConsoleTab(
+      host: host,
+      isEmbedded: isEmbedded,
+      hosts: hosts,
+      commandController: _commandController,
+      commandLogs: _commandLogs,
+      onDispatchCommand: _dispatchCommand,
+      onClearLogs: () => setState(() => _commandLogs.clear()),
+      onOpenAiForHost: _openAiForHost,
+      onSwitchToAiTab: () => setState(() => _currentTabIndex = 2),
+      onShowToast: _showToast,
     );
   }
 
@@ -5162,7 +3973,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
     final result = await showDialog<
         ({bool? pinPaired, String nextSecret})>(
       context: context,
-      builder: (_) => _PairingSecretDialog(
+      builder: (_) => PairingSecretDialog(
         targetHost: targetHost,
         onSubmit: ({required String secretInput, required String pin}) async {
           String nextSecret = secretInput;
@@ -5232,7 +4043,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
   Future<void> _showDiscoveryPortDialog(int currentPort) async {
     final int? parsed = await showDialog<int>(
       context: context,
-      builder: (_) => _ScanPortDialog(initialPort: currentPort),
+      builder: (_) => ScanPortDialog(initialPort: currentPort),
     );
     if (parsed == null || !mounted) return;
     unawaited(
@@ -5275,67 +4086,6 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
     _showToast(
       'All pairing credentials purged from device vault.',
       accentColor: context.palette.warning,
-    );
-  }
-
-  Widget _buildTelemetrySummaryStrip(HostState host) {
-    final primary = Theme.of(context).colorScheme.primary;
-    final palette = context.palette;
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
-    final metrics = <String>[
-      if (host.osName.isNotEmpty) 'OS: ${host.osName}',
-      'CPU: ${host.cpuUsage}%${host.cpuCores > 0 ? ' (${host.cpuCores}c)' : ''}',
-      host.ramTotalGb > 0
-          ? 'RAM: ${host.ramUsedGb.toStringAsFixed(1)}/${host.ramTotalGb.toStringAsFixed(1)} GB (${host.ramUsage}%)'
-          : 'RAM: ${host.ramUsage}%',
-      if (host.diskUsage > 0) 'Disk: ${host.diskUsage}%',
-      if (host.latencyMs != null) 'Ping: ${host.latencyMs}ms',
-      if (host.mac.isNotEmpty && host.mac != '00:00:00:00:00:00')
-        'MAC: ${host.mac}',
-      host.viewOnlyMode ? 'Mode: View-Only' : 'Mode: Interactive',
-    ];
-    return Wrap(
-      spacing: 6,
-      runSpacing: 6,
-      children: metrics.map((label) {
-        return AnimatedContainer(
-          duration:
-              disableAnim ? Duration.zero : const Duration(milliseconds: 220),
-          curve: Curves.easeOutCubic,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [
-                Color.lerp(palette.surfaceElevated, primary, 0.12)!
-                    .withValues(alpha: 0.90),
-                palette.surface.withValues(alpha: 0.85),
-              ],
-            ),
-            borderRadius: BorderRadius.circular(11),
-            border: Border.all(color: primary.withValues(alpha: 0.30)),
-            boxShadow: [
-              BoxShadow(
-                color: (palette.isDaylight
-                        ? const Color(0xFF4C3E94)
-                        : Colors.black)
-                    .withValues(alpha: palette.isDaylight ? 0.10 : 0.32),
-                blurRadius: 8,
-                offset: const Offset(0, 3),
-              ),
-            ],
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontFamily: 'monospace',
-              fontSize: context.fluidFont(9.5),
-              color: palette.textSecondary,
-            ),
-          ),
-        );
-      }).toList(),
     );
   }
 
@@ -5416,655 +4166,6 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
               letterSpacing: 1.5,
             ),
           ),
-        ),
-      ],
-    );
-  }
-}
-
-class _HostEditorDialog extends StatefulWidget {
-  final HostState? existing;
-  final int defaultPort;
-  final String defaultSecret;
-  final bool defaultTls;
-  final Future<bool> Function(String rawLink) onPastePairingLink;
-  final Future<String?> Function({
-    required String name,
-    required String ip,
-    required int port,
-    required String normalizedMac,
-    required String rawSecret,
-    required bool useTls,
-  }) onSave;
-
-  const _HostEditorDialog({
-    required this.existing,
-    required this.defaultPort,
-    required this.defaultSecret,
-    required this.defaultTls,
-    required this.onPastePairingLink,
-    required this.onSave,
-  });
-
-  @override
-  State<_HostEditorDialog> createState() => _HostEditorDialogState();
-}
-
-class _HostEditorDialogState extends State<_HostEditorDialog> {
-  late final TextEditingController _nameCtrl;
-  late final TextEditingController _ipCtrl;
-  late final TextEditingController _portCtrl;
-  late final TextEditingController _macCtrl;
-  late final TextEditingController _secretCtrl;
-  late bool _useTls;
-  String? _validationError;
-  bool _isSaving = false;
-
-  @override
-  void initState() {
-    super.initState();
-    final existing = widget.existing;
-    _nameCtrl = TextEditingController(text: existing?.name ?? '');
-    _ipCtrl = TextEditingController(text: existing?.ip ?? '');
-    _portCtrl = TextEditingController(text: widget.defaultPort.toString());
-    _macCtrl = TextEditingController(
-      text: (existing != null && existing.mac != '00:00:00:00:00:00')
-          ? existing.mac
-          : '',
-    );
-    _secretCtrl = TextEditingController(text: widget.defaultSecret);
-    _useTls = widget.defaultTls;
-  }
-
-  @override
-  void dispose() {
-    _nameCtrl.dispose();
-    _ipCtrl.dispose();
-    _portCtrl.dispose();
-    _macCtrl.dispose();
-    _secretCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final dlgPalette = context.palette;
-    final primary = dlgPalette.primary;
-    final existing = widget.existing;
-    final secretTrimmed = _secretCtrl.text.trim();
-
-    return AlertDialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-      backgroundColor: dlgPalette.surfaceElevated,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: BorderSide(color: dlgPalette.dividerColor),
-      ),
-      title: Text(
-        existing == null ? 'Add Workstation' : 'Edit Workstation',
-        style: TextStyle(
-          color: dlgPalette.textPrimary,
-          fontSize: 16,
-          fontWeight: FontWeight.bold,
-        ),
-      ),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (existing == null)
-              Container(
-                margin: const EdgeInsets.only(bottom: 10),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(
-                  color: primary.withValues(alpha: 0.10),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: primary.withValues(alpha: 0.30)),
-                ),
-                child: TextButton.icon(
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: EdgeInsets.zero,
-                  ),
-                  icon: Icon(Icons.qr_code_2_rounded, size: 16, color: primary),
-                  label: Text(
-                    '1-Tap Paste ainet:// Pairing Link',
-                    style: TextStyle(
-                      color: primary,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  onPressed: _isSaving
-                      ? null
-                      : () async {
-                          final nav = Navigator.of(context);
-                          setState(() {
-                            _isSaving = true;
-                            _validationError = null;
-                          });
-                          try {
-                            final clip = await Clipboard.getData('text/plain');
-                            final txt = clip?.text?.trim() ?? '';
-                            if (txt.isEmpty || !mounted) {
-                              if (mounted) setState(() => _isSaving = false);
-                              return;
-                            }
-                            final ok = await widget.onPastePairingLink(txt);
-                            if (ok && nav.mounted) {
-                              nav.pop();
-                            } else if (mounted) {
-                              setState(() {
-                                _isSaving = false;
-                                _validationError =
-                                    'Clipboard does not contain a valid ainet://pair or #pair_ip= link.';
-                              });
-                            }
-                          } catch (e) {
-                            if (mounted) {
-                              setState(() {
-                                _isSaving = false;
-                                _validationError =
-                                    'Clipboard pairing failed: $e';
-                              });
-                            }
-                          }
-                        },
-                ),
-              ),
-            TextField(
-              controller: _nameCtrl,
-              style: TextStyle(color: dlgPalette.textPrimary, fontSize: 13),
-              decoration: const InputDecoration(
-                labelText: 'PC Name (Hostname)',
-                hintText: 'e.g. Studio-Desktop',
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _ipCtrl,
-              style: TextStyle(
-                color: dlgPalette.textPrimary,
-                fontSize: 13,
-                fontFamily: 'monospace',
-              ),
-              decoration: const InputDecoration(
-                labelText: 'PC Wi-Fi IP Address',
-                hintText: '192.168.1.50',
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _secretCtrl,
-              obscureText: secretTrimmed.length > 6 &&
-                  !RegExp(r'^\d+$').hasMatch(secretTrimmed),
-              onChanged: (_) => setState(() {}),
-              style: TextStyle(
-                color: dlgPalette.textPrimary,
-                fontSize: 13,
-                fontFamily: 'monospace',
-              ),
-              decoration: const InputDecoration(
-                labelText: '6-Digit PIN (Shown in PC Agent)',
-                hintText: 'e.g. 482910',
-              ),
-            ),
-            const SizedBox(height: 6),
-            ExpansionTile(
-              initiallyExpanded: existing != null,
-              maintainState: true,
-              tilePadding: EdgeInsets.zero,
-              childrenPadding: const EdgeInsets.only(top: 6),
-              title: Text(
-                'Advanced & Wake-on-LAN (Optional)',
-                style: TextStyle(
-                  color: dlgPalette.textSecondary,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      flex: 2,
-                      child: TextField(
-                        controller: _portCtrl,
-                        keyboardType: TextInputType.number,
-                        style: TextStyle(
-                          color: dlgPalette.textPrimary,
-                          fontSize: 13,
-                          fontFamily: 'monospace',
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: 'Port',
-                          hintText: '8765',
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      flex: 3,
-                      child: TextField(
-                        controller: _macCtrl,
-                        style: TextStyle(
-                          color: dlgPalette.textPrimary,
-                          fontSize: 13,
-                          fontFamily: 'monospace',
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: 'MAC (Optional WoL)',
-                          hintText: 'AA:BB:CC:DD:EE:FF',
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  dense: true,
-                  activeThumbColor: primary,
-                  activeTrackColor: primary.withValues(alpha: 0.45),
-                  title: Text(
-                    'Require WSS TLS',
-                    style: TextStyle(
-                      color: dlgPalette.textSecondary,
-                      fontSize: 12,
-                    ),
-                  ),
-                  value: _useTls,
-                  onChanged:
-                      _isSaving ? null : (v) => setState(() => _useTls = v),
-                ),
-              ],
-            ),
-            if (_validationError != null) ...[
-              const SizedBox(height: 10),
-              Text(
-                _validationError!,
-                style: const TextStyle(color: _kDangerColor, fontSize: 11.5),
-              ),
-            ],
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: _isSaving ? null : () => Navigator.of(context).pop(),
-          child: Text(
-            'Cancel',
-            style: TextStyle(color: dlgPalette.textSecondary),
-          ),
-        ),
-        ElevatedButton(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: primary,
-            foregroundColor: dlgPalette.onPrimary,
-          ),
-          onPressed: _isSaving
-              ? null
-              : () async {
-                  final ip = _ipCtrl.text.trim();
-                  final parsedPort = int.tryParse(_portCtrl.text.trim());
-                  final rawMac = _macCtrl.text.trim();
-
-                  if (!NetworkValidators.isValidIpOrHost(ip)) {
-                    setState(() {
-                      _validationError =
-                          'Enter a valid IPv4 address or LAN hostname.';
-                    });
-                    return;
-                  }
-                  if (!NetworkValidators.isValidPort(parsedPort)) {
-                    setState(() {
-                      _validationError = 'Port must be between 1 and 65535.';
-                    });
-                    return;
-                  }
-
-                  String normalizedMac = '00:00:00:00:00:00';
-                  if (rawMac.isNotEmpty) {
-                    final maybeMac = NetworkValidators.normalizeMac(rawMac);
-                    if (maybeMac == null) {
-                      setState(() {
-                        _validationError =
-                            'MAC must be 12 hex characters (AA:BB:CC:DD:EE:FF).';
-                      });
-                      return;
-                    }
-                    normalizedMac = maybeMac;
-                  }
-
-                  setState(() {
-                    _validationError = null;
-                    _isSaving = true;
-                  });
-
-                  final name = _nameCtrl.text.trim().isNotEmpty
-                      ? NetworkValidators.sanitizeLabel(_nameCtrl.text)
-                      : 'PC-$ip';
-
-                  final navigator = Navigator.of(context);
-                  try {
-                    final err = await widget.onSave(
-                      name: name,
-                      ip: ip,
-                      port: parsedPort!,
-                      normalizedMac: normalizedMac,
-                      rawSecret: _secretCtrl.text.trim(),
-                      useTls: _useTls,
-                    );
-                    if (!mounted) return;
-                    if (err != null) {
-                      setState(() {
-                        _isSaving = false;
-                        _validationError = err;
-                      });
-                      return;
-                    }
-                    navigator.pop();
-                  } catch (e) {
-                    if (!mounted) return;
-                    setState(() {
-                      _isSaving = false;
-                      _validationError = 'Failed to save workstation: $e';
-                    });
-                  }
-                },
-          child: Text(
-            _isSaving
-                ? 'Pairing...'
-                : (existing == null ? 'Save PC' : 'Update PC'),
-            style: const TextStyle(fontWeight: FontWeight.bold),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _SendFileDialog extends StatefulWidget {
-  final String hostName;
-
-  const _SendFileDialog({required this.hostName});
-
-  @override
-  State<_SendFileDialog> createState() => _SendFileDialogState();
-}
-
-class _SendFileDialogState extends State<_SendFileDialog> {
-  late final TextEditingController _pathCtrl;
-  late final TextEditingController _noteNameCtrl;
-  late final TextEditingController _noteBodyCtrl;
-
-  @override
-  void initState() {
-    super.initState();
-    _pathCtrl = TextEditingController();
-    _noteNameCtrl = TextEditingController(text: 'mobile_note.txt');
-    _noteBodyCtrl = TextEditingController();
-  }
-
-  @override
-  void dispose() {
-    _pathCtrl.dispose();
-    _noteNameCtrl.dispose();
-    _noteBodyCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final dlgPalette = context.palette;
-    return AlertDialog(
-      backgroundColor: dlgPalette.surfaceElevated,
-      title: Text('Send Encrypted File -> ${widget.hostName}'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            TextField(
-              controller: _pathCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Local File Path (optional)',
-                hintText: '/storage/emulated/0/Download/file.bin',
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'Or send a text note payload directly:',
-              style: TextStyle(fontSize: 11, color: dlgPalette.textSecondary),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _noteNameCtrl,
-              decoration: const InputDecoration(labelText: 'Target Filename'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _noteBodyCtrl,
-              maxLines: 3,
-              decoration:
-                  const InputDecoration(labelText: 'Quick Text Content'),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        ElevatedButton(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: dlgPalette.primary,
-            foregroundColor: dlgPalette.onPrimary,
-          ),
-          onPressed: () {
-            final noteName = _noteNameCtrl.text.trim().isNotEmpty
-                ? _noteNameCtrl.text.trim()
-                : 'mobile_note.txt';
-            Navigator.of(context).pop((
-              filePath: _pathCtrl.text.trim(),
-              noteName: noteName,
-              noteBody: _noteBodyCtrl.text,
-            ));
-          },
-          child: const Text('Send AEAD'),
-        ),
-      ],
-    );
-  }
-}
-
-class _PairingSecretDialog extends StatefulWidget {
-  final HostState? targetHost;
-  final Future<({bool? pinPaired, String nextSecret})> Function({
-    required String secretInput,
-    required String pin,
-  }) onSubmit;
-
-  const _PairingSecretDialog({
-    required this.targetHost,
-    required this.onSubmit,
-  });
-
-  @override
-  State<_PairingSecretDialog> createState() => _PairingSecretDialogState();
-}
-
-class _PairingSecretDialogState extends State<_PairingSecretDialog> {
-  late final TextEditingController _secretCtrl;
-  late final TextEditingController _pinCtrl;
-  bool _isSaving = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _secretCtrl = TextEditingController();
-    _pinCtrl = TextEditingController();
-  }
-
-  @override
-  void dispose() {
-    _secretCtrl.dispose();
-    _pinCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final dlgPalette = context.palette;
-    final primary = dlgPalette.primary;
-    final targetHost = widget.targetHost;
-    return AlertDialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-      scrollable: true,
-      backgroundColor: dlgPalette.surfaceElevated,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: BorderSide(color: dlgPalette.dividerColor),
-      ),
-      title: Text(
-        'Pair Workstation Credentials',
-        style: TextStyle(color: dlgPalette.textPrimary, fontSize: 16),
-      ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TextField(
-            controller: _secretCtrl,
-            obscureText: true,
-            style: TextStyle(
-              color: dlgPalette.textPrimary,
-              fontSize: 13,
-              fontFamily: 'monospace',
-            ),
-            decoration: const InputDecoration(
-              labelText: 'New Global Pairing Token (ainet_...)',
-              hintText: 'Leave blank to keep current token',
-            ),
-          ),
-          if (targetHost != null) ...[
-            const SizedBox(height: 12),
-            TextField(
-              controller: _pinCtrl,
-              keyboardType: TextInputType.number,
-              style: TextStyle(
-                color: dlgPalette.textPrimary,
-                fontSize: 13,
-                fontFamily: 'monospace',
-              ),
-              decoration: InputDecoration(
-                labelText: 'Or Pair ${targetHost.ip} with 6-Digit PIN',
-                hintText: 'e.g. 482910',
-              ),
-            ),
-          ],
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: _isSaving ? null : () => Navigator.of(context).pop(),
-          child: Text(
-            'Cancel',
-            style: TextStyle(color: dlgPalette.textSecondary),
-          ),
-        ),
-        ElevatedButton(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: primary,
-            foregroundColor: dlgPalette.onPrimary,
-          ),
-          onPressed: _isSaving
-              ? null
-              : () async {
-                  final navigator = Navigator.of(context);
-                  setState(() => _isSaving = true);
-                  try {
-                    final res = await widget.onSubmit(
-                      secretInput: _secretCtrl.text.trim(),
-                      pin: _pinCtrl.text.trim(),
-                    );
-                    if (!mounted) return;
-                    navigator.pop(res);
-                  } catch (_) {
-                    if (mounted) {
-                      setState(() => _isSaving = false);
-                    }
-                  }
-                },
-          child: Text(
-            _isSaving ? 'Pairing...' : 'Save & Pair',
-            style: const TextStyle(fontWeight: FontWeight.bold),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _ScanPortDialog extends StatefulWidget {
-  final int initialPort;
-
-  const _ScanPortDialog({required this.initialPort});
-
-  @override
-  State<_ScanPortDialog> createState() => _ScanPortDialogState();
-}
-
-class _ScanPortDialogState extends State<_ScanPortDialog> {
-  late final TextEditingController _portCtrl;
-  String? _errorMsg;
-
-  @override
-  void initState() {
-    super.initState();
-    _portCtrl = TextEditingController(text: widget.initialPort.toString());
-  }
-
-  @override
-  void dispose() {
-    _portCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = context.palette;
-    return AlertDialog(
-      backgroundColor: palette.surfaceElevated,
-      title: const Text('LAN Discovery Port'),
-      content: TextField(
-        controller: _portCtrl,
-        keyboardType: TextInputType.number,
-        decoration: InputDecoration(
-          labelText: 'TCP WebSocket Port',
-          hintText: '8765',
-          errorText: _errorMsg,
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        ElevatedButton(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: palette.primary,
-            foregroundColor: palette.onPrimary,
-          ),
-          onPressed: () {
-            final parsed = int.tryParse(_portCtrl.text.trim());
-            if (!NetworkValidators.isValidPort(parsed)) {
-              setState(() => _errorMsg = 'Enter a valid port (1 - 65535)');
-              return;
-            }
-            Navigator.of(context).pop(parsed);
-          },
-          child: const Text('Save'),
         ),
       ],
     );

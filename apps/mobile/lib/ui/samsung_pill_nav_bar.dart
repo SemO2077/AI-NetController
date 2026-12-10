@@ -96,7 +96,7 @@ class _SamsungPillNavBarState extends State<SamsungPillNavBar>
   Widget build(BuildContext context) {
     if (widget.items.isEmpty) return const SizedBox.shrink();
     final palette = context.palette;
-    final sigma = palette.glass.blurSigma.clamp(0.0, 14.0);
+    final sigma = palette.effectiveBlurSigma.clamp(0.0, 14.0);
     final disableAnim = MediaQuery.disableAnimationsOf(context);
     final size = MediaQuery.sizeOf(context);
     final bottomInset = MediaQuery.paddingOf(context).bottom;
@@ -285,10 +285,9 @@ class PillDockPainter extends CustomPainter {
         isDaylight ? const Color(0xC2FFFFFF) : const Color(0xC8141838);
     canvas.drawPath(_cachedRRectPath, _bgPaint);
 
-    // 2. Hero Accent Ambient Rim Glow
+    // 2. Hero Accent Ambient Rim Glow (no expensive MaskFilter.blur offscreen pass)
     _glowPaint.color = accentColor.withValues(alpha: isDaylight ? 0.16 : 0.22);
     _glowPaint.strokeWidth = 3.2;
-    _glowPaint.maskFilter = const MaskFilter.blur(BlurStyle.outer, 10.0);
     canvas.drawPath(_cachedRRectPath, _glowPaint);
 
     // 3. Crisp Inner Specular Border

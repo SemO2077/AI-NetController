@@ -2,11 +2,9 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../protocol/binary_protocol.dart';
 import '../security/network_validators.dart';
@@ -19,76 +17,9 @@ import 'connection_diagnostics_sheet.dart';
 import 'remote_keyboard_bar.dart';
 import 'touch_coordinate_mapper.dart';
 import 'touch_feedback_overlay.dart';
+import 'viewport/viewport_controller_dock.dart';
 
-// =====================================================================
-// BINARY PROTOCOL DEFINITION & OPCODES
-// =====================================================================
-const int magicByte0 = kMagicByte0;
-const int magicByte1 = kMagicByte1;
-
-enum StreamOpcode {
-  ping(0x01), // 1 (0x01)
-  telemetry(0x02), // 2 (0x02)
-  frame(0x03), // 3 (0x03)
-  shell(0x04), // 4 (0x04)
-  hitl(0x05), // 5 (0x05)
-  auth(0x06), // 6 (0x06)
-  clip(0x07), // 7 (0x07)
-  input(0x08), // 8 (0x08)
-  audio(0x09), // 9 (0x09)
-  viewportResize(0x0A), // 10 (0x0A) - Bidirectional Resolution Matching
-  llmStream(0x0B), // 11 (0x0B)
-  fileTransfer(0x0C), // 12 (0x0C)
-  displayEnum(0x0D), // 13 (0x0D)
-  frameAck(0x0E), // 14 (0x0E)
-  frameSync(0xED), // 237 (0xED)
-  error(0xEE); // 238 (0xEE)
-
-  final int code;
-  const StreamOpcode(this.code);
-
-  static StreamOpcode? fromCode(int code) {
-    for (final op in StreamOpcode.values) {
-      if (op.code == code) return op;
-    }
-    return null;
-  }
-}
-
-class StreamBinaryPacket {
-  final StreamOpcode opcode;
-  final int flags;
-  final int seqId;
-  final Uint8List payload;
-
-  StreamBinaryPacket(this.opcode, this.flags, this.seqId, this.payload);
-
-  static StreamBinaryPacket? parse(Uint8List bytes) {
-    final ProtocolPacket? parsed = parsePacket(bytes);
-    if (parsed == null) return null;
-    final opcode = StreamOpcode.fromCode(parsed.opcode);
-    if (opcode == null) return null;
-    return StreamBinaryPacket(opcode, parsed.flags, parsed.seq, parsed.payload);
-  }
-
-  static Uint8List pack(
-    StreamOpcode opcode,
-    int seqId,
-    Uint8List payload, {
-    int flags = 0,
-  }) {
-    return packPacket(opcode.code, payload, flags: flags, seq: seqId);
-  }
-
-  /// Packs 0x0A VIEWPORT_RESIZE control payload containing target width and height
-  static Uint8List packViewportResize(int width, int height, {int seqId = 1}) {
-    final payload = Uint8List(8);
-    final view = ByteData.sublistView(payload);
-    view.setUint32(0, width, Endian.big);
-    view.setUint32(4, height, Endian.big);
-    return pack(StreamOpcode.viewportResize, seqId, payload);
-  }
-}
+export 'viewport/viewport_protocol_compat.dart';
 
 enum _StreamInputMode { touch, drag, trackpad }
 
@@ -235,7 +166,6 @@ class ViewportStreamWidget extends StatefulWidget {
 
 class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     with WidgetsBindingObserver {
-  static int _wakelockRefCount = 0;
   static const double _tapSlopPx = 11.0;
   static const Duration _doubleTapWindow = Duration(milliseconds: 220);
   static const Duration _singleTapCommitDelay = Duration(milliseconds: 175);
@@ -244,6 +174,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   static const Duration _hudAutoHideDelay = Duration(seconds: 6);
 
   bool _holdsWakelock = false;
+  bool _holdsHighRefresh = false;
   HostConnectionClient? _client;
   HostConnectionClient? _retainedClient;
   StreamSubscription<DecryptedVideoFrame>? _frameSub;
@@ -266,6 +197,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       ListQueue<DecryptedVideoFrame>();
   final ListQueue<double> _jitterSamplesMs = ListQueue<double>();
   bool _hwH264Supported = false;
+  bool _hwHevcSupported = false;
   bool _hwH264Failed = false;
   int _hwH264FailureCount = 0;
   DateTime? _hwH264NextRetryAt;
@@ -387,15 +319,19 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     if (shouldHold == _holdsWakelock) return;
     _holdsWakelock = shouldHold;
     if (shouldHold) {
-      _wakelockRefCount++;
-      unawaited(WakelockPlus.enable().catchError((_) {}));
+      unawaited(NativeDisplayBridge.acquireScreenAwake());
     } else {
-      if (_wakelockRefCount > 0) {
-        _wakelockRefCount--;
-      }
-      if (_wakelockRefCount == 0) {
-        unawaited(WakelockPlus.disable().catchError((_) {}));
-      }
+      unawaited(NativeDisplayBridge.releaseScreenAwake());
+    }
+  }
+
+  void _syncHighRefreshRate(bool active) {
+    if (active == _holdsHighRefresh) return;
+    _holdsHighRefresh = active;
+    if (active) {
+      unawaited(NativeDisplayBridge.acquireHighRefreshRate());
+    } else {
+      unawaited(NativeDisplayBridge.releaseHighRefreshRate());
     }
   }
 
@@ -417,6 +353,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     _qualityPreset = _normalizePreset(widget.qualityPreset);
     _targetFps = widget.targetFps > 0 ? widget.targetFps : 60;
     _syncWakelock(widget.keepScreenAwake);
+    _syncHighRefreshRate(true);
     ThermalGovernor.instance.ensureStarted();
     ThermalGovernor.instance.addListener(_onThermalConfigChanged);
     _zoomTransformNotifier.addListener(_onZoomTransformChanged);
@@ -434,12 +371,25 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   }
 
   Future<void> _probeHardwareH264() async {
-    final supported = await HardwareH264Decoder.isSupported();
+    final results = await Future.wait<bool>([
+      HardwareH264Decoder.isSupported(),
+      HardwareH264Decoder.isHevcSupported(),
+    ]);
     if (!mounted) return;
-    if (supported != _hwH264Supported) {
-      _hwH264Supported = supported;
+    final bool h264Ok = results[0];
+    final bool hevcOk = results[1];
+    if (h264Ok != _hwH264Supported || hevcOk != _hwHevcSupported) {
+      _hwH264Supported = h264Ok;
+      _hwHevcSupported = hevcOk;
+      _syncFusedDecoderBinding();
       _negotiateViewportIfReady();
     }
+  }
+
+  void _syncFusedDecoderBinding() {
+    final bool enableFused =
+        (_hwH264Supported || _hwHevcSupported) && !_hwH264Failed;
+    _client?.setFusedDecoderId(enableFused ? _hwDecoder.decoderId : null);
   }
 
   void _onZoomTransformChanged() {
@@ -822,6 +772,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     client.acquireLiveStream();
     _client = client;
     _retainedClient = client;
+    _syncFusedDecoderBinding();
 
     // Hydrate immediately from pooled connection state so fullscreen / re-mounted viewports never stall
     final HostConnectionSnapshot initialSnap = client.snapshot;
@@ -1002,35 +953,77 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       _lastUiFrameUs = nowUs;
 
       _activeCodecName = FrameCodec.nameOf(frame.codec).toUpperCase();
-      if (_hwH264Failed &&
-          _hwH264Supported &&
-          _hwH264NextRetryAt != null &&
-          DateTime.now().isAfter(_hwH264NextRetryAt!) &&
-          (frame.parsed?.envelope?.isKeyframe ?? false)) {
-        // Capped backoff elapsed: re-enable HW H.264 on clean keyframe boundary.
-        _hwH264Failed = false;
-        _hwH264NextRetryAt = null;
-        _negotiateViewportIfReady();
-        client.requestKeyframe();
-      }
-      if (frame.codec == FrameCodec.h264AnnexB &&
-          _hwH264Supported &&
-          !_hwH264Failed &&
-          frame.parsed?.mediaBytes != null &&
-          frame.parsed?.envelope != null) {
-        _enqueueH264Frame(frame);
-      } else {
-        if (_activeTextureIdNotifier.value != null) {
-          _activeTextureIdNotifier.value = null;
-          _h264HasKeyframe = false;
-          _h264RenderedAtLeastOnce = false;
+      if (frame.isNativeDecoded) {
+        if (frame.nativeCodecError) {
+          _fallbackFromHardwareH264();
+          return;
+        }
+        final int? texId = frame.nativeTextureId;
+        if (texId != null && _activeTextureIdNotifier.value != texId) {
+          _activeTextureIdNotifier.value = texId;
+        }
+        if (frame.nativeRendered) {
+          _h264RenderedAtLeastOnce = true;
           _h264FramesFedWithoutRender = 0;
           _h264FirstFedAtUs = 0;
-          _h264Queue.clear();
-          unawaited(_hwDecoder.release());
+          _hwH264FailureCount = 0;
+          _hwH264NextRetryAt = null;
         }
-        if (!_frameController.isClosed) {
-          _frameController.add(frame);
+        final double decMs = frame.decryptTimeUs / 1000.0;
+        _emaDecodeMs =
+            _emaDecodeMs == 0.0 ? decMs : (_emaDecodeMs * 0.8 + decMs * 0.2);
+        _totalDroppedFrames += frame.droppedDelta;
+        _fpsCount++;
+        if (frame.nativeWidth > 0 && frame.nativeHeight > 0) {
+          final Size nextSize = Size(
+            frame.nativeWidth.toDouble(),
+            frame.nativeHeight.toDouble(),
+          );
+          if (_decodedFrameSize != nextSize) {
+            setState(() => _decodedFrameSize = nextSize);
+          }
+        }
+        client.sendFrameAckV2(
+          frame.seq,
+          decodeTimeUs: frame.decryptTimeUs,
+          queueDepth: frame.queueDepth,
+          droppedDelta: frame.droppedDelta,
+        );
+      } else {
+        if (_hwH264Failed &&
+            (_hwH264Supported || _hwHevcSupported) &&
+            _hwH264NextRetryAt != null &&
+            DateTime.now().isAfter(_hwH264NextRetryAt!) &&
+            (frame.parsed?.envelope?.isKeyframe ?? false)) {
+          // Capped backoff elapsed: re-enable HW video on clean keyframe boundary.
+          _hwH264Failed = false;
+          _hwH264NextRetryAt = null;
+          _syncFusedDecoderBinding();
+          _negotiateViewportIfReady();
+          client.requestKeyframe();
+        }
+        final bool isAnnexBVideo =
+            frame.codec == FrameCodec.h264AnnexB ||
+            (frame.codec == FrameCodec.hevcAnnexB && _hwHevcSupported);
+        if (isAnnexBVideo &&
+            (_hwH264Supported || _hwHevcSupported) &&
+            !_hwH264Failed &&
+            frame.parsed?.mediaBytes != null &&
+            frame.parsed?.envelope != null) {
+          _enqueueH264Frame(frame);
+        } else {
+          if (_activeTextureIdNotifier.value != null) {
+            _activeTextureIdNotifier.value = null;
+            _h264HasKeyframe = false;
+            _h264RenderedAtLeastOnce = false;
+            _h264FramesFedWithoutRender = 0;
+            _h264FirstFedAtUs = 0;
+            _h264Queue.clear();
+            unawaited(_hwDecoder.release());
+          }
+          if (!_frameController.isClosed) {
+            _frameController.add(frame);
+          }
         }
       }
 
@@ -1090,11 +1083,15 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
         final bytes = frame.parsed?.mediaBytes;
         if (env == null || bytes == null) continue;
 
+        final String mime = frame.codec == FrameCodec.hevcAnnexB
+            ? 'video/hevc'
+            : 'video/avc';
         final Stopwatch decodeSw = Stopwatch()..start();
         final int? texId = await _hwDecoder.createOrResize(
           env.width,
           env.height,
           fps: _effectiveTargetFps(ThermalGovernor.instance.currentConfig).toDouble(),
+          mime: mime,
         );
         if (!mounted) return;
         if (texId == null) {
@@ -1107,6 +1104,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
           isKeyframe: env.isKeyframe,
           width: env.width,
           height: env.height,
+          mime: mime,
         );
         decodeSw.stop();
         if (!mounted) return;
@@ -1171,6 +1169,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     _h264FirstFedAtUs = 0;
     _h264Queue.clear();
     _activeTextureIdNotifier.value = null;
+    _client?.setFusedDecoderId(null);
     unawaited(_hwDecoder.release());
     _negotiateViewportIfReady();
     _client?.requestKeyframe();
@@ -1184,6 +1183,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     _h264RenderedAtLeastOnce = false;
     _h264FramesFedWithoutRender = 0;
     _h264FirstFedAtUs = 0;
+    _syncFusedDecoderBinding();
     final client = _client;
     if (client == null) {
       _connect();
@@ -1207,8 +1207,13 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     final client = _client;
     if (client == null || !client.isVaultEstablished) return;
     final int fps = _effectiveTargetFps(ThermalGovernor.instance.currentConfig);
-    final List<String> codecs = (_hwH264Supported && !_hwH264Failed)
-        ? const <String>['h264', 'webp', 'jpeg']
+    final List<String> codecs = !_hwH264Failed
+        ? <String>[
+            if (_hwHevcSupported) 'hevc',
+            if (_hwH264Supported) 'h264',
+            'webp',
+            'jpeg',
+          ]
         : const <String>['webp', 'jpeg'];
     final String chroma = (_qualityPreset == 'crisp' || _qualityPreset == 'ultra')
         ? '444'
@@ -1327,16 +1332,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   ) {
     final client = _client;
     if (client == null || !client.isVaultEstablished) return;
-    final int clampedDx = dx.clamp(-5000, 5000);
-    final int clampedDy = dy.clamp(-5000, 5000);
-    final Uint8List buf = Uint8List(6);
-    buf[0] = eventType & 0xFF;
-    buf[1] = (clampedDx >> 8) & 0xFF;
-    buf[2] = clampedDx & 0xFF;
-    buf[3] = (clampedDy >> 8) & 0xFF;
-    buf[4] = clampedDy & 0xFF;
-    buf[5] = btnCode & 0xFF;
-    client.sendEncrypted(BinaryOpcode.input, buf);
+    client.sendLegacyBinaryInput(eventType, dx, dy, btnCode);
   }
 
   void _flushCoalescedInput() {
@@ -2134,6 +2130,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     _hitlSub = null;
     _clipSub = null;
     _displaySub = null;
+    _retainedClient?.setFusedDecoderId(null);
     _retainedClient?.releaseLiveStream();
     _retainedClient?.release();
     _retainedClient = null;
@@ -2162,6 +2159,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     _diagnosticsNotifier.dispose();
     unawaited(_frameController.close());
     _syncWakelock(false);
+    _syncHighRefreshRate(false);
     super.dispose();
   }
 
@@ -3614,251 +3612,57 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     };
   }
 
-  Widget _buildDockDivider(CyberPalette palette) {
-    return Container(
-      width: 1,
-      height: 18,
-      margin: const EdgeInsets.symmetric(horizontal: 6),
-      color: palette.dividerColor,
-    );
-  }
-
   Widget _buildInteractiveControllerDock(BuildContext context) {
-    final palette = context.palette;
-    final sigma = palette.glass.blurSigma;
-    final monLabel = _monitors.length > 1 ? 'MON $_activeMonitorIdx' : 'MON';
-    final dock = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-      decoration: BoxDecoration(
-        color: palette.surfaceElevated.withValues(
-          alpha: sigma > 0 ? (palette.isDaylight ? 0.92 : 0.86) : 0.96,
-        ),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(
-          color: palette.isDaylight
-              ? Colors.white.withValues(alpha: 0.90)
-              : palette.primary.withValues(alpha: 0.36),
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(
-              alpha: palette.isDaylight ? 0.14 : 0.28,
-            ),
-            blurRadius: 14,
-            offset: const Offset(0, 3),
-          ),
-        ],
+    return ViewportControllerDock(
+      isTouchMode: _inputMode == _StreamInputMode.touch,
+      isDragMode: _inputMode == _StreamInputMode.drag,
+      isTrackpadMode: _inputMode == _StreamInputMode.trackpad,
+      showKeyboardBar: _showKeyboardBar,
+      videoFit: _videoFit,
+      qualityShortLabel: _qualityShortLabel(),
+      targetFps: _targetFps,
+      monitorsCount: _monitors.length,
+      activeMonitorIdx: _activeMonitorIdx,
+      onSelectTouch: () => _selectInputMode(_StreamInputMode.touch),
+      onToggleDrag: () => _selectInputMode(
+        _inputMode == _StreamInputMode.drag
+            ? _StreamInputMode.touch
+            : _StreamInputMode.drag,
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _buildDockButton(
-            context,
-            'TOUCH',
-            () => _selectInputMode(_StreamInputMode.touch),
-            icon: Icons.touch_app_rounded,
-            isAccent: _inputMode == _StreamInputMode.touch,
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            'DRAG',
-            () => _selectInputMode(
-              _inputMode == _StreamInputMode.drag
-                  ? _StreamInputMode.touch
-                  : _StreamInputMode.drag,
-            ),
-            icon: Icons.pan_tool_alt_rounded,
-            isWarning: _inputMode == _StreamInputMode.drag,
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            'PAD',
-            () => _selectInputMode(_StreamInputMode.trackpad),
-            icon: Icons.mouse_rounded,
-            isAccent: _inputMode == _StreamInputMode.trackpad,
-          ),
-          _buildDockDivider(palette),
-          _buildDockButton(
-            context,
-            'KEY',
-            _toggleKeyboardBar,
-            icon: Icons.keyboard_rounded,
-            isAccent: _showKeyboardBar,
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            _videoFit == BoxFit.contain ? 'FIT' : 'FILL',
-            _toggleFitMode,
-            icon: _videoFit == BoxFit.contain
-                ? Icons.fit_screen_rounded
-                : Icons.crop_free_rounded,
-            isAccent: _videoFit == BoxFit.cover,
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            'Q:${_qualityShortLabel()}',
-            _cycleQualityPreset,
-            key: const ValueKey('viewport-quality-btn'),
-            icon: Icons.hd_rounded,
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            'FPS:$_targetFps',
-            _cycleTargetFps,
-            key: const ValueKey('viewport-fps-btn'),
-            icon: Icons.speed_rounded,
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            monLabel,
-            _showMonitorSwitcherSheet,
-            key: const ValueKey('viewport-monitor-btn'),
-            icon: Icons.desktop_windows_rounded,
-            isAccent: _monitors.length > 1,
-          ),
-          _buildDockDivider(palette),
-          _buildDockButton(
-            context,
-            'L-CLICK',
-            () {
-              _hapticLight();
-              _sendRelativeMouseClick('left');
-              _armHudAutoHide();
-            },
-            isAccent: _inputMode == _StreamInputMode.trackpad,
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            'R-CLICK',
-            () {
-              _hapticLight();
-              _sendRelativeMouseClick('right');
-              _armHudAutoHide();
-            },
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            'WIN',
-            () {
-              _hapticLight();
-              _sendHotkey(const ['win']);
-              _armHudAutoHide();
-            },
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            'ALT+TAB',
-            () {
-              _hapticLight();
-              _sendHotkey(const ['alt', 'tab']);
-              _armHudAutoHide();
-            },
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            'ESC',
-            () {
-              _hapticLight();
-              _sendKey('esc');
-              _armHudAutoHide();
-            },
-          ),
-          _buildDockDivider(palette),
-          _buildDockButton(
-            context,
-            'CLIP',
-            _showClipboardSheet,
-            icon: Icons.content_paste_rounded,
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            'AUDIO',
-            _showAudioControlSheet,
-            icon: Icons.volume_up_rounded,
-          ),
-          const SizedBox(width: 4),
-          _buildDockButton(
-            context,
-            'INFO',
-            _openDiagnosticsSheet,
-            icon: Icons.analytics_outlined,
-          ),
-        ],
-      ),
-    );
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(999),
-      child: dock,
-    );
-  }
-
-  Widget _buildDockButton(
-    BuildContext context,
-    String label,
-    VoidCallback onTap, {
-    Key? key,
-    IconData? icon,
-    bool isAccent = false,
-    bool isWarning = false,
-  }) {
-    final palette = context.palette;
-    final Color activeColor = isWarning ? palette.warning : palette.primary;
-    final bool highlighted = isAccent || isWarning;
-
-    return InkWell(
-      key: key,
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(999),
-      child: Container(
-        constraints: const BoxConstraints(minHeight: 32),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: highlighted
-              ? activeColor.withValues(
-                  alpha: palette.isDaylight ? 0.16 : 0.26,
-                )
-              : palette.isDaylight
-                  ? palette.primary.withValues(alpha: 0.06)
-                  : Colors.white.withValues(alpha: 0.08),
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: highlighted ? activeColor : palette.dividerColor,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (icon != null) ...[
-              Icon(
-                icon,
-                size: 13,
-                color: highlighted ? activeColor : palette.textSecondary,
-              ),
-              const SizedBox(width: 4),
-            ],
-            Text(
-              label,
-              style: TextStyle(
-                color: highlighted ? activeColor : palette.textPrimary,
-                fontSize: 10.5,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ],
-        ),
-      ),
+      onSelectTrackpad: () => _selectInputMode(_StreamInputMode.trackpad),
+      onToggleKeyboardBar: _toggleKeyboardBar,
+      onToggleFitMode: _toggleFitMode,
+      onCycleQualityPreset: _cycleQualityPreset,
+      onCycleTargetFps: _cycleTargetFps,
+      onShowMonitorSwitcher: _showMonitorSwitcherSheet,
+      onLeftClick: () {
+        _hapticLight();
+        _sendRelativeMouseClick('left');
+        _armHudAutoHide();
+      },
+      onRightClick: () {
+        _hapticLight();
+        _sendRelativeMouseClick('right');
+        _armHudAutoHide();
+      },
+      onWinKey: () {
+        _hapticLight();
+        _sendHotkey(const ['win']);
+        _armHudAutoHide();
+      },
+      onAltTab: () {
+        _hapticLight();
+        _sendHotkey(const ['alt', 'tab']);
+        _armHudAutoHide();
+      },
+      onEscKey: () {
+        _hapticLight();
+        _sendKey('esc');
+        _armHudAutoHide();
+      },
+      onShowClipboard: _showClipboardSheet,
+      onShowAudio: _showAudioControlSheet,
+      onOpenDiagnostics: _openDiagnosticsSheet,
     );
   }
 }

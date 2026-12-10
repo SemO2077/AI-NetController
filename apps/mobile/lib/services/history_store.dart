@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:hive_flutter/hive_flutter.dart';
+import 'hive_box_guard.dart';
 
 const String kHistoryBoxName = 'activity_history';
 const String kHistoryEntriesKey = 'activity_entries_v1';
@@ -211,8 +213,29 @@ class HistoryNotifier extends StateNotifier<List<ActivityHistoryEntry>> {
     state = List<ActivityHistoryEntry>.unmodifiable(parsed);
   }
 
+  /// Hydrates history after deferred post-frame Hive box initialization.
+  void reloadFromStorage() {
+    if (state.isEmpty) {
+      _hydrateFromStorage();
+    }
+  }
+
+  Future<Box?> _ensureBoxOpen() async {
+    final existing = _box;
+    if (existing != null) return existing;
+    try {
+      final opened = await HiveBoxGuard.openBoxSafely<dynamic>(kHistoryBoxName);
+      if (state.isEmpty) {
+        _hydrateFromStorage();
+      }
+      return opened;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _persist() async {
-    final box = _box;
+    final box = await _ensureBoxOpen();
     if (box == null) return;
     await box.put(
       kHistoryEntriesKey,

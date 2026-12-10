@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -260,7 +259,6 @@ class _RemoteKeyboardBarState extends State<RemoteKeyboardBar> {
   @override
   Widget build(BuildContext context) {
     final CyberPalette palette = context.palette;
-    final double sigma = palette.glass.blurSigma;
     final bool reducedMotion =
         MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final List<String> activeMods = _activeModifiers;
@@ -271,7 +269,7 @@ class _RemoteKeyboardBarState extends State<RemoteKeyboardBar> {
       padding: const EdgeInsets.fromLTRB(10, 9, 10, 9),
       decoration: BoxDecoration(
         color: palette.surfaceElevated.withValues(
-          alpha: sigma > 0 ? (palette.isDaylight ? 0.94 : 0.90) : 0.98,
+          alpha: palette.isDaylight ? 0.96 : 0.94,
         ),
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
@@ -765,14 +763,11 @@ class _RemoteKeyboardBarState extends State<RemoteKeyboardBar> {
       ),
     );
 
+    // Never place BackdropFilter over live 60/120Hz video surfaces;
+    // render a crisp translucent deck directly without GPU readback blur.
     return ClipRRect(
       borderRadius: BorderRadius.circular(18),
-      child: sigma > 0
-          ? BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-              child: panel,
-            )
-          : panel,
+      child: panel,
     );
   }
 

@@ -254,11 +254,15 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
       }
       _refreshPulseTimer?.cancel();
       _refreshPulseTimer = null;
+      final Uint8List? oldBytes = _previewBytes;
       setState(() {
         _previewBytes = bytes;
         _lastUpdatedAt = now;
         _isRefreshing = false;
       });
+      if (oldBytes != null && !identical(oldBytes, bytes)) {
+        _evictSnapshotBytes(oldBytes);
+      }
       _ageTickNotifier.value++;
       _syncAgeTimer();
     });
@@ -396,6 +400,13 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
     _client = null;
   }
 
+  void _evictSnapshotBytes(Uint8List? bytes) {
+    if (bytes == null || bytes.isEmpty) return;
+    try {
+      PaintingBinding.instance.imageCache.evict(MemoryImage(bytes));
+    } catch (_) {}
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -406,6 +417,8 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
     _macCopiedTimer?.cancel();
     _macCopiedTimer = null;
     _releaseClient();
+    _evictSnapshotBytes(_previewBytes);
+    _previewBytes = null;
     _ageTickNotifier.dispose();
     super.dispose();
   }
@@ -474,6 +487,8 @@ class _HostSnapshotPreviewState extends State<HostSnapshotPreview>
                     child: bytes != null && bytes.isNotEmpty
                         ? Image.memory(
                             bytes,
+                            cacheWidth: _snapshotMaxWidth,
+                            cacheHeight: _snapshotMaxHeight,
                             gaplessPlayback: true,
                             fit: BoxFit.cover,
                             filterQuality: FilterQuality.medium,

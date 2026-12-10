@@ -22,9 +22,8 @@ class CyberNodeBadgePainter extends CustomPainter {
     ..strokeCap = StrokeCap.round;
   final Paint _glowPaint = Paint()
     ..style = PaintingStyle.stroke
-    ..strokeWidth = 2.8
-    ..isAntiAlias = true
-    ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.8);
+    ..strokeWidth = 3.2
+    ..isAntiAlias = true;
   final Paint _corePaint = Paint()
     ..style = PaintingStyle.fill
     ..isAntiAlias = true;
@@ -604,19 +603,14 @@ class _ResponsiveDeviceCardState extends State<ResponsiveDeviceCard>
                         duration: animDuration,
                         curve: Curves.easeOutCubic,
                         alignment: Alignment.topCenter,
-                        child: AnimatedOpacity(
-                          opacity: widget.isExpanded ? 1.0 : 0.0,
-                          duration: animDuration,
-                          curve: Curves.easeOutCubic,
-                          child: widget.isExpanded
-                              ? _buildExpandedDrawer(
-                                  context: context,
-                                  palette: palette,
-                                  isCompact: isCompactCard,
-                                  openControlCallback: openControlCallback,
-                                )
-                              : const SizedBox.shrink(),
-                        ),
+                        child: widget.isExpanded
+                            ? _buildExpandedDrawer(
+                                context: context,
+                                palette: palette,
+                                isCompact: isCompactCard,
+                                openControlCallback: openControlCallback,
+                              )
+                            : const SizedBox.shrink(),
                       ),
                     ],
                   ),

@@ -14,69 +14,15 @@ import '../protocol/binary_protocol.dart';
 import '../protocol/fragmentation_engine.dart';
 import '../security/biometric_security_gate.dart';
 import '../security/crypto_engine.dart';
+import 'connection/host_connection_models.dart';
+import 'connection/host_pin_pairing.dart';
 import 'frame_decrypt_isolate.dart';
 
-/// Result returned by an encrypted X25519 + ChaCha20-Poly1305 PIN pairing exchange.
-class PairingResult {
-  final String pairingToken;
-  final String? certFingerprint;
-
-  const PairingResult({
-    required this.pairingToken,
-    this.certFingerprint,
-  });
-}
-
-/// Lifecycle phase of a persistent host connection.
-enum HostConnectionPhase {
-  disconnected,
-  connecting,
-  authenticating,
-  securingVault,
-  connected,
-  reconnecting,
-  authFailed,
-}
-
-/// Immutable status snapshot of a persistent host connection.
-class HostConnectionSnapshot {
-  final bool isConnecting;
-  final bool isConnected;
-  final bool isAuthenticated;
-  final bool isVaultEstablished;
-  final int? latencyMs;
-  final String? errorMessage;
-  final HostConnectionPhase phase;
-  final int reconnectAttempt;
-  final DateTime? connectedSince;
-  final String? errorHint;
-  final String? hostAppVersion;
-  final int? hostProtocolVersion;
-  final List<String> hostCapabilities;
-  final String? versionSkewWarning;
-  final bool isProtocolIncompatible;
-
-  const HostConnectionSnapshot({
-    this.isConnecting = false,
-    this.isConnected = false,
-    this.isAuthenticated = false,
-    this.isVaultEstablished = false,
-    this.latencyMs,
-    this.errorMessage,
-    this.phase = HostConnectionPhase.disconnected,
-    this.reconnectAttempt = 0,
-    this.connectedSince,
-    this.errorHint,
-    this.hostAppVersion,
-    this.hostProtocolVersion,
-    this.hostCapabilities = const <String>[],
-    this.versionSkewWarning,
-    this.isProtocolIncompatible = false,
-  });
-}
+export 'connection/host_connection_models.dart'
+    show HostConnectionPhase, HostConnectionSnapshot, PairingResult;
 
 /// Hardened WebSocket + Mutual ECDH + ChaCha20-Poly1305 AEAD transport client
-/// communicating with `agent/agent.py` over the canonical 12-byte binary frame
+/// communicating with the host daemon over the canonical 12-byte binary frame
 /// protocol (`0xC5 0x71`).
 class HostConnectionClient {
   static const int kClientProtocolVersion = kProtocolVersion;
@@ -95,6 +41,7 @@ class HostConnectionClient {
   StreamSubscription? _subscription;
   CryptoEngine? _crypto;
   FrameDecryptIsolate? _frameDecryptIsolate;
+  int? _activeFusedDecoderId;
   Timer? _pingTimer;
   Timer? _watchdogTimer;
   Timer? _reconnectTimer;
@@ -144,6 +91,11 @@ class HostConnectionClient {
   StreamSubscription<int>? _frameSyncSub;
   int _activeMonitorIndex = 1;
   List<Map<String, dynamic>> _lastMonitors = const <Map<String, dynamic>>[];
+
+  // Pooled 120Hz outbound binary scratch buffers (zero steady-state allocations).
+  final Uint8List _inputScratch6 = Uint8List(6);
+  final Uint8List _ackScratch4 = Uint8List(4);
+  final Uint8List _ackScratch12 = Uint8List(12);
 
   final StreamController<Uint8List> _frameCtrl =
       StreamController<Uint8List>.broadcast(sync: true);
@@ -238,6 +190,13 @@ class HostConnectionClient {
     }
   }
 
+  /// Binds an active native `MediaCodec` decoder ID to the fused decrypt
+  /// pipeline so H.264/HEVC frames decode straight to GPU Surface in one hop.
+  void setFusedDecoderId(int? decoderId) {
+    _activeFusedDecoderId = decoderId;
+    _frameDecryptIsolate?.setFusedDecoderId(decoderId);
+  }
+
   HostConnectionSnapshot get snapshot => HostConnectionSnapshot(
         isConnecting: _isConnecting,
         isConnected: _isConnected,
@@ -283,7 +242,8 @@ class HostConnectionClient {
       _displayEnumCtrl.stream;
   Stream<Map<String, dynamic>> get hitlChallengeStream => _hitlRawCtrl.stream;
   Stream<Map<String, dynamic>> get aiControlStream => _aiControlCtrl.stream;
-  Stream<Map<String, dynamic>> get updateTriggerStream => _updateTriggerCtrl.stream;
+  Stream<Map<String, dynamic>> get updateTriggerStream =>
+      _updateTriggerCtrl.stream;
   Stream<HostConnectionSnapshot> get stateStream => _stateCtrl.stream;
 
   void _setError(String? message) {
@@ -295,98 +255,18 @@ class HostConnectionClient {
         : buildErrorHint(clean, port: port, useTls: useTls);
   }
 
-  /// Derives an actionable human-readable troubleshooting tip from a transport
-  /// or handshake error string.
   static String? buildErrorHint(
     String? errorMessage, {
     int port = 8765,
     bool useTls = false,
-  }) {
-    if (errorMessage == null || errorMessage.trim().isEmpty) return null;
-    final String lower = errorMessage.toLowerCase();
+  }) =>
+      buildConnectionErrorHint(errorMessage, port: port, useTls: useTls);
 
-    if (lower.contains('pairing secret required')) {
-      return 'Enter the pairing secret or pair with the 6-digit PIN shown on the PC Host Agent before connecting.';
-    }
-    if (lower.contains('geofence') || lower.contains('subnet')) {
-      return 'Host subnet geofence blocked this connection. Connect your phone to the same LAN/Wi-Fi subnet as the PC.';
-    }
-    if (lower.contains('blacklisted') ||
-        lower.contains('rate limit') ||
-        lower.contains('too many')) {
-      return 'Host temporarily rate-limited this device after repeated failures. Wait briefly or restart the PC Host Agent.';
-    }
-    if (lower.contains('handshakeexception') ||
-        lower.contains('bad certificate') ||
-        lower.contains('certificate') ||
-        lower.contains('x509') ||
-        lower.contains('tls') ||
-        lower.contains('ssl')) {
-      return 'TLS certificate mismatch or untrusted cert. Re-pair the host to pin its new certificate, or toggle TLS in host settings.';
-    }
-    if (lower.contains('mutual cryptographic proof') ||
-        lower.contains('auth') ||
-        lower.contains('rejected') ||
-        lower.contains('unauthorized') ||
-        lower.contains('invalid secret') ||
-        lower.contains('invalid token') ||
-        lower.contains('origin not permitted')) {
-      return 'Pairing secret mismatch. Re-pair this device using a fresh 6-digit PIN from the PC Host Agent.';
-    }
-    if (lower.contains('aead') ||
-        lower.contains('downgrade') ||
-        lower.contains('unencrypted') ||
-        lower.contains('replay')) {
-      return 'Encrypted vault check failed. Tap Reconnect for a fresh ECDH session or re-pair if the issue persists.';
-    }
-    if (lower.contains('connection refused') ||
-        lower.contains('actively refused') ||
-        lower.contains('errno = 111') ||
-        lower.contains('errno = 10061')) {
-      return 'Connection refused on port $port. Confirm the PC Host Agent is running and Windows Firewall allows TCP port $port.';
-    }
-    if (lower.contains('timed out') ||
-        lower.contains('timeout') ||
-        lower.contains('no route to host') ||
-        lower.contains('network is unreachable') ||
-        lower.contains('host is down') ||
-        lower.contains('errno = 113') ||
-        lower.contains('errno = 10060') ||
-        lower.contains('errno = 10065')) {
-      return 'Host did not respond on port $port. Check Wi-Fi, allow TCP port $port in Windows Firewall, or send Wake-on-LAN if the PC is asleep.';
-    }
-    if (lower.contains('failed host lookup') ||
-        lower.contains('no such host') ||
-        lower.contains('nodename nor servname')) {
-      return 'Could not resolve host address. Verify the PC IP address or run LAN discovery again.';
-    }
-    if (lower.contains('heartbeat') ||
-        lower.contains('watchdog') ||
-        lower.contains('closed by host') ||
-        lower.contains('connection reset') ||
-        lower.contains('broken pipe') ||
-        lower.contains('socket')) {
-      return 'Connection dropped. Check Wi-Fi stability and confirm the PC Host Agent is still running on port $port.';
-    }
-    if (useTls) {
-      return 'Verify the PC Host Agent is running with TLS on port $port, firewall allows TCP port $port, and the pairing secret matches.';
-    }
-    return 'Verify the PC Host Agent is running on port $port, Windows Firewall allows TCP port $port, and both devices share the same Wi-Fi/LAN.';
-  }
-
-  /// Computes snappy LAN reconnect backoff delay in milliseconds:
-  /// `500ms, 1s, 2s, 4s, 8s` (capped at 8s) scaled by [jitterFactor] (`0.8..1.2`).
   static int computeReconnectDelayMs(
     int attemptIndex, {
     double jitterFactor = 1.0,
-  }) {
-    final int clampedAttempt =
-        attemptIndex < 0 ? 0 : (attemptIndex > 4 ? 4 : attemptIndex);
-    final int baseMs = min(8000, 500 * (1 << clampedAttempt));
-    final double safeJitter =
-        jitterFactor.isFinite ? jitterFactor.clamp(0.8, 1.2) : 1.0;
-    return (baseMs * safeJitter).round();
-  }
+  }) =>
+      computeConnectionReconnectDelayMs(attemptIndex, jitterFactor: jitterFactor);
 
   void _emitState() {
     if (!_stateCtrl.isClosed) {
@@ -396,138 +276,27 @@ class HostConnectionClient {
 
   int _nextControlSeq() => ++_controlSeq;
 
-  static String _normalizeFp(String raw) =>
-      raw.replaceAll(':', '').replaceAll(' ', '').trim().toLowerCase();
-
-  static String _certSha256(X509Certificate cert) =>
-      crypto_pkg.sha256.convert(cert.der).toString().toLowerCase();
-
-  static bool _constantTimeHexEq(String a, String b) {
-    final ab = utf8.encode(a);
-    final bb = utf8.encode(b);
-    if (ab.length != bb.length) return false;
-    int diff = 0;
-    for (int i = 0; i < ab.length; i++) {
-      diff |= ab[i] ^ bb[i];
-    }
-    return diff == 0;
-  }
-
-  /// Opens a `ws://` or `wss://` WebSocket with optional SHA-256 certificate pinning
-  /// and `TCP_NODELAY` enabled to eliminate Nagle delays on control/ACK frames.
   static Future<WebSocket> openRawWebSocket(
     Uri uri, {
     String? expectedCertFingerprint,
     void Function(String sha256Hex)? onObservedCertSha256,
     Duration timeout = const Duration(seconds: 6),
-  }) async {
-    final HttpClient httpClient = HttpClient()..connectionTimeout = timeout;
-    httpClient.connectionFactory =
-        (Uri url, String? proxyHost, int? proxyPort) async {
-      final int targetPort = url.hasPort
-          ? url.port
-          : ((url.scheme == 'https' || url.scheme == 'wss') ? 443 : 80);
-      final String connectHost =
-          (proxyHost != null && proxyHost.isNotEmpty) ? proxyHost : url.host;
-      final int connectPort =
-          (proxyHost != null && proxyHost.isNotEmpty && proxyPort != null)
-              ? proxyPort
-              : targetPort;
-      Socket? resolvedSocket;
-      bool cancelled = false;
-      final Future<Socket> sockFuture = Socket.connect(
-        connectHost,
-        connectPort,
+  }) =>
+      openHardenedWebSocket(
+        uri,
+        expectedCertFingerprint: expectedCertFingerprint,
+        onObservedCertSha256: onObservedCertSha256,
         timeout: timeout,
-      ).then((Socket s) {
-        if (cancelled) {
-          try {
-            s.destroy();
-          } catch (_) {}
-          throw const SocketException('Connection attempt cancelled');
-        }
-        resolvedSocket = s;
-        try {
-          s.setOption(SocketOption.tcpNoDelay, true);
-        } catch (_) {}
-        return s;
-      });
-      return ConnectionTask.fromSocket(sockFuture, () {
-        cancelled = true;
-        try {
-          resolvedSocket?.destroy();
-        } catch (_) {}
-      });
-    };
-    final String expectedFp = _normalizeFp(expectedCertFingerprint ?? '');
-    if (uri.scheme == 'wss') {
-      httpClient.badCertificateCallback =
-          (X509Certificate cert, String host, int port) {
-        final String actualFp = _certSha256(cert);
-        onObservedCertSha256?.call(actualFp);
-        if (expectedFp.length == 64) {
-          return _constantTimeHexEq(actualFp, expectedFp);
-        }
-        return false;
-      };
-    }
-    bool connected = false;
-    try {
-      final ws = await WebSocket.connect(
-        uri.toString(),
-        customClient: httpClient,
-        compression: CompressionOptions.compressionOff,
-      ).timeout(timeout);
-      ws.pingInterval = const Duration(seconds: 5);
-      connected = true;
-      return ws;
-    } finally {
-      httpClient.close(force: !connected);
-    }
-  }
+      );
 
-  /// Probes whether an actual AI NetController daemon (emitting 16B `OP_AUTH`
-  /// challenge header `0xC5 0x71 0x06`) is listening on `[ip]:[port]`.
   static Future<bool> probeHostAgent(
     String ip, {
     int port = 8765,
     bool useTls = false,
     Duration timeout = const Duration(milliseconds: 1000),
-  }) async {
-    WebSocket? ws;
-    final HttpClient client = HttpClient()..connectionTimeout = timeout;
-    try {
-      if (useTls) {
-        // Discovery probe only verifies the canonical 0xC5 0x71 OP_AUTH banner.
-        client.badCertificateCallback = (_, _, _) => true;
-      }
-      final uri = Uri(scheme: useTls ? 'wss' : 'ws', host: ip, port: port);
-      ws = await WebSocket.connect(uri.toString(), customClient: client)
-          .timeout(timeout);
-      final dynamic firstMsg = await ws.first.timeout(timeout);
-      if (firstMsg is Uint8List || firstMsg is List<int>) {
-        final bytes = firstMsg is Uint8List
-            ? firstMsg
-            : Uint8List.fromList(firstMsg as List<int>);
-        final pkt = parsePacket(bytes);
-        return pkt != null &&
-            pkt.opcode == BinaryOpcode.auth &&
-            pkt.payload.length == 16;
-      }
-      return false;
-    } catch (_) {
-      return false;
-    } finally {
-      try {
-        await ws?.close();
-      } catch (_) {}
-      client.close(force: true);
-    }
-  }
+  }) =>
+      probeHostAgentEndpoint(ip, port: port, useTls: useTls, timeout: timeout);
 
-  /// Performs X25519 + ChaCha20-Poly1305 encrypted PIN pairing (`PAIR_INIT` ->
-  /// `PAIR_CHALLENGE` -> `PAIR_FINISH` -> `PAIR_RESULT`) so neither the 6-digit
-  /// PIN nor the provisioned `pairingToken` traverses the network in plaintext.
   static Future<PairingResult?> pairWithHostPin({
     required String ip,
     required String pin,
@@ -536,211 +305,17 @@ class HostConnectionClient {
     String? expectedCertFingerprint,
     String deviceName = 'AI NetController Mobile',
     Duration timeout = const Duration(seconds: 6),
-  }) async {
-    final String cleanPin = pin.trim();
-    final String cleanIp = ip.trim();
-    if (cleanPin.isEmpty || cleanIp.isEmpty || port < 1 || port > 65535) {
-      return null;
-    }
-
-    WebSocket? ws;
-    StreamSubscription? sub;
-    final Completer<PairingResult?> completer = Completer<PairingResult?>();
-    String? observedFp;
-
-    final Uint8List cliPriv = X25519.generatePrivateKey();
-    final Uint8List cliPub = X25519.publicFromPrivate(cliPriv);
-    final Uint8List cliNonce = Uint8List(kSaltSize);
-    final Random rnd = Random.secure();
-    for (int i = 0; i < kSaltSize; i++) {
-      cliNonce[i] = rnd.nextInt(256);
-    }
-    Uint8List? pairKey;
-    Uint8List? aad;
-
-    try {
-      final uri = Uri(scheme: useTls ? 'wss' : 'ws', host: cleanIp, port: port);
-      ws = await openRawWebSocket(
-        uri,
+  }) =>
+      pairWithHostPinOffIsolate(
+        ip: ip,
+        pin: pin,
+        port: port,
+        useTls: useTls,
         expectedCertFingerprint: expectedCertFingerprint,
-        onObservedCertSha256: (fp) => observedFp = fp,
+        deviceName: deviceName,
         timeout: timeout,
       );
 
-      sub = ws.listen(
-        (dynamic message) {
-          if (completer.isCompleted || message is! String) return;
-          try {
-            final dynamic decoded = jsonDecode(message);
-            if (decoded is! Map<String, dynamic>) return;
-            final String event = (decoded['event'] ?? '').toString();
-
-            if (event == 'PAIR_CHALLENGE') {
-              if (pairKey != null) return;
-              final Uint8List srvPub =
-                  base64Decode((decoded['host_pub'] ?? '').toString());
-              final Uint8List srvNonce =
-                  base64Decode((decoded['host_nonce'] ?? '').toString());
-              if (srvPub.length != 32 || srvNonce.length != 16) {
-                completer.complete(null);
-                return;
-              }
-              final Uint8List shared = X25519.scalarMult(cliPriv, srvPub);
-              final Uint8List salt = Uint8List(32);
-              try {
-                int nonZero = 0;
-                for (int i = 0; i < shared.length; i++) {
-                  nonZero |= shared[i];
-                }
-                if (nonZero == 0) {
-                  completer.complete(null);
-                  return;
-                }
-                zeroize(cliPriv);
-
-                salt.setRange(0, 16, cliNonce);
-                salt.setRange(16, 32, srvNonce);
-                pairKey = hkdfExpandAndExtract(
-                  salt,
-                  shared,
-                  Uint8List.fromList(utf8.encode('CST_PAIR_WRAP_V1')),
-                  kKeySize,
-                );
-              } finally {
-                zeroize(shared);
-                zeroize(salt);
-              }
-
-              final List<int> prefix = utf8.encode('CST_PAIR_V1');
-              final Uint8List aadBuf = Uint8List(
-                prefix.length +
-                    cliPub.length +
-                    srvPub.length +
-                    cliNonce.length +
-                    srvNonce.length,
-              );
-              int pos = 0;
-              aadBuf.setRange(pos, pos + prefix.length, prefix);
-              pos += prefix.length;
-              aadBuf.setRange(pos, pos + 32, cliPub);
-              pos += 32;
-              aadBuf.setRange(pos, pos + 32, srvPub);
-              pos += 32;
-              aadBuf.setRange(pos, pos + 16, cliNonce);
-              pos += 16;
-              aadBuf.setRange(pos, pos + 16, srvNonce);
-              aad = aadBuf;
-
-              final Uint8List clientNonce = Uint8List(kNonceSize); // 0x00 * 12
-              final Uint8List plain = Uint8List.fromList(
-                utf8.encode(jsonEncode({'pin': cleanPin, 'device': deviceName})),
-              );
-              final Uint8List ctAndTag;
-              try {
-                ctAndTag = ChaCha20Poly1305.encrypt(
-                  pairKey!,
-                  clientNonce,
-                  plain,
-                  aad: aad,
-                );
-              } finally {
-                zeroize(plain);
-              }
-              final Uint8List wrapped = Uint8List(kNonceSize + ctAndTag.length);
-              wrapped.setRange(0, kNonceSize, clientNonce);
-              wrapped.setRange(kNonceSize, wrapped.length, ctAndTag);
-
-              ws?.add(jsonEncode({
-                'action': 'PAIR_FINISH',
-                'ciphertext': base64Encode(wrapped),
-                'device': deviceName,
-              }));
-            } else if (event == 'PAIR_RESULT') {
-              if (pairKey == null || aad == null) {
-                completer.complete(null);
-                return;
-              }
-              final Uint8List rawCt =
-                  base64Decode((decoded['ciphertext'] ?? '').toString());
-              if (rawCt.length < kNonceSize + kTagSize) {
-                completer.complete(null);
-                return;
-              }
-              // Expected host reply nonce: struct.pack(">IQ", 0, 1)
-              final Uint8List expectedNonce = Uint8List(kNonceSize);
-              expectedNonce[11] = 1;
-              final Uint8List gotNonce = Uint8List.sublistView(rawCt, 0, kNonceSize);
-              if (!constantTimeEquals(gotNonce, expectedNonce)) {
-                completer.complete(null);
-                return;
-              }
-              final Uint8List? plain = ChaCha20Poly1305.decrypt(
-                pairKey!,
-                gotNonce,
-                Uint8List.sublistView(rawCt, kNonceSize),
-                aad: aad,
-              );
-              if (plain == null) {
-                completer.complete(null);
-                return;
-              }
-              final dynamic resMap;
-              try {
-                resMap = jsonDecode(utf8.decode(plain));
-              } finally {
-                zeroize(plain);
-              }
-              if (resMap is Map<String, dynamic> &&
-                  resMap['pairingToken'] is String) {
-                final tok = (resMap['pairingToken'] as String).trim();
-                if (tok.isNotEmpty) {
-                  completer.complete(PairingResult(
-                    pairingToken: tok,
-                    certFingerprint: observedFp ?? expectedCertFingerprint,
-                  ));
-                  return;
-                }
-              }
-              completer.complete(null);
-            } else if (event == 'ERROR') {
-              completer.complete(null);
-            }
-          } catch (_) {
-            if (!completer.isCompleted) completer.complete(null);
-          }
-        },
-        onError: (_) {
-          if (!completer.isCompleted) completer.complete(null);
-        },
-        onDone: () {
-          if (!completer.isCompleted) completer.complete(null);
-        },
-      );
-
-      ws.add(jsonEncode({
-        'action': 'PAIR_INIT',
-        'client_pub': base64Encode(cliPub),
-        'client_nonce': base64Encode(cliNonce),
-        'device': deviceName,
-      }));
-
-      return await completer.future.timeout(timeout, onTimeout: () => null);
-    } catch (_) {
-      return null;
-    } finally {
-      zeroize(cliPriv);
-      zeroize(cliNonce);
-      if (pairKey != null) zeroize(pairKey!);
-      if (aad != null) zeroize(aad!);
-      await sub?.cancel();
-      try {
-        await ws?.close();
-      } catch (_) {}
-    }
-  }
-
-  /// Resets reconnect state, tears down any stale transport, and initiates an
-  /// immediate fresh connection handshake.
   Future<void> reconnectNow({
     Duration timeout = const Duration(seconds: 7),
   }) {
@@ -766,11 +341,6 @@ class HostConnectionClient {
     return ensureConnected(timeout: timeout);
   }
 
-  /// Notifies the client that the mobile app woke or returned to the foreground.
-  ///
-  /// When connected, immediately sends an encrypted RTT ping to verify socket
-  /// liveness; when disconnected or waiting to reconnect (and not manually
-  /// disconnected or auth-failed), immediately triggers [reconnectNow].
   void notifyAppResumed() {
     if (_disposed) return;
     if (_isConnected &&
@@ -793,8 +363,9 @@ class HostConnectionClient {
     }
   }
 
-  /// Ensures an authenticated, AEAD-upgraded session is open with the host.
-  Future<void> ensureConnected({Duration timeout = const Duration(seconds: 7)}) async {
+  Future<void> ensureConnected({
+    Duration timeout = const Duration(seconds: 7),
+  }) async {
     if (_disposed) {
       throw StateError('HostConnectionClient has been disposed');
     }
@@ -821,7 +392,6 @@ class HostConnectionClient {
     }
 
     final Completer<void> completer = Completer<void>();
-    // Guard against unhandled async errors if caller stops awaiting or times out.
     unawaited(completer.future.catchError((_) {}));
     _connectCompleter = completer;
 
@@ -877,7 +447,7 @@ class HostConnectionClient {
       _subscription = _channel!.stream.listen(
         (dynamic message) {
           if (gen != _connectionGeneration || _disposed) return;
-          _handleIncoming(message, secret, completer);
+          _handleIncoming(message, secret, completer, gen);
         },
         onError: (Object err) {
           if (gen != _connectionGeneration || _disposed) return;
@@ -928,16 +498,68 @@ class HostConnectionClient {
     }
   }
 
+  Future<void> _beginMutualHandshakeOffIsolate(
+    String secret,
+    int gen,
+    Completer<void>? connectCompleter,
+  ) async {
+    try {
+      final CryptoEngine engine = await CryptoEngine.createAsync(
+        preSharedKey: secret,
+      );
+      if (_disposed || gen != _connectionGeneration || _channel == null) {
+        engine.dispose();
+        return;
+      }
+      _crypto?.dispose();
+      _crypto = engine;
+      _channel?.sink.add(packPacket(
+        BinaryOpcode.auth,
+        engine.buildMutualInitPayload(),
+        seq: _nextControlSeq(),
+      ));
+    } catch (e) {
+      if (!_disposed && gen == _connectionGeneration) {
+        _handleDisconnect('X25519 keygen error: $e', connectCompleter);
+      }
+    }
+  }
+
+  Future<void> _completeMutualChallengeOffIsolate(
+    Uint8List payload,
+    int gen,
+    Completer<void>? connectCompleter,
+  ) async {
+    final CryptoEngine? crypto = _crypto;
+    if (crypto == null) return;
+    final Uint8List? hsResp =
+        await crypto.processMutualHostChallengeAsync(payload);
+    if (_disposed || gen != _connectionGeneration) return;
+    if (hsResp == null) {
+      _authRejected = true;
+      _handleDisconnect(
+        'Host mutual cryptographic proof verification failed!',
+        connectCompleter,
+      );
+      return;
+    }
+    _channel?.sink.add(packPacket(
+      BinaryOpcode.auth,
+      hsResp,
+      seq: _nextControlSeq(),
+    ));
+  }
+
   void _handleIncoming(
     dynamic message,
     String secret,
     Completer<void>? connectCompleter,
+    int gen,
   ) {
     if (_disposed) return;
     _lastInboundAt = DateTime.now();
 
     if (message is! Uint8List && message is! List<int>) {
-      // Anti-downgrade: once ECDH vault is established, never accept plaintext JSON control frames.
       if (_isVaultEstablished) {
         _setError('Rejected unencrypted control frame after AEAD vault lock.');
         _emitState();
@@ -951,7 +573,7 @@ class HostConnectionClient {
     final ProtocolPacket? packet = parsePacket(raw);
     if (packet == null) return;
 
-    // 1. Pre-Vault OP_AUTH & Mutual ECDH Handshake
+    // 1. Pre-Vault OP_AUTH & Mutual ECDH Handshake (off UI isolate)
     if (!_isVaultEstablished) {
       if (packet.opcode == BinaryOpcode.auth) {
         final String statusStr =
@@ -965,19 +587,13 @@ class HostConnectionClient {
 
           if (!_mutualInFlight) {
             _mutualInFlight = true;
-            _crypto?.dispose();
-            _crypto = CryptoEngine(preSharedKey: secret);
-            _channel?.sink.add(packPacket(
-              BinaryOpcode.auth,
-              _crypto!.buildMutualInitPayload(),
-              seq: _nextControlSeq(),
-            ));
+            unawaited(
+              _beginMutualHandshakeOffIsolate(secret, gen, connectCompleter),
+            );
           }
         } else if (!_isAuthenticated &&
             !_authChallengeResponded &&
             packet.payload.length == 16) {
-          // IMPORTANT: Check 'OK_AUTHENTICATED' before length == 16 because
-          // "OK_AUTHENTICATED" is itself 16 ASCII bytes.
           _authChallengeResponded = true;
           if (_phase != HostConnectionPhase.authenticating) {
             _phase = HostConnectionPhase.authenticating;
@@ -999,7 +615,6 @@ class HostConnectionClient {
         } else if (_isAuthenticated &&
             (packet.flags & ProtocolFlags.compressed) != 0 &&
             (packet.payload.length == 91 || packet.payload.length == 59)) {
-          // Enforce strict mutual host-authenticated ECDH (91B); reject 59B unauthenticated downgrade.
           if (packet.payload.length != 91) {
             _authRejected = true;
             _handleDisconnect(
@@ -1008,21 +623,13 @@ class HostConnectionClient {
             );
             return;
           }
-          final Uint8List? hsResp =
-              _crypto?.processMutualHostChallenge(packet.payload);
-          if (hsResp == null) {
-            _authRejected = true;
-            _handleDisconnect(
-              'Host mutual cryptographic proof verification failed!',
+          unawaited(
+            _completeMutualChallengeOffIsolate(
+              packet.payload,
+              gen,
               connectCompleter,
-            );
-            return;
-          }
-          _channel?.sink.add(packPacket(
-            BinaryOpcode.auth,
-            hsResp,
-            seq: _nextControlSeq(),
-          ));
+            ),
+          );
         } else if (_isAuthenticated && statusStr == 'OK_ECDH_VAULT') {
           _isVaultEstablished = true;
           _isConnecting = false;
@@ -1266,7 +873,7 @@ class HostConnectionClient {
 
     final int activeGen = _connectionGeneration;
     try {
-      _frameDecryptIsolate = FrameDecryptIsolate(
+      final iso = FrameDecryptIsolate(
         recvKey: recvKeyCopy,
         commitInboundNonce: (int nonceSeq) {
           if (_disposed ||
@@ -1320,6 +927,10 @@ class HostConnectionClient {
           sendEncrypted(syncOpcode, Uint8List(0));
         },
       );
+      if (_activeFusedDecoderId != null) {
+        iso.setFusedDecoderId(_activeFusedDecoderId);
+      }
+      _frameDecryptIsolate = iso;
     } finally {
       zeroize(recvKeyCopy);
     }
@@ -1443,126 +1054,167 @@ class HostConnectionClient {
     return (value.clamp(0.0, 1.0) * 65535).round().clamp(0, 65535);
   }
 
-  /// Encodes a 6-byte `!BHHB` absolute cursor move payload (`type = 4`).
-  static Uint8List encodeAbsoluteMouseMove(double nx, double ny) {
+  static void _writeAbsMoveInto(Uint8List dst, double nx, double ny) {
     final int x = _encodeNormalizedCoord(nx);
     final int y = _encodeNormalizedCoord(ny);
+    dst[0] = 4;
+    dst[1] = (x >> 8) & 0xFF;
+    dst[2] = x & 0xFF;
+    dst[3] = (y >> 8) & 0xFF;
+    dst[4] = y & 0xFF;
+    dst[5] = 0;
+  }
+
+  static void _writeAbsClickInto(
+    Uint8List dst,
+    double nx,
+    double ny,
+    int buttonCode,
+  ) {
+    final int x = _encodeNormalizedCoord(nx);
+    final int y = _encodeNormalizedCoord(ny);
+    dst[0] = 5;
+    dst[1] = (x >> 8) & 0xFF;
+    dst[2] = x & 0xFF;
+    dst[3] = (y >> 8) & 0xFF;
+    dst[4] = y & 0xFF;
+    dst[5] = buttonCode.clamp(1, 4);
+  }
+
+  static void _writeAbsButtonInto(
+    Uint8List dst,
+    double nx,
+    double ny,
+    int actionCode,
+  ) {
+    final int x = _encodeNormalizedCoord(nx);
+    final int y = _encodeNormalizedCoord(ny);
+    dst[0] = 6;
+    dst[1] = (x >> 8) & 0xFF;
+    dst[2] = x & 0xFF;
+    dst[3] = (y >> 8) & 0xFF;
+    dst[4] = y & 0xFF;
+    dst[5] = actionCode.clamp(1, 6);
+  }
+
+  static void _writeScroll2DInto(Uint8List dst, int dx, int dy) {
+    final int cdx = dx.clamp(-5000, 5000);
+    final int cdy = dy.clamp(-5000, 5000);
+    dst[0] = 7;
+    dst[1] = (cdx >> 8) & 0xFF;
+    dst[2] = cdx & 0xFF;
+    dst[3] = (cdy >> 8) & 0xFF;
+    dst[4] = cdy & 0xFF;
+    dst[5] = 0;
+  }
+
+  /// Encodes a 6-byte `!BHHB` absolute cursor move payload (`type = 4`).
+  static Uint8List encodeAbsoluteMouseMove(double nx, double ny) {
     final Uint8List buf = Uint8List(6);
-    buf[0] = 4;
-    buf[1] = (x >> 8) & 0xFF;
-    buf[2] = x & 0xFF;
-    buf[3] = (y >> 8) & 0xFF;
-    buf[4] = y & 0xFF;
-    buf[5] = 0;
+    _writeAbsMoveInto(buf, nx, ny);
     return buf;
   }
 
   /// Encodes a 6-byte `!BHHB` absolute click payload (`type = 5`).
-  /// [buttonCode]: `1=left, 2=right, 3=middle, 4=double`.
   static Uint8List encodeAbsoluteMouseClick(
     double nx,
     double ny, {
     int buttonCode = 1,
   }) {
-    final int x = _encodeNormalizedCoord(nx);
-    final int y = _encodeNormalizedCoord(ny);
     final Uint8List buf = Uint8List(6);
-    buf[0] = 5;
-    buf[1] = (x >> 8) & 0xFF;
-    buf[2] = x & 0xFF;
-    buf[3] = (y >> 8) & 0xFF;
-    buf[4] = y & 0xFF;
-    buf[5] = buttonCode.clamp(1, 4);
+    _writeAbsClickInto(buf, nx, ny, buttonCode);
     return buf;
   }
 
   /// Encodes a 6-byte `!BHHB` absolute mouse button down/up payload (`type = 6`).
-  /// [actionCode]: `1=lDown, 2=lUp, 3=rDown, 4=rUp, 5=mDown, 6=mUp`.
   static Uint8List encodeAbsoluteMouseButton(
     double nx,
     double ny, {
     required int actionCode,
   }) {
-    final int x = _encodeNormalizedCoord(nx);
-    final int y = _encodeNormalizedCoord(ny);
     final Uint8List buf = Uint8List(6);
-    buf[0] = 6;
-    buf[1] = (x >> 8) & 0xFF;
-    buf[2] = x & 0xFF;
-    buf[3] = (y >> 8) & 0xFF;
-    buf[4] = y & 0xFF;
-    buf[5] = actionCode.clamp(1, 6);
+    _writeAbsButtonInto(buf, nx, ny, actionCode);
     return buf;
   }
 
   /// Encodes a 6-byte `!BhhB` 2D scroll payload (`type = 7`).
   static Uint8List encodeScroll2D(int dx, int dy) {
-    final int cdx = dx.clamp(-5000, 5000);
-    final int cdy = dy.clamp(-5000, 5000);
     final Uint8List buf = Uint8List(6);
-    buf[0] = 7;
-    buf[1] = (cdx >> 8) & 0xFF;
-    buf[2] = cdx & 0xFF;
-    buf[3] = (cdy >> 8) & 0xFF;
-    buf[4] = cdy & 0xFF;
-    buf[5] = 0;
+    _writeScroll2DInto(buf, dx, dy);
     return buf;
   }
 
-  /// Moves the PC cursor directly to normalized monitor coordinates `(nx, ny)` in `[0.0, 1.0]`.
-  bool sendAbsoluteMouseMove(double nx, double ny) =>
-      sendEncrypted(BinaryOpcode.input, encodeAbsoluteMouseMove(nx, ny));
+  /// Moves the PC cursor directly to normalized monitor coordinates `(nx, ny)` in `[0.0, 1.0]`
+  /// using the pooled 6-byte outbound scratch buffer (zero per-event allocation).
+  bool sendAbsoluteMouseMove(double nx, double ny) {
+    _writeAbsMoveInto(_inputScratch6, nx, ny);
+    return sendEncrypted(BinaryOpcode.input, _inputScratch6);
+  }
 
   /// Moves and clicks at normalized coordinates `(nx, ny)` (`buttonCode`: 1=left, 2=right, 3=middle, 4=double).
-  bool sendAbsoluteMouseClick(double nx, double ny, {int buttonCode = 1}) =>
-      sendEncrypted(
-        BinaryOpcode.input,
-        encodeAbsoluteMouseClick(nx, ny, buttonCode: buttonCode),
-      );
+  bool sendAbsoluteMouseClick(double nx, double ny, {int buttonCode = 1}) {
+    _writeAbsClickInto(_inputScratch6, nx, ny, buttonCode);
+    return sendEncrypted(BinaryOpcode.input, _inputScratch6);
+  }
 
   /// Sends mouse button down/up at normalized coordinates `(nx, ny)`.
-  /// [actionCode]: `1=lDown, 2=lUp, 3=rDown, 4=rUp, 5=mDown, 6=mUp`.
   bool sendAbsoluteMouseButton(
     double nx,
     double ny, {
     required int actionCode,
-  }) =>
-      sendEncrypted(
-        BinaryOpcode.input,
-        encodeAbsoluteMouseButton(nx, ny, actionCode: actionCode),
-      );
+  }) {
+    _writeAbsButtonInto(_inputScratch6, nx, ny, actionCode);
+    return sendEncrypted(BinaryOpcode.input, _inputScratch6);
+  }
 
   /// Sends a 2D scroll delta (`dx` horizontal, `dy` vertical), clamped to `[-5000, 5000]`.
-  bool sendScroll2D(int dx, int dy) =>
-      sendEncrypted(BinaryOpcode.input, encodeScroll2D(dx, dy));
+  bool sendScroll2D(int dx, int dy) {
+    _writeScroll2DInto(_inputScratch6, dx, dy);
+    return sendEncrypted(BinaryOpcode.input, _inputScratch6);
+  }
 
-  /// Sends a legacy 4-byte Client Frame Decode ACK (`0x0E`) containing the
-  /// big-endian uint32 [frameSeq] to replenish host backpressure credit.
+  /// Sends a pooled 6-byte relative mouse move/click binary packet (`type = 1..2`).
+  bool sendLegacyBinaryInput(int eventType, int dx, int dy, int btnCode) {
+    final int clampedDx = dx.clamp(-5000, 5000);
+    final int clampedDy = dy.clamp(-5000, 5000);
+    _inputScratch6[0] = eventType & 0xFF;
+    _inputScratch6[1] = (clampedDx >> 8) & 0xFF;
+    _inputScratch6[2] = clampedDx & 0xFF;
+    _inputScratch6[3] = (clampedDy >> 8) & 0xFF;
+    _inputScratch6[4] = clampedDy & 0xFF;
+    _inputScratch6[5] = btnCode & 0xFF;
+    return sendEncrypted(BinaryOpcode.input, _inputScratch6);
+  }
+
+  /// Sends a legacy 4-byte Client Frame Decode ACK (`0x0E`) using a pooled buffer.
   bool sendFrameAck(int frameSeq) {
-    final Uint8List buf = Uint8List(4);
-    buf[0] = (frameSeq >>> 24) & 0xFF;
-    buf[1] = (frameSeq >>> 16) & 0xFF;
-    buf[2] = (frameSeq >>> 8) & 0xFF;
-    buf[3] = frameSeq & 0xFF;
-    return sendEncrypted(BinaryOpcode.frameAck, buf);
+    _ackScratch4[0] = (frameSeq >>> 24) & 0xFF;
+    _ackScratch4[1] = (frameSeq >>> 16) & 0xFF;
+    _ackScratch4[2] = (frameSeq >>> 8) & 0xFF;
+    _ackScratch4[3] = frameSeq & 0xFF;
+    return sendEncrypted(BinaryOpcode.frameAck, _ackScratch4);
   }
 
   /// Sends an extended 12-byte Protocol v2 Client Frame Decode ACK (`0x0E`, `!IIHH`)
-  /// carrying exact [frameSeq], [decodeTimeUs], [queueDepth], and [droppedDelta].
+  /// using a pooled 12-byte scratch buffer (zero steady-state allocations).
   bool sendFrameAckV2(
     int frameSeq, {
     int decodeTimeUs = 0,
     int queueDepth = 0,
     int droppedDelta = 0,
   }) {
-    return sendEncrypted(
-      BinaryOpcode.frameAck,
-      encodeFrameAckV2(frameSeq, decodeTimeUs, queueDepth, droppedDelta),
-    );
+    final int s = frameSeq & 0xFFFFFFFF;
+    final int dec = decodeTimeUs.clamp(0, 0xFFFFFFFF);
+    final int q = queueDepth.clamp(0, 65535);
+    final int drop = droppedDelta.clamp(0, 65535);
+    final ByteData bd = ByteData.sublistView(_ackScratch12);
+    bd.setUint32(0, s, Endian.big);
+    bd.setUint32(4, dec, Endian.big);
+    bd.setUint16(8, q, Endian.big);
+    bd.setUint16(10, drop, Endian.big);
+    return sendEncrypted(BinaryOpcode.frameAck, _ackScratch12);
   }
 
-  /// Sends encrypted Protocol v2 viewport resolution, quality, FPS, and codec
-  /// capability negotiation (`0x0A`).
   bool sendViewportConfig({
     required int width,
     required int height,
@@ -1600,8 +1252,6 @@ class HostConnectionClient {
     );
   }
 
-  /// Requests a single lightweight JPEG preview snapshot (`0x0A`) without
-  /// starting continuous desktop streaming.
   bool requestSnapshot({
     int maxWidth = 640,
     int maxHeight = 360,
@@ -1621,15 +1271,11 @@ class HostConnectionClient {
     );
   }
 
-  /// Sends clipboard text (`0x07`) to overwrite the host PC clipboard.
   bool sendClipboard(String text) =>
       sendEncrypted(BinaryOpcode.clip, Uint8List.fromList(utf8.encode(text)));
 
-  /// Requests the host PC's current clipboard contents (`0x07` empty payload).
   bool requestClipboard() => sendEncrypted(BinaryOpcode.clip, Uint8List(0));
 
-  /// Dispatches a remote audio/media/lock control command (`0x09`) to the host PC.
-  /// Supported actions: `volume_up`, `volume_down`, `mute`, `play_pause`, `next`, `prev`, `lock_pc`.
   bool sendAudioCommand(String action, {int steps = 1}) {
     return sendEncrypted(
       BinaryOpcode.audio,
@@ -1639,23 +1285,19 @@ class HostConnectionClient {
     );
   }
 
-  /// Requests an immediate keyframe sync (`0xED`) over the encrypted channel.
   bool requestKeyframe() =>
       sendEncrypted(BinaryOpcode.frameSync, Uint8List.fromList(utf8.encode('{}')));
 
-  /// Pauses or resumes video stream frames for this client session (`0x0A`).
   bool setStreamEnabled(bool enabled) => sendEncrypted(
         BinaryOpcode.viewportResize,
         Uint8List.fromList(utf8.encode(jsonEncode({'stream_enabled': enabled}))),
       );
 
-  /// Sends an encrypted Emergency Panic Kill command (`0x05`) to the host daemon.
   bool sendPanicKill() => sendEncrypted(
         BinaryOpcode.hitl,
         Uint8List.fromList(utf8.encode(jsonEncode({'action': 'PANIC_KILL_ALL'}))),
       );
 
-  /// Requests monitor list (`switchMonitorIndex == null`) or switches active host display (`0x0D`).
   bool requestDisplayEnum({int? switchMonitorIndex}) {
     final Uint8List payload = switchMonitorIndex == null
         ? Uint8List(0)
@@ -1665,7 +1307,6 @@ class HostConnectionClient {
     return sendEncrypted(BinaryOpcode.displayEnum, payload);
   }
 
-  /// Sends a prompt to the host's local Ollama bridge (`0x0B`), streaming tokens on [llmTokenStream].
   bool sendOllamaPrompt(String prompt,
       {String model = 'qwen2.5-coder:latest'}) {
     return sendEncrypted(
@@ -1676,8 +1317,6 @@ class HostConnectionClient {
     );
   }
 
-  /// Sends a structured `OP_AI_CONTROL` (`0x0F`) JSON RPC request over the encrypted
-  /// AEAD vault and awaits the correlated `req_id` response.
   Future<Map<String, dynamic>> sendAiControlRequest(
     Map<String, dynamic> payload, {
     Duration timeout = const Duration(seconds: 10),
@@ -1801,8 +1440,6 @@ class HostConnectionClient {
         'text': text,
       });
 
-  /// Requests the latest signed `RELEASE_MANIFEST.json` + `.sig` via the
-  /// authenticated Host Agent WSS LAN relay (`OP_UPDATE_TRIGGER` `0x11`).
   Future<Map<String, dynamic>> fetchReleaseManifestViaRelay({
     String? tag,
     Duration timeout = const Duration(seconds: 10),
@@ -1865,8 +1502,6 @@ class HostConnectionClient {
     }
   }
 
-  /// Updates host version, protocol version, capabilities, and skew state
-  /// from an `OP_TELEMETRY` (`0x02`) or `OP_HELLO` (`0x10`) payload.
   @visibleForTesting
   void updateHostProtocolMetadataForTest(Map<String, dynamic> decoded) =>
       _updateHostProtocolMetadata(decoded);
@@ -1879,7 +1514,8 @@ class HostConnectionClient {
       );
     }
 
-    final rawAppVer = (decoded['app_version'] ?? decoded['version'])?.toString().trim();
+    final rawAppVer =
+        (decoded['app_version'] ?? decoded['version'])?.toString().trim();
     if (rawAppVer != null && rawAppVer.isNotEmpty && rawAppVer != _hostAppVersion) {
       _hostAppVersion = rawAppVer;
       changed = true;
@@ -1928,7 +1564,9 @@ class HostConnectionClient {
       }
     }
 
-    final skew = _evaluateVersionSkew(
+    final skew = evaluateHostVersionSkew(
+      clientAppVersion: clientAppVersion,
+      minSupportedHostProtocolVersion: kMinSupportedHostProtocolVersion,
       hostAppVersion: _hostAppVersion,
       hostProtocolVersion: _hostProtocolVersion,
       hostMinProtocolVersion: _hostMinProtocolVersion,
@@ -1946,84 +1584,6 @@ class HostConnectionClient {
     }
   }
 
-  static ({bool incompatible, String? warning}) _evaluateVersionSkew({
-    String? hostAppVersion,
-    int? hostProtocolVersion,
-    int? hostMinProtocolVersion,
-    String? hostMinCompatibleClient,
-  }) {
-    if (hostMinProtocolVersion != null &&
-        kClientProtocolVersion < hostMinProtocolVersion) {
-      return (
-        incompatible: true,
-        warning:
-            'Mobile app (protocol v$kClientProtocolVersion) is below host minimum (protocol v$hostMinProtocolVersion). Update AI NetController Mobile.',
-      );
-    }
-    if (hostProtocolVersion != null &&
-        hostProtocolVersion < kMinSupportedHostProtocolVersion) {
-      return (
-        incompatible: true,
-        warning:
-            'Host Agent (${hostAppVersion ?? 'protocol v$hostProtocolVersion'}) is too old for this app. Update the PC Host Agent.',
-      );
-    }
-    if (hostMinCompatibleClient != null &&
-        _compareSemverParts(clientAppVersion, hostMinCompatibleClient) < 0) {
-      return (
-        incompatible: true,
-        warning:
-            'Mobile app v$clientAppVersion is below host minimum v$hostMinCompatibleClient. Please update the app.',
-      );
-    }
-    if (hostAppVersion != null && hostAppVersion.isNotEmpty) {
-      final cmp = _compareSemverParts(hostAppVersion, clientAppVersion);
-      if (cmp > 0) {
-        return (
-          incompatible: false,
-          warning:
-              'Host Agent v$hostAppVersion is newer than app v$clientAppVersion. Update app for full feature parity.',
-        );
-      }
-      if (cmp < 0) {
-        return (
-          incompatible: false,
-          warning:
-              'Host Agent v$hostAppVersion is older than app v$clientAppVersion. Update Host Agent for new features.',
-        );
-      }
-    }
-    if (hostProtocolVersion != null &&
-        hostProtocolVersion != kClientProtocolVersion) {
-      return (
-        incompatible: false,
-        warning:
-            'Protocol version mismatch (host v$hostProtocolVersion vs app v$kClientProtocolVersion). Some features may degrade gracefully.',
-      );
-    }
-    return (incompatible: false, warning: null);
-  }
-
-  static int _compareSemverParts(String a, String b) {
-    List<int> parse(String s) {
-      final clean = s.trim().replaceFirst(RegExp(r'^[vV]'), '').split('-').first;
-      final parts = clean.split('.');
-      return <int>[
-        parts.isNotEmpty ? (int.tryParse(parts[0]) ?? 0) : 0,
-        parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0,
-        parts.length > 2 ? (int.tryParse(parts[2]) ?? 0) : 0,
-      ];
-    }
-
-    final pa = parse(a);
-    final pb = parse(b);
-    for (int i = 0; i < 3; i++) {
-      if (pa[i] != pb[i]) return pa[i].compareTo(pb[i]);
-    }
-    return 0;
-  }
-
-  /// Discovers local Ollama / LM Studio models running on this PC via `OP_LLM_STREAM` (`0x0B`).
   Future<List<Map<String, dynamic>>> listHostRelayModels({
     Duration timeout = const Duration(seconds: 6),
   }) async {
@@ -2080,9 +1640,8 @@ class HostConnectionClient {
     }
   }
 
-  static const int _maxRelayResponseChars = 512 * 1024; // 512 KB text cap
+  static const int _maxRelayResponseChars = 512 * 1024;
 
-  /// Sends a multi-turn chat request to Ollama/LM Studio on this PC over encrypted `OP_LLM_STREAM` (`0x0B`).
   Future<String> chatOverHostRelay({
     required String model,
     required List<Map<String, dynamic>> messages,
@@ -2098,11 +1657,7 @@ class HostConnectionClient {
       (chunk) {
         if (completer.isCompleted) return;
         final trimmed = chunk.trimLeft();
-        if (!trimmed.startsWith('{')) {
-          // Ignore unattributed legacy /api/generate raw text chunks so
-          // sendOllamaPrompt() never leaks into chatOverHostRelay().
-          return;
-        }
+        if (!trimmed.startsWith('{')) return;
         try {
           final decoded = jsonDecode(trimmed);
           if (decoded is! Map<String, dynamic>) return;
@@ -2164,7 +1719,6 @@ class HostConnectionClient {
     }
   }
 
-  /// Signs a host HITL challenge with biometric approval + pairing secret HMAC-SHA256.
   Future<bool> respondToHitlChallenge(Map<String, dynamic> challenge) async {
     final String approvalId = (challenge['approval_id'] ?? '').toString();
     final String nonce =
@@ -2213,9 +1767,6 @@ class HostConnectionClient {
     }
   }
 
-  /// Executes a shell command over the encrypted AEAD vault channel,
-  /// automatically driving interactive biometric HITL approval if requested
-  /// and correlating responses by `commandId` (`cmd-<txSeq>`).
   Future<ShellResult> executeCommand(
     String command, {
     Duration timeout = const Duration(seconds: 45),
@@ -2250,7 +1801,8 @@ class HostConnectionClient {
             completer.complete(ShellResult(
               status: 'error',
               exitCode: -1,
-              output: 'Connection closed while awaiting response from $hostIp:$port.',
+              output:
+                  'Connection closed while awaiting response from $hostIp:$port.',
               command: command,
             ));
           }
@@ -2314,8 +1866,7 @@ class HostConnectionClient {
       BinaryOpcode.ping,
       Uint8List(0),
     );
-    final int seq =
-        (pkt[4] << 24) | (pkt[5] << 16) | (pkt[6] << 8) | pkt[7];
+    final int seq = (pkt[4] << 24) | (pkt[5] << 16) | (pkt[6] << 8) | pkt[7];
     if (_pendingPings.length >= 4) {
       _pendingPings.remove(_pendingPings.keys.first)?.stop();
     }
@@ -2345,7 +1896,10 @@ class HostConnectionClient {
       _pruneFrameThroughput(DateTime.now().millisecondsSinceEpoch);
       final silenceSec = DateTime.now().difference(_lastInboundAt).inSeconds;
       if (silenceSec >= 12) {
-        _handleDisconnect('Heartbeat watchdog timeout ($silenceSec s silence)', null);
+        _handleDisconnect(
+          'Heartbeat watchdog timeout ($silenceSec s silence)',
+          null,
+        );
       }
     });
   }
@@ -2368,9 +1922,8 @@ class HostConnectionClient {
     _cleanupTransportOnly();
     _setError(reason);
 
-    final bool willReconnect = !_disposed &&
-        !_manualDisconnect &&
-        !permanentAuthOrPolicyFailure;
+    final bool willReconnect =
+        !_disposed && !_manualDisconnect && !permanentAuthOrPolicyFailure;
     if (willReconnect) {
       _scheduleReconnect();
     } else {
@@ -2399,7 +1952,7 @@ class HostConnectionClient {
     }
     final int attemptIndex = _reconnectAttempt;
     _reconnectAttempt++;
-    final double jitter = 0.8 + (_rnd.nextDouble() * 0.4); // +/- 20%
+    final double jitter = 0.8 + (_rnd.nextDouble() * 0.4);
     final int delayMs = computeReconnectDelayMs(
       attemptIndex,
       jitterFactor: jitter,
@@ -2547,13 +2100,13 @@ class HostConnectionPool {
   }) {
     final String cleanIp = hostIp.trim();
     final String k = _key(cleanIp, port);
-    final String normFp = HostConnectionClient._normalizeFp(certFingerprint ?? '');
+    final String normFp = normalizeCertFingerprint(certFingerprint ?? '');
     final HostConnectionClient? existing = _clients[k];
     if (existing != null &&
         !existing._disposed &&
         existing.sharedSecret.trim() == sharedSecret.trim() &&
         existing.useTls == useTls &&
-        HostConnectionClient._normalizeFp(existing.certFingerprint ?? '') == normFp) {
+        normalizeCertFingerprint(existing.certFingerprint ?? '') == normFp) {
       return existing;
     }
     existing?.dispose();
