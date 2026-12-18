@@ -355,7 +355,7 @@ void main() {
           await tester.pump();
           final reauthDeadline = DateTime.now().add(const Duration(seconds: 4));
           while (DateTime.now().isBefore(reauthDeadline) &&
-              find.text('L-CLICK').evaluate().isEmpty) {
+              find.text('WIN').evaluate().isEmpty) {
             await Future<void>.delayed(const Duration(milliseconds: 100));
             await tester.pump();
           }
@@ -373,7 +373,7 @@ void main() {
         expect(updatedHost.osName, isNotEmpty);
         expect(updatedHost.ramTotalGb, greaterThanOrEqualTo(0));
         expect(updatedHost.cpuCores, greaterThan(0));
-        expect(find.text('L-CLICK'), findsOneWidget);
+        expect(find.text('WIN'), findsOneWidget);
         expect(find.text(updatedHost.name), findsAtLeastNWidgets(1));
         expect(tester.takeException(), isNull);
       },

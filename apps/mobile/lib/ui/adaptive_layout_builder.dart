@@ -93,6 +93,7 @@ class AdaptiveScaffold extends StatelessWidget {
   final BackdropSpeed backdropSpeed;
   final BackdropIntensity backdropIntensity;
   final bool reducedMotion;
+  final bool pauseAmbientBackdrop;
   final bool enableSwipeNav;
   final VoidCallback? onPillLongPress;
 
@@ -112,6 +113,7 @@ class AdaptiveScaffold extends StatelessWidget {
     this.backdropSpeed = BackdropSpeed.live,
     this.backdropIntensity = BackdropIntensity.vivid,
     this.reducedMotion = false,
+    this.pauseAmbientBackdrop = false,
     this.enableSwipeNav = true,
     this.onPillLongPress,
   });
@@ -143,6 +145,7 @@ class AdaptiveScaffold extends StatelessWidget {
                   speed: backdropSpeed,
                   intensity: backdropIntensity,
                   reducedMotion: reducedMotion,
+                  paused: pauseAmbientBackdrop,
                 ),
               ),
             ),

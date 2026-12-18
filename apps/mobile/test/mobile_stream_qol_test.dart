@@ -566,7 +566,7 @@ void main() {
         );
 
         final deadline = DateTime.now().add(const Duration(seconds: 4));
-        while ((find.byKey(const ValueKey('viewport-fps-btn')).evaluate().isEmpty ||
+        while ((find.byKey(const ValueKey('viewport-stream-settings-btn')).evaluate().isEmpty ||
                 find.text('MON 2').evaluate().isEmpty) &&
             DateTime.now().isBefore(deadline)) {
           await Future<void>.delayed(const Duration(milliseconds: 30));
@@ -575,7 +575,6 @@ void main() {
       });
       await tester.pump();
 
-      expect(find.text('FPS:30'), findsOneWidget);
       expect(find.text('MON 2'), findsOneWidget);
 
       // Verify HostConnectionClient cached lastMonitors
@@ -587,36 +586,30 @@ void main() {
       expect(pooled.lastMonitors.length, equals(2));
       expect(pooled.activeMonitorIndex, equals(2));
 
-      // Tap FPS toggle -> cycles 30 -> 60 -> 90 -> 120 -> 15 and negotiates viewport FPS
-      final fpsBtn = find.byKey(const ValueKey('viewport-fps-btn'));
-      await tester.ensureVisible(fpsBtn);
+      // Open Stream Settings popover and select 60 -> 120 FPS (replaces blind cycling pill)
+      final settingsBtn = find.byKey(const ValueKey('viewport-stream-settings-btn'));
+      await tester.ensureVisible(settingsBtn);
       await tester.pump();
-      await tester.tap(fpsBtn);
-      await tester.pump();
-      expect(find.text('FPS:60'), findsOneWidget);
+      await tester.tap(settingsBtn);
+      await tester.pumpAndSettle();
 
-      await tester.tap(fpsBtn);
+      await tester.tap(find.byKey(const ValueKey('stream-fps-60')));
       await tester.pump();
-      expect(find.text('FPS:90'), findsOneWidget);
-
-      await tester.tap(fpsBtn);
+      await tester.tap(find.byKey(const ValueKey('stream-fps-120')));
       await tester.pump();
-      expect(find.text('FPS:120'), findsOneWidget);
-
-      await tester.tap(fpsBtn);
+      await tester.tap(find.byKey(const ValueKey('stream-fps-30')));
       await tester.pump();
-      expect(find.text('FPS:15'), findsOneWidget);
-      expect(fpsChanges, equals([60, 90, 120, 15]));
+      expect(fpsChanges, equals([60, 120, 30]));
 
       await tester.runAsync(() async {
         final deadline = DateTime.now().add(const Duration(seconds: 2));
-        while (!vpConfigs.any((m) => m['fps'] == 15) &&
+        while (!vpConfigs.any((m) => m['fps'] == 120) &&
             DateTime.now().isBefore(deadline)) {
           await Future<void>.delayed(const Duration(milliseconds: 25));
         }
       });
       expect(vpConfigs.any((m) => m['fps'] == 60), isTrue);
-      expect(vpConfigs.any((m) => m['fps'] == 15), isTrue);
+      expect(vpConfigs.any((m) => m['fps'] == 120), isTrue);
       expect(tester.takeException(), isNull);
     });
   });

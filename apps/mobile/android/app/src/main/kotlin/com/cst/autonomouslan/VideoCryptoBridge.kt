@@ -60,17 +60,19 @@ class VideoCryptoBridge(
         private const val ENV_FLAG_KEYFRAME = 0x01
         private const val ENV_FLAG_DIRTY_RECTS = 0x02
 
-        private const val FUSED_STATUS_DECODED_OK = 0
-        private const val FUSED_STATUS_AEAD_FAIL = 1
-        private const val FUSED_STATUS_FALLBACK = 2
-        private const val FUSED_STATUS_FRAGMENTED_PLAINTEXT = 3
-        private const val FUSED_STATUS_PLAINTEXT_FRAME = 4
-        private const val FUSED_STATUS_HEADER_ERR = 5
-        private const val FUSED_STATUS_CODEC_ERR = 6
+        private const val FUSED_STATUS_DECODED_OK = VideoCryptoHelpers.FUSED_STATUS_DECODED_OK
+        private const val FUSED_STATUS_AEAD_FAIL = VideoCryptoHelpers.FUSED_STATUS_AEAD_FAIL
+        private const val FUSED_STATUS_FALLBACK = VideoCryptoHelpers.FUSED_STATUS_FALLBACK
+        private const val FUSED_STATUS_FRAGMENTED_PLAINTEXT = VideoCryptoHelpers.FUSED_STATUS_FRAGMENTED_PLAINTEXT
+        private const val FUSED_STATUS_PLAINTEXT_FRAME = VideoCryptoHelpers.FUSED_STATUS_PLAINTEXT_FRAME
+        private const val FUSED_STATUS_HEADER_ERR = VideoCryptoHelpers.FUSED_STATUS_HEADER_ERR
+        private const val FUSED_STATUS_CODEC_ERR = VideoCryptoHelpers.FUSED_STATUS_CODEC_ERR
+        private const val FUSED_STATUS_NEED_INPUT = VideoCryptoHelpers.FUSED_STATUS_NEED_INPUT
 
         private const val AVC_MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val HEVC_MIME = MediaFormat.MIMETYPE_VIDEO_HEVC
-        private const val MAX_SCANNED_NALS = 128
+        private const val COLD_START_BUFFER_WAIT_MS = 75L
+        private const val STEADY_BUFFER_WAIT_MS = 25L
     }
 
     private class SessionCryptoState(
@@ -113,13 +115,14 @@ class VideoCryptoBridge(
 
     private class DecoderSession(val decoderId: Long) {
         val lock = ReentrantLock()
+        val lifecycleLock = ReentrantLock()
         val inputAvailable = lock.newCondition()
         val availableInputs = ArrayDeque<Int>(16)
 
         var codecThread: HandlerThread? = null
         var codecHandler: Handler? = null
-        var surfaceProducer: TextureRegistry.SurfaceProducer? = null
-        var mediaCodec: MediaCodec? = null
+        @Volatile var surfaceProducer: TextureRegistry.SurfaceProducer? = null
+        @Volatile var mediaCodec: MediaCodec? = null
         var mime: String = AVC_MIME
         var width: Int = 0
         var height: Int = 0
@@ -129,10 +132,9 @@ class VideoCryptoBridge(
         @Volatile var codecError: Boolean = false
         val frameSchedulePending = AtomicBoolean(false)
 
-        // Zero-alloc Annex-B NAL scan scratch arrays
-        val nalOffsets = IntArray(MAX_SCANNED_NALS)
-        val nalLengths = IntArray(MAX_SCANNED_NALS)
-        val nalIsCsd = BooleanArray(MAX_SCANNED_NALS)
+        // Dynamically growing Annex-B NAL scan scratch buffer (capped at 2048)
+        val nalScanBuffer = VideoCryptoHelpers.NalScanBuffer()
+        val keyframeGate = VideoCryptoHelpers.KeyframeCsdGate()
 
         fun ensureHandler(): Handler {
             var handler = codecHandler
@@ -321,6 +323,9 @@ class VideoCryptoBridge(
         nativeCryptoDataChannel = null
         nativeCryptoCtrlChannel?.setMethodCallHandler(null)
         nativeCryptoCtrlChannel = null
+        try {
+            legacyThreadLocalCipher.remove()
+        } catch (_: Throwable) {}
     }
 
     // =========================================================================
@@ -354,25 +359,36 @@ class VideoCryptoBridge(
         status: Int,
         codecId: Int = 0,
         flags: Int = 0,
+        rendered: Boolean = false,
+        needKeyframe: Boolean = false,
         outerFlags: Int = 0,
         width: Int = 0,
         height: Int = 0,
         textureId: Int = -1,
         elapsedUs: Int = 0,
+        mediaBytes: Int = 0,
+        includeMediaBytes: Boolean = false,
         payload: ByteArray? = null,
         payloadOffset: Int = 0,
         payloadLength: Int = 0,
     ): ByteBuffer {
-        val totalLen = FUSED_META_BYTES + if (payload != null && payloadLength > 0) payloadLength else 0
-        val out = ByteBuffer.allocateDirect(totalLen)
-        out.put(status.toByte())
-        out.put(codecId.toByte())
-        out.put(flags.toByte())
-        out.put(outerFlags.toByte())
-        out.putShort((width and 0xFFFF).toShort())
-        out.putShort((height and 0xFFFF).toShort())
-        out.putInt(textureId)
-        out.putInt(elapsedUs)
+        val header = VideoCryptoHelpers.encodeFusedHeader(
+            status = status,
+            codecId = codecId,
+            frameFlags = flags,
+            rendered = rendered,
+            needKeyframe = needKeyframe,
+            outerFlags = outerFlags,
+            width = width,
+            height = height,
+            textureId = textureId,
+            elapsedUs = elapsedUs,
+            mediaBytes = mediaBytes,
+            includeMediaBytes = includeMediaBytes,
+        )
+        val extraLen = if (payload != null && payloadLength > 0) payloadLength else 0
+        val out = ByteBuffer.allocateDirect(header.size + extraLen)
+        out.put(header)
         if (payload != null && payloadLength > 0) {
             out.put(payload, payloadOffset, payloadLength)
         }
@@ -384,13 +400,13 @@ class VideoCryptoBridge(
         if (!isChaChaPoly1305Supported() || message == null) {
             return makeStatusReply(2)
         }
-        val cipher = legacyThreadLocalCipher.get() ?: return makeStatusReply(2)
         val total = message.remaining()
         val minPacketLen = CST_HEADER_BYTES + CHACHA_NONCE_BYTES + CHACHA_TAG_BYTES
         if (total < CHACHA_KEY_BYTES + minPacketLen) {
             return makeStatusReply(2)
         }
 
+        val cipher = legacyThreadLocalCipher.get() ?: return makeStatusReply(2)
         val keyBytes = ByteArray(CHACHA_KEY_BYTES)
         val wireBytes = ByteArray(total - CHACHA_KEY_BYTES)
         message.get(keyBytes)
@@ -398,6 +414,9 @@ class VideoCryptoBridge(
 
         try {
             if (wireBytes[0] != 0xC5.toByte() || wireBytes[1] != 0x71.toByte()) {
+                return makeStatusReply(2)
+            }
+            if (!VideoCryptoHelpers.hasZeroEpoch(wireBytes, CST_HEADER_BYTES)) {
                 return makeStatusReply(2)
             }
             val nonceBytes = ByteArray(CHACHA_NONCE_BYTES)
@@ -424,6 +443,9 @@ class VideoCryptoBridge(
             return makeStatusReply(2)
         } finally {
             keyBytes.fill(0)
+            try {
+                legacyThreadLocalCipher.remove()
+            } catch (_: Throwable) {}
         }
     }
 
@@ -492,11 +514,7 @@ class VideoCryptoBridge(
             }
 
             // Validate epoch == 0 (first 4 bytes of 12B nonce)
-            if (wireBuf[CST_HEADER_BYTES].toInt() != 0 ||
-                wireBuf[CST_HEADER_BYTES + 1].toInt() != 0 ||
-                wireBuf[CST_HEADER_BYTES + 2].toInt() != 0 ||
-                wireBuf[CST_HEADER_BYTES + 3].toInt() != 0
-            ) {
+            if (!VideoCryptoHelpers.hasZeroEpoch(wireBuf, CST_HEADER_BYTES)) {
                 return makeFusedMetaReply(FUSED_STATUS_HEADER_ERR, outerFlags = outerFlags)
             }
 
@@ -596,28 +614,51 @@ class VideoCryptoBridge(
                     mime = mime,
                 )
                 val totalElapsedUs = ((System.nanoTime() - t0) / 1000L).toInt().coerceAtLeast(0)
-                if (!feed.ok) {
+                if (feed.needInput) {
                     return makeFusedMetaReply(
-                        status = FUSED_STATUS_CODEC_ERR,
+                        status = FUSED_STATUS_NEED_INPUT,
                         codecId = codecId,
                         flags = frameFlags,
+                        rendered = feed.rendered,
+                        needKeyframe = feed.needKeyframe,
                         outerFlags = outerFlags,
                         width = width,
                         height = height,
                         textureId = feed.textureId?.toInt() ?: -1,
                         elapsedUs = totalElapsedUs,
+                        mediaBytes = mediaLen,
+                        includeMediaBytes = true,
                     )
                 }
-                val packedFlags = (frameFlags and 0x7F) or (if (feed.rendered) 0x80 else 0)
+                if (!feed.ok) {
+                    return makeFusedMetaReply(
+                        status = FUSED_STATUS_CODEC_ERR,
+                        codecId = codecId,
+                        flags = frameFlags,
+                        rendered = feed.rendered,
+                        needKeyframe = feed.needKeyframe,
+                        outerFlags = outerFlags,
+                        width = width,
+                        height = height,
+                        textureId = feed.textureId?.toInt() ?: -1,
+                        elapsedUs = totalElapsedUs,
+                        mediaBytes = mediaLen,
+                        includeMediaBytes = true,
+                    )
+                }
                 return makeFusedMetaReply(
                     status = FUSED_STATUS_DECODED_OK,
                     codecId = codecId,
-                    flags = packedFlags,
+                    flags = frameFlags,
+                    rendered = feed.rendered,
+                    needKeyframe = feed.needKeyframe,
                     outerFlags = outerFlags,
                     width = width,
                     height = height,
                     textureId = feed.textureId?.toInt() ?: -1,
                     elapsedUs = totalElapsedUs,
+                    mediaBytes = mediaLen,
+                    includeMediaBytes = true,
                 )
             }
 
@@ -647,33 +688,48 @@ class VideoCryptoBridge(
         else -> AVC_MIME
     }
 
+    private fun findHardwareCodecName(mime: String): String? {
+        val norm = normalizeMime(mime)
+        return try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            list.codecInfos.firstOrNull { info ->
+                if (info.isEncoder) return@firstOrNull false
+                if (!info.supportedTypes.any { it.equals(norm, ignoreCase = true) }) {
+                    return@firstOrNull false
+                }
+                val lowerName = info.name.lowercase()
+                if (lowerName.startsWith("c2.android.") || lowerName.startsWith("omx.google.")) {
+                    return@firstOrNull false
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !info.isHardwareAccelerated) {
+                    return@firstOrNull false
+                }
+                true
+            }?.name
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun isHardwareVideoSupported(mime: String): Boolean {
         val norm = normalizeMime(mime)
         if (norm == AVC_MIME) h264SupportedCached?.let { return it }
         if (norm == HEVC_MIME) hevcSupportedCached?.let { return it }
 
-        val ok = try {
-            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            list.codecInfos.any { info ->
-                if (info.isEncoder) return@any false
-                if (!info.supportedTypes.any { it.equals(norm, ignoreCase = true) }) {
-                    return@any false
-                }
-                val lowerName = info.name.lowercase()
-                if (lowerName.startsWith("c2.android.") || lowerName.startsWith("omx.google.")) {
-                    return@any false
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !info.isHardwareAccelerated) {
-                    return@any false
-                }
-                true
-            }
-        } catch (_: Throwable) {
-            false
-        }
+        val ok = findHardwareCodecName(norm) != null
         if (norm == AVC_MIME) h264SupportedCached = ok
         if (norm == HEVC_MIME) hevcSupportedCached = ok
         return ok
+    }
+
+    private fun codecSupportsLowLatency(codec: MediaCodec, mime: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        return try {
+            val caps = codec.codecInfo.getCapabilitiesForType(mime)
+            caps.isFeatureSupported(android.media.MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun <T> runOnMainThreadSync(timeoutMs: Long = 2000L, block: () -> T): T? {
@@ -752,165 +808,246 @@ class VideoCryptoBridge(
         val clampedFps = fps.coerceIn(5.0f, 120.0f)
         val session = decoders.computeIfAbsent(decoderId) { DecoderSession(it) }
 
-        var existingProd: TextureRegistry.SurfaceProducer? = null
-        var fastPathId: Long? = null
-        session.lock.withLock {
-            session.desiredSurfaceFps = clampedFps
-            if (session.mediaCodec != null &&
-                session.surfaceProducer != null &&
-                !session.codecError &&
-                session.width == width &&
-                session.height == height &&
-                session.mime == normMime
-            ) {
-                fastPathId = session.surfaceProducer!!.id()
-            } else {
-                stopCodecOnlyLocked(session)
-                existingProd = session.surfaceProducer
-            }
-        }
-        if (fastPathId != null) {
-            mainHandler.post {
-                val s = try { session.surfaceProducer?.surface } catch (_: Throwable) { null }
-                applySurfaceFrameRate(s, clampedFps)
-            }
-            return fastPathId
-        }
-
-        val createdNewProducer = existingProd == null
-        val surfaceAndId: Triple<TextureRegistry.SurfaceProducer, Surface, Long>? = runOnMainThreadSync {
-            var prod = existingProd
-            if (prod == null) {
-                prod = textureRegistry.createSurfaceProducer()
-                prod.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
-                    override fun onSurfaceAvailable() {
-                        session.lock.withLock {
-                            val surf = try { session.surfaceProducer?.surface } catch (_: Throwable) { null }
-                            if (surf != null && session.mediaCodec != null) {
-                                try {
-                                    session.mediaCodec?.setOutputSurface(surf)
-                                    applySurfaceFrameRate(surf, session.desiredSurfaceFps)
-                                } catch (_: Throwable) {}
-                            }
-                        }
-                    }
-
-                    override fun onSurfaceCleanup() {
-                        session.lock.withLock {
-                            stopCodecOnlyLocked(session)
-                        }
-                    }
-                })
-            }
-            prod.setSize(width, height)
-            val surf = prod.surface
-            applySurfaceFrameRate(surf, clampedFps)
-            Triple(prod, surf, prod.id())
-        }
-        if (surfaceAndId == null) return null
-
-        val (producer, surface, texId) = surfaceAndId
-        session.lock.withLock {
-            stopCodecOnlyLocked(session)
-            val gen = ++session.codecGeneration
-            val codecHandler = session.ensureHandler()
-            var codec: MediaCodec? = null
-            return try {
-                val format = MediaFormat.createVideoFormat(normMime, width, height)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        // Serialize create/resize across videoDecoderChannel and videoFusedChannel
+        // so duplicate SurfaceProducers can never race and leak.
+        session.lifecycleLock.withLock {
+            var existingProd: TextureRegistry.SurfaceProducer? = null
+            var fastPathId: Long? = null
+            session.lock.withLock {
+                session.desiredSurfaceFps = clampedFps
+                if (session.mediaCodec != null &&
+                    session.surfaceProducer != null &&
+                    !session.codecError &&
+                    session.width == width &&
+                    session.height == height &&
+                    session.mime == normMime
+                ) {
+                    fastPathId = session.surfaceProducer!!.id()
+                } else {
+                    stopCodecOnlyLocked(session)
+                    existingProd = session.surfaceProducer
                 }
-                codec = MediaCodec.createDecoderByType(normMime)
-                codec.setCallback(
-                    object : MediaCodec.Callback() {
-                        override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
-                            session.lock.withLock {
-                                if (session.codecGeneration == gen && session.mediaCodec === mc) {
-                                    session.availableInputs.addLast(index)
-                                    session.inputAvailable.signalAll()
-                                }
-                            }
-                        }
+            }
+            if (fastPathId != null) {
+                mainHandler.post {
+                    val s = try { session.surfaceProducer?.surface } catch (_: Throwable) { null }
+                    applySurfaceFrameRate(s, clampedFps)
+                }
+                return fastPathId
+            }
 
-                        override fun onOutputBufferAvailable(
-                            mc: MediaCodec,
-                            index: Int,
-                            info: MediaCodec.BufferInfo,
-                        ) {
-                            val isCodecConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                            val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                            val render = !isCodecConfig && !isEos
-                            try {
-                                mc.releaseOutputBuffer(index, render)
-                            } catch (_: Throwable) {
-                                return
-                            }
-                            if (render && session.codecGeneration == gen) {
-                                session.hasRenderedFirstFrame = true
-                                if (session.frameSchedulePending.compareAndSet(false, true)) {
-                                    mainHandler.post {
-                                        session.frameSchedulePending.set(false)
+            val createdNewProducer = existingProd == null
+            val surfaceAndId: Triple<TextureRegistry.SurfaceProducer, Surface, Long>? = runOnMainThreadSync {
+                var prod = existingProd
+                if (prod == null) {
+                    prod = textureRegistry.createSurfaceProducer()
+                    prod.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
+                        override fun onSurfaceAvailable() {
+                            val handler = session.codecHandler
+                            val applySurface = {
+                                session.lock.withLock {
+                                    val surf = try { session.surfaceProducer?.surface } catch (_: Throwable) { null }
+                                    val mc = session.mediaCodec
+                                    if (surf != null && mc != null) {
                                         try {
-                                            session.surfaceProducer?.scheduleFrame()
+                                            mc.setOutputSurface(surf)
+                                            applySurfaceFrameRate(surf, session.desiredSurfaceFps)
                                         } catch (_: Throwable) {}
                                     }
                                 }
                             }
+                            if (handler != null) {
+                                handler.post(applySurface)
+                            } else {
+                                applySurface()
+                            }
                         }
 
-                        override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                        override fun onSurfaceCleanup() {
+                            // Never block Android main thread behind configure()/start().
+                            // Signal error/reset immediately under lock (released quickly because
+                            // configure/start runs outside session.lock) and tear down codec off-UI.
+                            val oldCodec: MediaCodec?
                             session.lock.withLock {
-                                if (session.codecGeneration == gen && session.mediaCodec === mc) {
-                                    session.codecError = true
-                                    session.inputAvailable.signalAll()
+                                session.codecGeneration++
+                                session.availableInputs.clear()
+                                session.codecError = true
+                                session.hasRenderedFirstFrame = false
+                                session.width = 0
+                                session.height = 0
+                                session.keyframeGate.reset()
+                                oldCodec = session.mediaCodec
+                                session.mediaCodec = null
+                                session.inputAvailable.signalAll()
+                            }
+                            if (oldCodec != null) {
+                                val releaseTask = Runnable {
+                                    try { oldCodec.stop() } catch (_: Throwable) {}
+                                    try { oldCodec.release() } catch (_: Throwable) {}
+                                }
+                                val handler = session.codecHandler
+                                if (handler != null) {
+                                    handler.post(releaseTask)
+                                } else {
+                                    Thread(releaseTask, "AinCodecRel-$decoderId").start()
                                 }
                             }
                         }
+                    })
+                }
+                prod.setSize(width, height)
+                val surf = prod.surface
+                applySurfaceFrameRate(surf, clampedFps)
+                Triple(prod, surf, prod.id())
+            }
+            if (surfaceAndId == null) return null
 
-                        override fun onOutputFormatChanged(mc: MediaCodec, newFmt: MediaFormat) {
-                            if (session.codecGeneration != gen) return
-                            val hasCrop = newFmt.containsKey("crop-right") && newFmt.containsKey("crop-left") &&
-                                newFmt.containsKey("crop-bottom") && newFmt.containsKey("crop-top")
-                            val w = if (hasCrop) {
-                                newFmt.getInteger("crop-right") - newFmt.getInteger("crop-left") + 1
-                            } else if (newFmt.containsKey(MediaFormat.KEY_WIDTH)) {
-                                newFmt.getInteger(MediaFormat.KEY_WIDTH)
-                            } else {
-                                width
+            val (producer, surface, texId) = surfaceAndId
+            val gen: Int
+            val codecHandler: Handler
+            session.lock.withLock {
+                stopCodecOnlyLocked(session)
+                gen = ++session.codecGeneration
+                codecHandler = session.ensureHandler()
+                session.surfaceProducer = producer
+                session.keyframeGate.reset()
+            }
+
+            var codec: MediaCodec? = null
+            return try {
+                val hwName = findHardwareCodecName(normMime)
+                codec = if (hwName != null) {
+                    try {
+                        MediaCodec.createByCodecName(hwName)
+                    } catch (_: Throwable) {
+                        MediaCodec.createDecoderByType(normMime)
+                    }
+                } else {
+                    MediaCodec.createDecoderByType(normMime)
+                }
+
+                val lowLatencySupported = codecSupportsLowLatency(codec, normMime)
+
+                val callback = object : MediaCodec.Callback() {
+                    override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+                        session.lock.withLock {
+                            if (session.codecGeneration == gen && session.mediaCodec === mc) {
+                                session.availableInputs.addLast(index)
+                                session.inputAvailable.signalAll()
                             }
-                            val h = if (hasCrop) {
-                                newFmt.getInteger("crop-bottom") - newFmt.getInteger("crop-top") + 1
-                            } else if (newFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
-                                newFmt.getInteger(MediaFormat.KEY_HEIGHT)
-                            } else {
-                                height
-                            }
-                            if (w > 0 && h > 0) {
+                        }
+                    }
+
+                    override fun onOutputBufferAvailable(
+                        mc: MediaCodec,
+                        index: Int,
+                        info: MediaCodec.BufferInfo,
+                    ) {
+                        val isCodecConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val render = !isCodecConfig && !isEos
+                        try {
+                            mc.releaseOutputBuffer(index, render)
+                        } catch (_: Throwable) {
+                            return
+                        }
+                        if (render && session.codecGeneration == gen) {
+                            session.hasRenderedFirstFrame = true
+                            if (session.frameSchedulePending.compareAndSet(false, true)) {
                                 mainHandler.post {
+                                    session.frameSchedulePending.set(false)
                                     try {
-                                        session.surfaceProducer?.setSize(w, h)
+                                        session.surfaceProducer?.scheduleFrame()
                                     } catch (_: Throwable) {}
                                 }
                             }
                         }
-                    },
-                    codecHandler,
-                )
-                codec.configure(format, surface, null, 0)
-                codec.start()
+                    }
 
-                session.surfaceProducer = producer
-                session.mediaCodec = codec
-                session.mime = normMime
-                session.width = width
-                session.height = height
-                session.hasRenderedFirstFrame = false
-                session.codecError = false
+                    override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                        session.lock.withLock {
+                            if (session.codecGeneration == gen && session.mediaCodec === mc) {
+                                session.codecError = true
+                                session.inputAvailable.signalAll()
+                            }
+                        }
+                    }
+
+                    override fun onOutputFormatChanged(mc: MediaCodec, newFmt: MediaFormat) {
+                        if (session.codecGeneration != gen) return
+                        val hasCrop = newFmt.containsKey("crop-right") && newFmt.containsKey("crop-left") &&
+                            newFmt.containsKey("crop-bottom") && newFmt.containsKey("crop-top")
+                        val w = if (hasCrop) {
+                            newFmt.getInteger("crop-right") - newFmt.getInteger("crop-left") + 1
+                        } else if (newFmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                            newFmt.getInteger(MediaFormat.KEY_WIDTH)
+                        } else {
+                            width
+                        }
+                        val h = if (hasCrop) {
+                            newFmt.getInteger("crop-bottom") - newFmt.getInteger("crop-top") + 1
+                        } else if (newFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                            newFmt.getInteger(MediaFormat.KEY_HEIGHT)
+                        } else {
+                            height
+                        }
+                        if (w > 0 && h > 0) {
+                            mainHandler.post {
+                                try {
+                                    session.surfaceProducer?.setSize(w, h)
+                                } catch (_: Throwable) {}
+                            }
+                        }
+                    }
+                }
+
+                // Publish codec reference BEFORE start() so async callbacks match gen & mediaCodec.
+                codec.setCallback(callback, codecHandler)
+                val configuredFormat = MediaFormat.createVideoFormat(normMime, width, height)
+                if (lowLatencySupported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    configuredFormat.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                try {
+                    codec.configure(configuredFormat, surface, null, 0)
+                } catch (ce: MediaCodec.CodecException) {
+                    if (lowLatencySupported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val retryFormat = MediaFormat.createVideoFormat(normMime, width, height)
+                        codec.configure(retryFormat, surface, null, 0)
+                    } else {
+                        throw ce
+                    }
+                }
+
+                session.lock.withLock {
+                    if (session.codecGeneration != gen) {
+                        try { codec.release() } catch (_: Throwable) {}
+                        return null
+                    }
+                    session.mediaCodec = codec
+                    session.mime = normMime
+                    session.width = width
+                    session.height = height
+                    session.hasRenderedFirstFrame = false
+                    session.codecError = false
+                    session.availableInputs.clear()
+                }
+                codec.start()
                 texId
             } catch (_: Throwable) {
+                session.lock.withLock {
+                    if (session.mediaCodec === codec) {
+                        session.mediaCodec = null
+                        session.width = 0
+                        session.height = 0
+                    }
+                }
                 try { codec?.release() } catch (_: Throwable) {}
                 if (createdNewProducer) {
-                    session.surfaceProducer = null
+                    session.lock.withLock {
+                        if (session.surfaceProducer === producer) {
+                            session.surfaceProducer = null
+                        }
+                    }
                     mainHandler.post {
                         try {
                             producer.setCallback(null)
@@ -920,72 +1057,6 @@ class VideoCryptoBridge(
                 }
                 null
             }
-        }
-    }
-
-    private fun scanAnnexBNalsZeroAlloc(
-        session: DecoderSession,
-        bytes: ByteArray,
-        offset: Int,
-        length: Int,
-        isHevc: Boolean,
-    ): Int {
-        var count = 0
-        val endLimit = offset + length
-        var i = offset
-        var prevStart = -1
-        var prevScLen = 0
-
-        while (i < endLimit - 2) {
-            if (bytes[i].toInt() == 0 && bytes[i + 1].toInt() == 0) {
-                val scLen = if (i + 3 < endLimit && bytes[i + 2].toInt() == 0 && bytes[i + 3].toInt() == 1) {
-                    4
-                } else if (bytes[i + 2].toInt() == 1) {
-                    3
-                } else {
-                    0
-                }
-                if (scLen > 0) {
-                    if (prevStart >= 0 && count < MAX_SCANNED_NALS) {
-                        val nalStart = prevStart + prevScLen
-                        val nalLen = i - nalStart
-                        if (nalLen > 0) {
-                            session.nalOffsets[count] = nalStart
-                            session.nalLengths[count] = nalLen
-                            session.nalIsCsd[count] = isCsdNal(bytes[nalStart], isHevc)
-                            count++
-                        }
-                    }
-                    prevStart = i
-                    prevScLen = scLen
-                    i += scLen
-                    continue
-                }
-            }
-            i++
-        }
-
-        if (prevStart >= 0 && count < MAX_SCANNED_NALS) {
-            val nalStart = prevStart + prevScLen
-            val nalLen = endLimit - nalStart
-            if (nalLen > 0) {
-                session.nalOffsets[count] = nalStart
-                session.nalLengths[count] = nalLen
-                session.nalIsCsd[count] = isCsdNal(bytes[nalStart], isHevc)
-                count++
-            }
-        }
-        return count
-    }
-
-    private fun isCsdNal(firstByte: Byte, isHevc: Boolean): Boolean {
-        val b = firstByte.toInt() and 0xFF
-        return if (isHevc) {
-            val nalType = (b ushr 1) and 0x3F
-            nalType == 32 || nalType == 33 || nalType == 34
-        } else {
-            val nalType = b and 0x1F
-            nalType == 7 || nalType == 8
         }
     }
 
@@ -1013,6 +1084,8 @@ class VideoCryptoBridge(
         val ok: Boolean,
         val rendered: Boolean,
         val textureId: Long?,
+        val needInput: Boolean = false,
+        val needKeyframe: Boolean = false,
     )
 
     private fun feedAnnexB(
@@ -1031,6 +1104,8 @@ class VideoCryptoBridge(
             "ok" to res.ok,
             "rendered" to res.rendered,
             "textureId" to res.textureId,
+            "needInput" to res.needInput,
+            "needKeyframe" to res.needKeyframe,
         )
     }
 
@@ -1046,6 +1121,7 @@ class VideoCryptoBridge(
         mime: String,
     ): FeedInternalResult {
         val normMime = normalizeMime(mime)
+        val isHevc = normMime == HEVC_MIME
         val session = decoders.computeIfAbsent(decoderId) { DecoderSession(it) }
         val needsInitOrResize = session.lock.withLock {
             (width != null && height != null && width > 0 && height > 0 &&
@@ -1058,93 +1134,151 @@ class VideoCryptoBridge(
             val targetW = if (width != null && width > 0) width else session.width
             val targetH = if (height != null && height > 0) height else session.height
             if (targetW <= 0 || targetH <= 0) {
-                return FeedInternalResult(ok = false, rendered = false, textureId = null)
+                return FeedInternalResult(ok = false, rendered = false, textureId = null, needKeyframe = true)
             }
             createOrResizeDecoder(decoderId, targetW, targetH, session.desiredSurfaceFps, normMime)
                 ?: return FeedInternalResult(ok = false, rendered = false, textureId = null)
         }
 
-        val isHevc = normMime == HEVC_MIME
-
         session.lock.withLock {
-            val codec = session.mediaCodec ?: return FeedInternalResult(false, false, null)
-            val prod = session.surfaceProducer ?: return FeedInternalResult(false, false, null)
+            val codec = session.mediaCodec ?: return FeedInternalResult(false, false, null, needKeyframe = true)
+            val prod = session.surfaceProducer ?: return FeedInternalResult(false, false, null, needKeyframe = true)
             val texId = prod.id()
 
-            val nalCount = scanAnnexBNalsZeroAlloc(session, bytes, offset, length, isHevc)
-            var hasCsd = false
-            var hasSlice = false
-            for (k in 0 until nalCount) {
-                if (session.nalIsCsd[k]) hasCsd = true else hasSlice = true
+            val scanBuf = session.nalScanBuffer
+            val summary = VideoCryptoHelpers.scanAnnexBNals(scanBuf, bytes, offset, length, isHevc)
+            val csdToQueue = session.keyframeGate.updateCsdFromScan(bytes, scanBuf, summary, isHevc)
+            val decision = session.keyframeGate.evaluate(summary, isKeyframe, isHevc)
+
+            if (decision == VideoCryptoHelpers.KeyframeCsdGate.GateDecision.DROP_NEED_KEYFRAME) {
+                return FeedInternalResult(
+                    ok = true,
+                    rendered = session.hasRenderedFirstFrame,
+                    textureId = texId,
+                    needInput = false,
+                    needKeyframe = true,
+                )
+            }
+
+            val waitMs = if (!session.keyframeGate.hasQueuedIdr || !session.hasRenderedFirstFrame) {
+                COLD_START_BUFFER_WAIT_MS
+            } else {
+                STEADY_BUFFER_WAIT_MS
             }
 
             try {
-                if (hasCsd) {
-                    val csdIdx = takeInputBufferIndexLocked(session, 12L)
-                    if (csdIdx >= 0) {
-                        val csdBuf = codec.getInputBuffer(csdIdx)
-                        if (csdBuf != null) {
-                            csdBuf.clear()
-                            var written = 0
-                            for (k in 0 until nalCount) {
-                                if (!session.nalIsCsd[k]) continue
-                                val nl = session.nalLengths[k]
-                                if (4 + nl <= csdBuf.remaining()) {
-                                    csdBuf.put(0.toByte())
-                                    csdBuf.put(0.toByte())
-                                    csdBuf.put(0.toByte())
-                                    csdBuf.put(1.toByte())
-                                    csdBuf.put(bytes, session.nalOffsets[k], nl)
-                                    written += 4 + nl
-                                }
-                            }
-                            codec.queueInputBuffer(
-                                csdIdx,
-                                0,
-                                written,
-                                0L,
-                                if (written > 0) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0,
-                            )
-                        }
+                val shouldQueueCsd = csdToQueue != null && (
+                    decision == VideoCryptoHelpers.KeyframeCsdGate.GateDecision.ALLOW_WITH_CSD ||
+                        decision == VideoCryptoHelpers.KeyframeCsdGate.GateDecision.CACHE_CSD_ONLY
+                    )
+                if (shouldQueueCsd) {
+                    val csdIdx = takeInputBufferIndexLocked(session, waitMs)
+                    if (csdIdx < 0) {
+                        return FeedInternalResult(
+                            ok = false,
+                            rendered = session.hasRenderedFirstFrame,
+                            textureId = texId,
+                            needInput = true,
+                            needKeyframe = !session.keyframeGate.hasQueuedIdr,
+                        )
                     }
+                    val csdBuf = codec.getInputBuffer(csdIdx)
+                    if (csdBuf == null) {
+                        session.availableInputs.addFirst(csdIdx)
+                        return FeedInternalResult(
+                            ok = false,
+                            rendered = session.hasRenderedFirstFrame,
+                            textureId = texId,
+                            needInput = true,
+                            needKeyframe = !session.keyframeGate.hasQueuedIdr,
+                        )
+                    }
+                    csdBuf.clear()
+                    val csdBytes = csdToQueue!!
+                    if (csdBytes.size > csdBuf.remaining()) {
+                        session.availableInputs.addFirst(csdIdx)
+                        return FeedInternalResult(
+                            ok = false,
+                            rendered = session.hasRenderedFirstFrame,
+                            textureId = texId,
+                            needKeyframe = true,
+                        )
+                    }
+                    csdBuf.put(csdBytes)
+                    codec.queueInputBuffer(
+                        csdIdx,
+                        0,
+                        csdBytes.size,
+                        0L,
+                        MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
+                    )
+                    session.keyframeGate.markCsdQueued()
                 }
 
-                if (hasSlice || !hasCsd) {
-                    val inputIdx = takeInputBufferIndexLocked(session, 14L)
+                if (decision == VideoCryptoHelpers.KeyframeCsdGate.GateDecision.CACHE_CSD_ONLY) {
+                    return FeedInternalResult(
+                        ok = true,
+                        rendered = session.hasRenderedFirstFrame,
+                        textureId = texId,
+                        needKeyframe = !session.keyframeGate.hasQueuedIdr,
+                    )
+                }
+
+                if (summary.hasSlice || summary.nalCount == 0) {
+                    val inputIdx = takeInputBufferIndexLocked(session, waitMs)
                     if (inputIdx < 0) {
-                        return FeedInternalResult(false, session.hasRenderedFirstFrame, texId)
+                        return FeedInternalResult(
+                            ok = false,
+                            rendered = session.hasRenderedFirstFrame,
+                            textureId = texId,
+                            needInput = true,
+                            needKeyframe = !session.keyframeGate.hasQueuedIdr,
+                        )
                     }
                     val inputBuf = codec.getInputBuffer(inputIdx)
-                        ?: return FeedInternalResult(false, session.hasRenderedFirstFrame, texId)
+                    if (inputBuf == null) {
+                        session.availableInputs.addFirst(inputIdx)
+                        return FeedInternalResult(
+                            ok = false,
+                            rendered = session.hasRenderedFirstFrame,
+                            textureId = texId,
+                            needInput = true,
+                            needKeyframe = !session.keyframeGate.hasQueuedIdr,
+                        )
+                    }
                     inputBuf.clear()
 
                     var written = 0
-                    if (nalCount > 0 && hasSlice) {
-                        for (k in 0 until nalCount) {
-                            if (session.nalIsCsd[k]) continue
-                            val nl = session.nalLengths[k]
+                    if (summary.nalCount > 0 && summary.hasSlice) {
+                        for (k in 0 until scanBuf.count) {
+                            if (scanBuf.isCsd[k]) continue
+                            val nl = scanBuf.lengths[k]
                             if (4 + nl > inputBuf.remaining()) {
                                 codec.queueInputBuffer(inputIdx, 0, 0, ptsUs, 0)
-                                return FeedInternalResult(false, session.hasRenderedFirstFrame, texId)
+                                return FeedInternalResult(false, session.hasRenderedFirstFrame, texId, needKeyframe = true)
                             }
                             inputBuf.put(0.toByte())
                             inputBuf.put(0.toByte())
                             inputBuf.put(0.toByte())
                             inputBuf.put(1.toByte())
-                            inputBuf.put(bytes, session.nalOffsets[k], nl)
+                            inputBuf.put(bytes, scanBuf.offsets[k], nl)
                             written += 4 + nl
                         }
                     } else {
                         if (length > inputBuf.remaining()) {
                             codec.queueInputBuffer(inputIdx, 0, 0, ptsUs, 0)
-                            return FeedInternalResult(false, session.hasRenderedFirstFrame, texId)
+                            return FeedInternalResult(false, session.hasRenderedFirstFrame, texId, needKeyframe = true)
                         }
                         inputBuf.put(bytes, offset, length)
                         written = length
                     }
 
-                    val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    val isIdrFrame = summary.hasIdr || isKeyframe
+                    val flags = if (isIdrFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                     codec.queueInputBuffer(inputIdx, 0, written, ptsUs, flags)
+                    if (isIdrFrame) {
+                        session.keyframeGate.markIdrQueued()
+                    }
                 }
 
                 return FeedInternalResult(
@@ -1154,7 +1288,7 @@ class VideoCryptoBridge(
                 )
             } catch (_: Throwable) {
                 stopCodecOnlyLocked(session)
-                return FeedInternalResult(false, false, texId)
+                return FeedInternalResult(false, false, texId, needKeyframe = true)
             }
         }
     }
@@ -1163,6 +1297,7 @@ class VideoCryptoBridge(
         session.codecGeneration++
         session.availableInputs.clear()
         session.codecError = false
+        session.keyframeGate.reset()
         session.inputAvailable.signalAll()
         session.mediaCodec?.let { codec ->
             try { codec.stop() } catch (_: Throwable) {}

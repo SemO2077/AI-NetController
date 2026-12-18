@@ -192,7 +192,8 @@ class NativeAeadBridge {
     } catch (_) {}
   }
 
-  /// Parses a raw fused reply (`[16B metadata][optional payload]`).
+  /// Parses a raw fused reply (`[16B metadata][optional payload]` or
+  /// `[16B metadata][4B uint32 mediaBytes]` for video-only statuses).
   static FusedNativeResult parseFusedReply(ByteData? reply) {
     if (reply == null || reply.lengthInBytes < FusedDecodeMetadata.byteSize) {
       return (meta: null, payload: null, errorKind: 'fallback');
@@ -201,21 +202,19 @@ class NativeAeadBridge {
     if (meta == null) {
       return (meta: null, payload: null, errorKind: 'fallback');
     }
-    final int payloadLen = reply.lengthInBytes - FusedDecodeMetadata.byteSize;
-    Uint8List? payload;
-    if (payloadLen > 0) {
-      payload = Uint8List(payloadLen);
-      payload.setRange(
-        0,
-        payloadLen,
-        reply.buffer.asUint8List(
-          reply.offsetInBytes + FusedDecodeMetadata.byteSize,
-          payloadLen,
-        ),
-      );
-    }
+    final bool isVideoOnly = FusedDecodeStatus.isVideoOnlyStatus(meta.status);
+    final int payloadLen =
+        isVideoOnly ? 0 : (reply.lengthInBytes - FusedDecodeMetadata.byteSize);
+    final Uint8List? payload = payloadLen > 0
+        ? Uint8List.sublistView(
+            reply.buffer.asUint8List(),
+            reply.offsetInBytes + FusedDecodeMetadata.byteSize,
+            reply.offsetInBytes + FusedDecodeMetadata.byteSize + payloadLen,
+          )
+        : null;
     switch (meta.status) {
       case FusedDecodeStatus.decodedOk:
+      case FusedDecodeStatus.needInput:
       case FusedDecodeStatus.plaintextFrame:
       case FusedDecodeStatus.fragmentedPlaintext:
         return (meta: meta, payload: payload, errorKind: null);
@@ -513,6 +512,7 @@ void _frameDecryptWorkerEntry((SendPort, TransferableTypedData) initArgs) {
 /// `TransferableTypedData` worker isolate or synchronous fallback.
 class FrameDecryptIsolate {
   static const int _maxPendingFragments = 128;
+  static const int _maxPendingInterFrames = 4;
   static int _nextSessionId = 1;
 
   final DecryptedFrameCallback? onFrameDecrypted;
@@ -547,11 +547,11 @@ class FrameDecryptIsolate {
 
   int? _inflightSeq;
   int? _inflightNonceSeq;
-  Uint8List? _pendingPacket;
-  int? _pendingSeq;
-  int? _pendingNonceSeq;
+  final ListQueue<({Uint8List raw, int seq, int nonceSeq})> _pendingUnfragQueue =
+      ListQueue<({Uint8List raw, int seq, int nonceSeq})>();
   final ListQueue<({Uint8List raw, int seq, int nonceSeq})> _pendingFragments =
       ListQueue<({Uint8List raw, int seq, int nonceSeq})>();
+  bool _interFrameMode = false;
   int _droppedSinceLastDelivery = 0;
   int _lastVerifiedNonceSeq = 0;
 
@@ -611,12 +611,25 @@ class FrameDecryptIsolate {
 
   /// Current queued frame count waiting for decryption.
   int get pendingQueueDepth =>
-      (_pendingPacket != null ? 1 : 0) + (_pendingFragments.isNotEmpty ? 1 : 0);
+      _pendingUnfragQueue.length + (_pendingFragments.isNotEmpty ? 1 : 0);
+
+  /// Whether the bounded FIFO is preserving inter-frame packets (H.264/HEVC/dirty-rect)
+  /// instead of latest-frame-wins still replacement.
+  bool get isInterFrameQueueMode => _interFrameMode || _fusedDecoderId > 0;
+
+  /// Explicitly hints whether incoming encrypted frames belong to an inter-frame
+  /// codec (H.264/HEVC/dirty-rects) so the queue preserves order up to depth 4.
+  void setInterFrameMode(bool enabled) {
+    _interFrameMode = enabled;
+  }
 
   /// Binds an active native `MediaCodec` decoder ID so H.264/HEVC frames take
   /// the single-hop fused `decryptAndDecode` fast path directly to GPU Surface.
   void setFusedDecoderId(int? decoderId) {
     _fusedDecoderId = (decoderId != null && decoderId > 0) ? decoderId : 0;
+    if (_fusedDecoderId > 0) {
+      _interFrameMode = true;
+    }
   }
 
   @visibleForTesting
@@ -719,13 +732,9 @@ class FrameDecryptIsolate {
       final frag = _pendingFragments.removeFirst();
       _decryptSynchronously(frag.raw, frag.seq);
     }
-    final Uint8List? pendingPkt = _pendingPacket;
-    final int? pendingSeq = _pendingSeq;
-    _pendingPacket = null;
-    _pendingSeq = null;
-    _pendingNonceSeq = null;
-    if (pendingPkt != null && pendingSeq != null && !_disposed) {
-      _decryptSynchronously(pendingPkt, pendingSeq);
+    while (_pendingUnfragQueue.isNotEmpty && !_disposed) {
+      final pkt = _pendingUnfragQueue.removeFirst();
+      _decryptSynchronously(pkt.raw, pkt.seq);
     }
   }
 
@@ -757,6 +766,13 @@ class FrameDecryptIsolate {
       final ParsedFramePayload? parsed = (outerFlags & ProtocolFlags.frameMeta) != 0
           ? parseFrameEnvelopePayload(plaintext)
           : null;
+      if (parsed != null) {
+        _interFrameMode = parsed.codec == FrameCodec.h264AnnexB ||
+            parsed.codec == FrameCodec.hevcAnnexB ||
+            parsed.isDirtyRects;
+      } else {
+        _interFrameMode = false;
+      }
       onFrameReady!.call(
         DecryptedVideoFrame(
           seq: seq,
@@ -767,6 +783,7 @@ class FrameDecryptIsolate {
           queueDepth: qDepth,
           droppedDelta: droppedDelta,
           receivedAtUs: _monotonicClock.elapsedMicroseconds,
+          mediaByteCount: parsed?.mediaBytes?.length ?? plaintext.length,
         ),
       );
     }
@@ -778,6 +795,7 @@ class FrameDecryptIsolate {
     required int nonceSeq,
     required FusedDecodeMetadata meta,
     bool codecError = false,
+    bool needInput = false,
   }) {
     if (!_commitVerifiedNonce(nonceSeq)) {
       return;
@@ -785,6 +803,13 @@ class FrameDecryptIsolate {
     final int droppedDelta = _droppedSinceLastDelivery;
     _droppedSinceLastDelivery = 0;
     final int qDepth = pendingQueueDepth;
+    _interFrameMode = meta.codecId == FrameCodec.h264AnnexB ||
+        meta.codecId == FrameCodec.hevcAnnexB ||
+        ((meta.frameFlags & FrameFlags.dirtyRects) != 0);
+
+    if (meta.needKeyframe) {
+      onFrameSyncRequested?.call(BinaryOpcode.frameSync);
+    }
 
     onFrameReady?.call(
       DecryptedVideoFrame(
@@ -795,6 +820,7 @@ class FrameDecryptIsolate {
         queueDepth: qDepth,
         droppedDelta: droppedDelta,
         receivedAtUs: _monotonicClock.elapsedMicroseconds,
+        mediaByteCount: meta.mediaBytes,
         isNativeDecoded: true,
         nativeTextureId: meta.textureId >= 0 ? meta.textureId : null,
         nativeWidth: meta.width,
@@ -803,6 +829,8 @@ class FrameDecryptIsolate {
         nativeCodecId: meta.codecId,
         nativeFrameFlags: meta.frameFlags,
         nativeCodecError: codecError,
+        nativeNeedInput: needInput,
+        nativeNeedKeyframe: meta.needKeyframe,
       ),
     );
   }
@@ -828,17 +856,12 @@ class FrameDecryptIsolate {
       _dispatchJob(next.raw, next.seq, next.nonceSeq);
       return;
     }
-    if (_pendingPacket != null) {
-      final Uint8List nextPkt = _pendingPacket!;
-      final int nextSeq = _pendingSeq!;
-      final int nextNonceSeq = _pendingNonceSeq ?? 0;
-      _pendingPacket = null;
-      _pendingSeq = null;
-      _pendingNonceSeq = null;
+    if (_pendingUnfragQueue.isNotEmpty) {
+      final next = _pendingUnfragQueue.removeFirst();
       _isBusy = true;
-      _inflightSeq = nextSeq;
-      _inflightNonceSeq = nextNonceSeq;
-      _dispatchJob(nextPkt, nextSeq, nextNonceSeq);
+      _inflightSeq = next.seq;
+      _inflightNonceSeq = next.nonceSeq;
+      _dispatchJob(next.raw, next.seq, next.nonceSeq);
     }
   }
 
@@ -973,6 +996,17 @@ class FrameDecryptIsolate {
             seq: seq,
             nonceSeq: nonceSeq,
             meta: meta,
+          );
+        });
+        return;
+      }
+      if (meta.status == FusedDecodeStatus.needInput) {
+        _finishNativeJob(() {
+          _emitNativeDecodedSuccess(
+            seq: seq,
+            nonceSeq: nonceSeq,
+            meta: meta,
+            needInput: true,
           );
         });
         return;
@@ -1212,7 +1246,7 @@ class FrameDecryptIsolate {
     final int nonceSeq = _extractNonceSeq(rawWirePacket);
     if (nonceSeq > 0 &&
         (nonceSeq == _inflightNonceSeq ||
-            nonceSeq == _pendingNonceSeq ||
+            _pendingUnfragQueue.any((f) => f.nonceSeq == nonceSeq) ||
             _pendingFragments.any((f) => f.nonceSeq == nonceSeq))) {
       // Duplicate packet with identical nonceSeq already in-flight or queued.
       return;
@@ -1240,18 +1274,26 @@ class FrameDecryptIsolate {
       return;
     }
 
-    if (_pendingPacket != null) {
-      final int droppedSeq = _pendingSeq!;
-      _pendingPacket = rawWirePacket;
-      _pendingSeq = seq;
-      _pendingNonceSeq = nonceSeq;
-      _droppedSinceLastDelivery++;
-      onFrameDropped?.call(droppedSeq);
-    } else {
-      _pendingPacket = rawWirePacket;
-      _pendingSeq = seq;
-      _pendingNonceSeq = nonceSeq;
+    if (isInterFrameQueueMode) {
+      // Bounded FIFO (depth 4) preserves IDR + P-frame + dirty-rect ordering.
+      // When full, drop the oldest queued inter-frame packet and request a keyframe.
+      if (_pendingUnfragQueue.length >= _maxPendingInterFrames) {
+        final dropped = _pendingUnfragQueue.removeFirst();
+        _droppedSinceLastDelivery++;
+        onFrameDropped?.call(dropped.seq);
+        onFrameSyncRequested?.call(BinaryOpcode.frameSync);
+      }
+      _pendingUnfragQueue.add((raw: rawWirePacket, seq: seq, nonceSeq: nonceSeq));
+      return;
     }
+
+    // Full JPEG/WebP still mode: latest-frame-wins (1-slot overwrite).
+    while (_pendingUnfragQueue.isNotEmpty) {
+      final dropped = _pendingUnfragQueue.removeFirst();
+      _droppedSinceLastDelivery++;
+      onFrameDropped?.call(dropped.seq);
+    }
+    _pendingUnfragQueue.add((raw: rawWirePacket, seq: seq, nonceSeq: nonceSeq));
   }
 
   /// Stops the background isolate immediately and zeroizes all key material.
@@ -1259,9 +1301,7 @@ class FrameDecryptIsolate {
     if (_disposed) return;
     _disposed = true;
     _isBusy = false;
-    _pendingPacket = null;
-    _pendingSeq = null;
-    _pendingNonceSeq = null;
+    _pendingUnfragQueue.clear();
     _pendingFragments.clear();
     _inflightSeq = null;
     _inflightNonceSeq = null;

@@ -258,7 +258,7 @@ class ThermalDisplayBridge(
             return if (mode60Id != 0) mode60Id else 0
         }
         if (mode120Id != 0) return mode120Id
-        if (mode60Id != 0) return mode60Id
-        return fallbackHighId
+        if (fallbackHighId != 0) return fallbackHighId
+        return mode60Id
     }
 }
