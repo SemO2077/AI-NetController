@@ -174,10 +174,12 @@ export interface StreamStats {
   width: number;
   height: number;
   lastFrameAtMs: number;
+  activeDecodeErrors?: number;
 }
 
 export interface StreamCodecCapabilities {
   h264Supported: boolean;
   webpSupported: boolean;
   secureContext: boolean;
+  h264Disabled?: boolean;
 }

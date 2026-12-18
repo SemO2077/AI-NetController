@@ -95,6 +95,7 @@ export function fromBase64(b64: string): Uint8Array {
 // =====================================================================
 // SHA-256 & HMAC-SHA256 & RFC 5869 HKDF-SHA256 (Synchronous Pure-TS)
 // =====================================================================
+const REUSABLE_SHA256_W = new Uint32Array(64);
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -125,7 +126,7 @@ export function sha256(data: Uint8Array): Uint8Array<ArrayBuffer> {
   view.setUint32(padLen - 4, bitLen >>> 0, false);
   view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
 
-  const w = new Uint32Array(64);
+  const w = REUSABLE_SHA256_W;
   for (let offset = 0; offset < padLen; offset += 64) {
     for (let i = 0; i < 16; i++) {
       w[i] = view.getUint32(offset + i * 4, false);
@@ -374,9 +375,23 @@ const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const REUSABLE_BLOCK_WORDS = new Uint32Array(16);
 const REUSABLE_BLOCK_BYTES = new Uint8Array(REUSABLE_BLOCK_WORDS.buffer);
 const REUSABLE_TAIL16 = new Uint8Array(16);
+const REUSABLE_TAIL16_WORDS = new Uint32Array(REUSABLE_TAIL16.buffer, 0, 4);
 const REUSABLE_POLY_KEY_WORDS = new Uint32Array(8);
 const REUSABLE_TAG16 = new Uint8Array(TAG_SIZE);
 const EMPTY_BYTES = new Uint8Array(0);
+// Cached scratch Uint32Array views keyed by backing ArrayBuffer to avoid per-frame allocations
+let cachedSrcBuf: ArrayBufferLike | null = null;
+let cachedSrcOff = -1;
+let cachedSrcLen = -1;
+let cachedSrc32: Uint32Array | null = null;
+let cachedDstBuf: ArrayBufferLike | null = null;
+let cachedDstOff = -1;
+let cachedDstLen = -1;
+let cachedDst32: Uint32Array | null = null;
+let cachedPolyBuf: ArrayBufferLike | null = null;
+let cachedPolyOff = -1;
+let cachedPolyLen = -1;
+let cachedPoly32: Uint32Array | null = null;
 
 function chacha20BlockWordsInto32(
   s4: number, s5: number, s6: number, s7: number,
@@ -473,12 +488,33 @@ function chacha20XorWordsInto(
     IS_LITTLE_ENDIAN &&
     ((src.byteOffset + srcOff) & 3) === 0 &&
     ((dst.byteOffset + dstOff) & 3) === 0;
-  const src32 = canWordXor
-    ? new Uint32Array(src.buffer, src.byteOffset + srcOff, len >>> 2)
-    : null;
-  const dst32 = canWordXor
-    ? new Uint32Array(dst.buffer, dst.byteOffset + dstOff, len >>> 2)
-    : null;
+  let src32: Uint32Array | null = null;
+  let dst32: Uint32Array | null = null;
+  if (canWordXor) {
+    const sByteOff = src.byteOffset + srcOff;
+    const dByteOff = dst.byteOffset + dstOff;
+    const wLen = len >>> 2;
+    if (cachedSrcBuf === src.buffer && cachedSrcOff === sByteOff && cachedSrcLen === wLen && cachedSrc32) {
+      src32 = cachedSrc32;
+    } else {
+      src32 = new Uint32Array(src.buffer, sByteOff, wLen);
+      cachedSrcBuf = src.buffer;
+      cachedSrcOff = sByteOff;
+      cachedSrcLen = wLen;
+      cachedSrc32 = src32;
+    }
+    if (src.buffer === dst.buffer && sByteOff === dByteOff) {
+      dst32 = src32;
+    } else if (cachedDstBuf === dst.buffer && cachedDstOff === dByteOff && cachedDstLen === wLen && cachedDst32) {
+      dst32 = cachedDst32;
+    } else {
+      dst32 = new Uint32Array(dst.buffer, dByteOff, wLen);
+      cachedDstBuf = dst.buffer;
+      cachedDstOff = dByteOff;
+      cachedDstLen = wLen;
+      cachedDst32 = dst32;
+    }
+  }
 
   let ctr = 1;
   let offset = 0;
@@ -636,7 +672,18 @@ function poly1305AeadTag(
   const processSlice = (buf: Uint8Array, baseOff: number, totalLen: number): void => {
     const fullEnd = totalLen & ~15;
     if (IS_LITTLE_ENDIAN && ((buf.byteOffset + baseOff) & 3) === 0 && fullEnd >= 16) {
-      const words = new Uint32Array(buf.buffer, buf.byteOffset + baseOff, fullEnd >>> 2);
+      const pByteOff = buf.byteOffset + baseOff;
+      const pWLen = fullEnd >>> 2;
+      let words: Uint32Array;
+      if (cachedPolyBuf === buf.buffer && cachedPolyOff === pByteOff && cachedPolyLen === pWLen && cachedPoly32) {
+        words = cachedPoly32;
+      } else {
+        words = new Uint32Array(buf.buffer, pByteOff, pWLen);
+        cachedPolyBuf = buf.buffer;
+        cachedPolyOff = pByteOff;
+        cachedPolyLen = pWLen;
+        cachedPoly32 = words;
+      }
       for (let w = 0; w < words.length; w += 4) {
         mulBlock(words[w], words[w + 1], words[w + 2], words[w + 3]);
       }
@@ -652,12 +699,21 @@ function poly1305AeadTag(
       for (let i = 0; i < tailLen; i++) {
         REUSABLE_TAIL16[i] = buf[baseOff + fullEnd + i];
       }
-      mulBlock(
-        le32(REUSABLE_TAIL16, 0),
-        le32(REUSABLE_TAIL16, 4),
-        le32(REUSABLE_TAIL16, 8),
-        le32(REUSABLE_TAIL16, 12)
-      );
+      if (IS_LITTLE_ENDIAN) {
+        mulBlock(
+          REUSABLE_TAIL16_WORDS[0],
+          REUSABLE_TAIL16_WORDS[1],
+          REUSABLE_TAIL16_WORDS[2],
+          REUSABLE_TAIL16_WORDS[3]
+        );
+      } else {
+        mulBlock(
+          le32(REUSABLE_TAIL16, 0),
+          le32(REUSABLE_TAIL16, 4),
+          le32(REUSABLE_TAIL16, 8),
+          le32(REUSABLE_TAIL16, 12)
+        );
+      }
     }
   };
 

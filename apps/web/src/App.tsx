@@ -478,6 +478,7 @@ export default function App() {
           target.isContentEditable);
 
       if (isEditable || e.metaKey || e.ctrlKey) return;
+      if (useUIStore.getState().activeModal === 'screen') return;
 
       if (e.key === '1') {
         e.preventDefault();

@@ -129,6 +129,17 @@ const AmbientBackdropComponent: React.FC = () => {
     return () => document.removeEventListener('visibilitychange', onVis);
   }, []);
 
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (activeModal === 'screen') {
+      document.documentElement.setAttribute('data-stream-active', 'true');
+      return () => {
+        document.documentElement.removeAttribute('data-stream-active');
+      };
+    }
+    document.documentElement.removeAttribute('data-stream-active');
+  }, [activeModal]);
+
   if (ambientMode === 'minimal') return null;
 
   const isReduced =

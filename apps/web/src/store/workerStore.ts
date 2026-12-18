@@ -63,6 +63,9 @@ export interface WorkerState {
   isConnected: boolean;
   isConnecting: boolean;
   isReconnecting: boolean;
+  reconnectAttempt: number;
+  lastDisconnectMessage: string | null;
+  canvasAttached: boolean;
   isVaultEncrypted: boolean;
   wsUrl: string;
   latency: number | null;
@@ -95,6 +98,7 @@ export interface WorkerState {
   ) => void;
   attachOffscreenCanvas: (canvas: OffscreenCanvas) => void;
   detachOffscreenCanvas: () => void;
+  retryH264: () => void;
   sendFrameAckFromMain: (
     seq: number,
     decodeTimeUs: number,
@@ -122,6 +126,9 @@ export const useWorkerStore = create<WorkerState>((set, get) => ({
   isConnected: false,
   isConnecting: false,
   isReconnecting: false,
+  reconnectAttempt: 0,
+  lastDisconnectMessage: null,
+  canvasAttached: false,
   isVaultEncrypted: false,
   wsUrl: resolveInitialWsUrl(),
   latency: null,
@@ -508,11 +515,17 @@ export const useWorkerStore = create<WorkerState>((set, get) => ({
   },
 
   attachOffscreenCanvas: (canvas) => {
+    set({ canvasAttached: false });
     activeWorker?.postMessage({ type: 'ATTACH_CANVAS', payload: { canvas } }, [canvas]);
   },
 
   detachOffscreenCanvas: () => {
+    set({ canvasAttached: false });
     activeWorker?.postMessage({ type: 'DETACH_CANVAS' });
+  },
+
+  retryH264: () => {
+    activeWorker?.postMessage({ type: 'RETRY_H264' });
   },
 
   sendFrameAckFromMain: (seq, decodeTimeUs, queueDepth, droppedDelta = 0) => {
@@ -622,6 +635,8 @@ export function initWorkerLifecycle(): () => void {
             isConnected: true,
             isConnecting: false,
             isReconnecting: false,
+            reconnectAttempt: 0,
+            lastDisconnectMessage: null,
             isSendingCommand: false,
             isVaultEncrypted: Boolean(encrypted),
             heartbeatStatus: 'healthy',
@@ -637,6 +652,7 @@ export function initWorkerLifecycle(): () => void {
           useWorkerStore.setState({
             isConnecting: true,
             isReconnecting: false,
+            lastDisconnectMessage: null,
             isVaultEncrypted: false,
           });
         } else if (status === 'reconnecting') {
@@ -644,6 +660,7 @@ export function initWorkerLifecycle(): () => void {
             isConnected: false,
             isConnecting: false,
             isReconnecting: true,
+            reconnectAttempt: Number(attempt || 1),
             isVaultEncrypted: false,
             heartbeatStatus: 'warning',
           });
@@ -681,7 +698,7 @@ export function initWorkerLifecycle(): () => void {
           useWorkerStore.setState({ heartbeatStatus: 'warning' });
           logStore.addLog('SYSTEM_MDNS', targetId, 'warn', 'Heartbeat забавяне: хостът забави PONG отговора.');
         } else if (status === 'unresponsive' || status === 'timeout') {
-          const alertMsg = message || 'WebSocket хостът не отговори в рамките на 3.5s.';
+          const alertMsg = message || 'WebSocket хостът не отговори в рамките на 8s.';
           useWorkerStore.setState({
             isConnected: false,
             isConnecting: false,
@@ -690,6 +707,7 @@ export function initWorkerLifecycle(): () => void {
             isCapturingScreen: false,
             isVaultEncrypted: false,
             heartbeatStatus: 'idle',
+            lastDisconnectMessage: alertMsg,
             unreachableAlert: { message: alertMsg },
           });
           if (targetId) {
@@ -705,6 +723,7 @@ export function initWorkerLifecycle(): () => void {
             isCapturingScreen: false,
             isVaultEncrypted: false,
             heartbeatStatus: 'idle',
+            lastDisconnectMessage: message || null,
             latency: null,
           });
         } else if (status === 'error') {
@@ -855,9 +874,15 @@ export function initWorkerLifecycle(): () => void {
       case 'CODEC_CAPS': {
         publishCodecCaps({
           h264Supported: Boolean(e.data.h264Supported),
-          webpSupported: e.data.webpSupported !== false,
+          h264Disabled: Boolean(e.data.h264Disabled),
+          webpSupported: Boolean(e.data.webpSupported),
           secureContext: Boolean(e.data.secureContext),
         });
+        break;
+      }
+
+      case 'CANVAS_ATTACHED': {
+        useWorkerStore.setState({ canvasAttached: true });
         break;
       }
 

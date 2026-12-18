@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { StreamCodecCapabilities, StreamCodecName, StreamStats } from '../types';
+import { publishOrDisposeBitmaps } from '../utils/streamStateMachine';
 
 interface ScreenState {
   screenBase64: string | null;
@@ -125,7 +126,7 @@ let latestStreamStats: StreamStats = {
 
 let latestCodecCaps: StreamCodecCapabilities = {
   h264Supported: false,
-  webpSupported: true,
+  webpSupported: false,
   secureContext: typeof window !== 'undefined' ? Boolean(window.isSecureContext) : false,
 };
 
@@ -196,13 +197,16 @@ export function subscribeScreenTiles(listener: (payload: ScreenTilesPayload) => 
 }
 
 export function publishScreenBitmapTiles(payload: ScreenBitmapTilesPayload): void {
-  for (const listener of bitmapTileSubscribers) {
-    try {
-      listener(payload);
-    } catch {
-      // ignore
+  const bitmaps = payload.tiles.map((t) => t.bitmap);
+  publishOrDisposeBitmaps(bitmapTileSubscribers.size, bitmaps, () => {
+    for (const listener of bitmapTileSubscribers) {
+      try {
+        listener(payload);
+      } catch {
+        // ignore
+      }
     }
-  }
+  });
 }
 
 export function subscribeScreenBitmapTiles(listener: (payload: ScreenBitmapTilesPayload) => void): () => void {
@@ -213,13 +217,15 @@ export function subscribeScreenBitmapTiles(listener: (payload: ScreenBitmapTiles
 }
 
 export function publishScreenBitmap(payload: ScreenBitmapPayload): void {
-  for (const listener of bitmapSubscribers) {
-    try {
-      listener(payload);
-    } catch {
-      // ignore
+  publishOrDisposeBitmaps(bitmapSubscribers.size, [payload.bitmap], () => {
+    for (const listener of bitmapSubscribers) {
+      try {
+        listener(payload);
+      } catch {
+        // ignore
+      }
     }
-  }
+  });
 }
 
 export function subscribeScreenBitmaps(listener: (payload: ScreenBitmapPayload) => void): () => void {

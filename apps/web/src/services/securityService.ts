@@ -358,12 +358,15 @@ export function setHostQuarantined(hostId: string, quarantined: boolean): string
 
 /**
  * Pre-Shared Key (PSK) / Bearer Auth Token Management
- * Uses sessionStorage (cleared when the tab/browser closes) and purges any
- * legacy plaintext localStorage keys to avoid disk-persisted PSK exposure.
+ * Defaults to sessionStorage (cleared when tab/browser closes) and purges legacy
+ * global plaintext keys. Users may explicitly opt in per-host ("Remember this device")
+ * to persist the host-scoped token across browser reloads via localStorage.
  */
 const STORAGE_KEY_AUTH_TOKEN = 'ai_netcontroller_auth_token_v1';
 const LEGACY_STORAGE_KEY_AUTH_TOKEN = 'cst_auth_token_v1';
+const STORAGE_KEY_REMEMBER_PREFIX = 'ai_netcontroller_remember_device_v1::';
 const inMemoryHostTokens = new Map<string, string>();
+const inMemoryRememberFlags = new Set<string>();
 
 function normalizeHostTokenKey(hostKey?: string): string {
   if (!hostKey) return '';
@@ -381,6 +384,57 @@ function normalizeHostTokenKey(hostKey?: string): string {
   }
 }
 
+function normalizeRememberKey(hostKey?: string): string {
+  const scoped = normalizeHostTokenKey(hostKey);
+  if (!scoped) return '';
+  return `${STORAGE_KEY_REMEMBER_PREFIX}${scoped.slice(STORAGE_KEY_AUTH_TOKEN.length + 2)}`;
+}
+
+export function isDeviceRemembered(hostKey?: string): boolean {
+  const remKey = normalizeRememberKey(hostKey);
+  if (!remKey) return false;
+  if (typeof window === 'undefined') {
+    return inMemoryRememberFlags.has(remKey);
+  }
+  try {
+    return window.localStorage.getItem(remKey) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setRememberDevice(hostKey: string | undefined, remember: boolean): void {
+  const scopedKey = normalizeHostTokenKey(hostKey);
+  const remKey = normalizeRememberKey(hostKey);
+  if (!scopedKey || !remKey) return;
+  if (typeof window === 'undefined') {
+    if (remember) {
+      inMemoryRememberFlags.add(remKey);
+    } else {
+      inMemoryRememberFlags.delete(remKey);
+    }
+    return;
+  }
+  try {
+    if (remember) {
+      window.localStorage.setItem(remKey, '1');
+      const existing = window.sessionStorage.getItem(scopedKey);
+      if (existing && existing.trim()) {
+        window.localStorage.setItem(scopedKey, existing.trim());
+      }
+    } else {
+      window.localStorage.removeItem(remKey);
+      const persisted = window.localStorage.getItem(scopedKey);
+      if (persisted && !window.sessionStorage.getItem(scopedKey)) {
+        window.sessionStorage.setItem(scopedKey, persisted);
+      }
+      window.localStorage.removeItem(scopedKey);
+    }
+  } catch {
+    // Ignore storage failures in restricted contexts
+  }
+}
+
 export function getStoredAuthToken(hostKey?: string): string {
   const scopedKey = normalizeHostTokenKey(hostKey);
   if (!scopedKey) return '';
@@ -392,20 +446,34 @@ export function getStoredAuthToken(hostKey?: string): string {
     window.localStorage.removeItem(STORAGE_KEY_AUTH_TOKEN);
     window.localStorage.removeItem(LEGACY_STORAGE_KEY_AUTH_TOKEN);
     window.sessionStorage.removeItem(STORAGE_KEY_AUTH_TOKEN);
-    const hostToken = window.sessionStorage.getItem(scopedKey) || '';
-    return hostToken.trim();
+    const sessionToken = window.sessionStorage.getItem(scopedKey) || '';
+    if (sessionToken.trim()) return sessionToken.trim();
+    if (isDeviceRemembered(hostKey)) {
+      const persistedToken = window.localStorage.getItem(scopedKey) || '';
+      if (persistedToken.trim()) {
+        window.sessionStorage.setItem(scopedKey, persistedToken.trim());
+        return persistedToken.trim();
+      }
+    }
+    return '';
   } catch {
     return '';
   }
 }
 
-export function saveAuthToken(token: string, hostKey?: string) {
+export function saveAuthToken(token: string, hostKey?: string, persist?: boolean) {
   const scopedKey = normalizeHostTokenKey(hostKey);
+  const remKey = normalizeRememberKey(hostKey);
   if (!scopedKey) return;
   const clean = token.trim();
+  const shouldPersist = typeof persist === 'boolean' ? persist : isDeviceRemembered(hostKey);
   if (typeof window === 'undefined') {
     if (clean) inMemoryHostTokens.set(scopedKey, clean);
     else inMemoryHostTokens.delete(scopedKey);
+    if (typeof persist === 'boolean' && remKey) {
+      if (persist) inMemoryRememberFlags.add(remKey);
+      else inMemoryRememberFlags.delete(remKey);
+    }
     return;
   }
   try {
@@ -414,8 +482,18 @@ export function saveAuthToken(token: string, hostKey?: string) {
     window.sessionStorage.removeItem(STORAGE_KEY_AUTH_TOKEN);
     if (clean) {
       window.sessionStorage.setItem(scopedKey, clean);
+      if (remKey) {
+        if (shouldPersist) {
+          window.localStorage.setItem(remKey, '1');
+          window.localStorage.setItem(scopedKey, clean);
+        } else if (persist === false) {
+          window.localStorage.removeItem(remKey);
+          window.localStorage.removeItem(scopedKey);
+        }
+      }
     } else {
       window.sessionStorage.removeItem(scopedKey);
+      window.localStorage.removeItem(scopedKey);
     }
   } catch {
     // Ignore storage failures in restricted contexts

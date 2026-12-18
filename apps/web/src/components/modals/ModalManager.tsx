@@ -141,6 +141,10 @@ const ScreenModalLeaf: React.FC<{ payload: any; onClose: () => void }> = ({ payl
   }, [payloadHost, liveName, liveIp, livePort, liveOs, liveIsOnline]);
 
   const isConnected = useWorkerStore((s) => s.isConnected);
+  const isConnecting = useWorkerStore((s) => s.isConnecting);
+  const isReconnecting = useWorkerStore((s) => s.isReconnecting);
+  const reconnectAttempt = useWorkerStore((s) => s.reconnectAttempt);
+  const lastDisconnectMessage = useWorkerStore((s) => s.lastDisconnectMessage);
   const isCapturingScreen = useWorkerStore((s) => s.isCapturingScreen);
   const wsUrl = useWorkerStore((s) => s.wsUrl);
   const availableDisplays = useWorkerStore((s) => s.availableDisplays);
@@ -149,6 +153,14 @@ const ScreenModalLeaf: React.FC<{ payload: any; onClose: () => void }> = ({ payl
   const isVaultEncrypted = useWorkerStore((s) => s.isVaultEncrypted);
 
   const handleOpenConnection = useCallback(() => useUIStore.getState().openModal('wsConfig'), []);
+  const handleSendWol = useCallback((dev: HostDevice) => {
+    try {
+      const wolPayload = generateMagicPacket(dev.mac);
+      void useFleetStore.getState().sendWolPacket(wolPayload, dev.id, 'manual', dev.name);
+    } catch {
+      useUIStore.getState().openModal('wol', dev);
+    }
+  }, []);
   const handleRefreshFrame = useCallback(
     (dims?: { width: number; height: number }, silent?: boolean) => {
       if (deviceId) {
@@ -167,12 +179,19 @@ const ScreenModalLeaf: React.FC<{ payload: any; onClose: () => void }> = ({ payl
       device={liveScreenDevice}
       isCapturing={isCapturingScreen}
       isConnected={isConnected}
+      isConnecting={isConnecting}
+      isReconnecting={isReconnecting}
+      reconnectAttempt={reconnectAttempt}
+      lastDisconnectMessage={lastDisconnectMessage}
       wsUrl={wsUrl}
       availableDisplays={availableDisplays}
       activeDisplayIndex={activeDisplayIndex}
       lastHostClipboard={lastHostClipboard}
       isVaultEncrypted={isVaultEncrypted}
       onConnectWs={workerActions.connect}
+      onReconnectNow={workerActions.reconnectNow}
+      onRetryH264={workerActions.retryH264}
+      onSendWol={handleSendWol}
       onOpenConnection={handleOpenConnection}
       onRefreshFrame={handleRefreshFrame}
       onSendInputOpcode={workerActions.sendInputOpcode}
