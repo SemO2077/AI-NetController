@@ -177,9 +177,21 @@ abstract class CaptureSession {
   Future<BgraThumbnail?> grabThumbnailBgra({int timeoutMs = 200, int maxBytes = 8 * 1024 * 1024});
 
   void reconfigure(CaptureConfig config);
+
+  /// Async variant that runs reconfiguration on the capture worker thread when supported.
+  Future<void> reconfigureAsync(CaptureConfig config) async {
+    reconfigure(config);
+  }
+
   void setBitrate(int bitrateBps);
   void requestKeyframe();
   void destroy();
+
+  /// Awaits graceful drain & destruction of any underlying capture worker.
+  Future<void> destroyAsync() async {
+    destroy();
+  }
+
   bool get isDestroyed;
 }
 

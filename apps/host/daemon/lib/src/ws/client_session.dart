@@ -70,6 +70,10 @@ class ClientSession {
   bool needsKeyframe = true;
   bool explicitSyncRequested = false;
   int _outboundSeq = 0;
+  double lastRttMs = 0.0;
+  double lastDecodeMs = 0.0;
+  double lastRenderFps = 0.0;
+  String activeCodec = 'jpeg';
 
   final Set<String> heldMouseButtons = <String>{};
   Map<String, dynamic> helloCaps = <String, dynamic>{};
@@ -164,8 +168,12 @@ class ClientSession {
   Future<void> sendText(String text) {
     if (_closed) return Future<void>.value();
     if (_canFastPathTx) {
-      socket.add(text);
-      return Future<void>.value();
+      try {
+        socket.add(text);
+        return Future<void>.value();
+      } catch (e, st) {
+        return Future<void>.error(e, st);
+      }
     }
     return _enqueue(() {
       if (_closed) return 0;
@@ -182,8 +190,12 @@ class ClientSession {
   Future<void> sendRawBinary(Uint8List frame) {
     if (_closed) return Future<void>.value();
     if (_canFastPathTx) {
-      socket.add(frame);
-      return Future<void>.value();
+      try {
+        socket.add(frame);
+        return Future<void>.value();
+      } catch (e, st) {
+        return Future<void>.error(e, st);
+      }
     }
     return _enqueue(() {
       if (_closed) return 0;
@@ -241,7 +253,11 @@ class ClientSession {
     final int wireExtra = extraFlags & 0xFF;
 
     if (_canFastPathTx) {
-      return Future<int>.value(_writePacketNow(opcode, payloadBytes, seq, wireExtra));
+      try {
+        return Future<int>.value(_writePacketNow(opcode, payloadBytes, seq, wireExtra));
+      } catch (e, st) {
+        return Future<int>.error(e, st);
+      }
     }
     return _enqueue(() => _writePacketNow(opcode, payloadBytes, seq, wireExtra));
   }
@@ -294,9 +310,12 @@ class ClientSession {
       return hdrSeq;
     }
 
-    final Uint8List prefix = _dirtyPrefixScratch;
+    final int prefixLen = kFrameEnvelopeHeaderSize + midLen;
+    final Uint8List prefix = prefixLen == _dirtyPrefixScratch.length
+        ? _dirtyPrefixScratch
+        : Uint8List(prefixLen);
     envelope.writeHeaderTo(prefix, 0);
-    prefix.setRange(kFrameEnvelopeHeaderSize, prefix.length, midHeader!);
+    prefix.setRange(kFrameEnvelopeHeaderSize, prefixLen, midHeader!);
     if (v != null && v.isEstablished) {
       final Uint8List out = v.encryptWirePacketParts(
         BinaryOpcode.frame,
@@ -309,7 +328,7 @@ class ClientSession {
       return hdrSeq;
     }
 
-    final int payloadLen = prefix.length + mediaBytes.length;
+    final int payloadLen = prefixLen + mediaBytes.length;
     final Uint8List out = Uint8List(kHeaderSize + payloadLen);
     writeHeader(
       out,
@@ -318,8 +337,8 @@ class ClientSession {
       flags: wireExtra,
       seq: hdrSeq,
     );
-    out.setRange(kHeaderSize, kHeaderSize + prefix.length, prefix);
-    out.setRange(kHeaderSize + prefix.length, out.length, mediaBytes);
+    out.setRange(kHeaderSize, kHeaderSize + prefixLen, prefix);
+    out.setRange(kHeaderSize + prefixLen, out.length, mediaBytes);
     socket.add(out);
     return hdrSeq;
   }
@@ -335,12 +354,19 @@ class ClientSession {
     if (_closed) return Future<int>.value(0);
     final int wireExtra = (ProtocolFlags.frameMeta | extraFlags) & 0xFF;
     if (_canFastPathTx) {
-      return Future<int>.value(
-        _writeFramePartsNow(envelope, midHeader, mediaBytes, wireExtra),
-      );
+      try {
+        return Future<int>.value(
+          _writeFramePartsNow(envelope, midHeader, mediaBytes, wireExtra),
+        );
+      } catch (e, st) {
+        return Future<int>.error(e, st);
+      }
     }
+    // Isolate async queued frames from caller-owned scratch tile headers.
+    final Uint8List? ownedMid =
+        midHeader != null ? Uint8List.fromList(midHeader) : null;
     return _enqueue(
-      () => _writeFramePartsNow(envelope, midHeader, mediaBytes, wireExtra),
+      () => _writeFramePartsNow(envelope, ownedMid, mediaBytes, wireExtra),
     );
   }
 
@@ -371,15 +397,26 @@ class ClientSession {
   Map<String, dynamic> toClientJson({
     bool isTrusted = false,
     bool inputAllowed = true,
-  }) =>
-      <String, dynamic>{
-        'id': id,
-        'ip': remoteIp,
-        'device': deviceLabel.isNotEmpty ? deviceLabel : 'Peer ($remoteIp)',
-        'connectedAt': connectedAtMs,
-        'authenticated': authenticated,
-        'encrypted': isVaultEstablished,
-        'isTrusted': isTrusted,
-        'inputAllowed': inputAllowed,
-      };
+  }) {
+    final String label = deviceLabel.isNotEmpty ? deviceLabel : 'Peer ($remoteIp)';
+    return <String, dynamic>{
+      'id': id,
+      'sessionId': id,
+      'ip': remoteIp,
+      'device': label,
+      'name': label,
+      'connectedAt': connectedAtMs,
+      'authenticated': authenticated,
+      'encrypted': isVaultEstablished,
+      'aead': isVaultEstablished ? 'ChaCha20-Poly1305' : 'none',
+      'isTrusted': isTrusted,
+      'trusted': isTrusted,
+      'inputAllowed': inputAllowed,
+      'inputEnabled': inputAllowed,
+      'rttMs': lastRttMs,
+      'decodeMs': lastDecodeMs,
+      'renderFps': lastRenderFps,
+      'codec': activeCodec,
+    };
+  }
 }

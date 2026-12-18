@@ -121,6 +121,11 @@ class FakeCaptureSession implements CaptureSession {
   }
 
   @override
+  Future<void> reconfigureAsync(CaptureConfig next) async {
+    reconfigure(next);
+  }
+
+  @override
   void setBitrate(int bitrateBps) {
     config = CaptureConfig(
       monitorIndex: config.monitorIndex,
@@ -144,17 +149,25 @@ class FakeCaptureSession implements CaptureSession {
   void destroy() {
     _destroyed = true;
   }
+
+  @override
+  Future<void> destroyAsync() async {
+    destroy();
+  }
 }
 
 class FakeNativeApi implements NativeApi {
   FakeNativeApi({
     this.headlessFallback = false,
     this.simulateDpapi = false,
-    this.emitFakeFrames = true,
+    bool? emitFakeFrames,
+    String lastError = '',
     this.systemMetrics,
     Future<ExecResult> Function(ExecOptions options)? execHandler,
     List<MonitorInfo>? monitors,
-  })  : _execHandler = execHandler,
+  })  : emitFakeFrames = emitFakeFrames ?? !headlessFallback,
+        _lastError = lastError,
+        _execHandler = execHandler,
         _monitors = monitors ??
             const <MonitorInfo>[
               MonitorInfo(
@@ -174,6 +187,7 @@ class FakeNativeApi implements NativeApi {
   final bool headlessFallback;
   final bool simulateDpapi;
   final bool emitFakeFrames;
+  final String _lastError;
   SystemMetrics? systemMetrics;
   final Future<ExecResult> Function(ExecOptions options)? _execHandler;
   final List<MonitorInfo> _monitors;
@@ -208,7 +222,7 @@ class FakeNativeApi implements NativeApi {
   int get abiVersion => 0;
 
   @override
-  String get lastError => '';
+  String get lastError => _lastError;
 
   @override
   AeadBackend get aeadBackend => _aead;

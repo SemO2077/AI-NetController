@@ -136,6 +136,8 @@ jobs:
           $relDir = "public/releases/$tag"
           $exePath = "$relDir/AI_NetController_HostAgent_${tag}_win64.exe"
           $launcherPath = "$relDir/AI_NetController_Launcher_${tag}_win64.exe"
+          $dllPath = "$relDir/ainet_native.dll"
+          $zipPath = "$relDir/AI_NetController_HostAgent_${tag}_win64_portable.zip"
           if ($env:AI_CODESIGN_THUMBPRINT -or $env:AI_CODESIGN_PFX) {
             dart run packages/ainet_cli/bin/ainet.dart sign $exePath --timestamp-url "$env:AI_CODESIGN_TIMESTAMP_URL" --skip-defender
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -156,12 +158,21 @@ jobs:
           if (Test-Path $launcherPath) {
             Copy-Item $launcherPath "." -Force
           }
+          if (Test-Path $dllPath) {
+            Copy-Item $dllPath "." -Force
+          }
+          if (Test-Path $zipPath) {
+            Copy-Item $zipPath "." -Force
+          }
 
       - name: Upload Windows Host Daemon artifacts
         uses: actions/upload-artifact@v7
         with:
           name: windows-agent-release
-          path: AI_NetController_*_win64.exe
+          path: |
+            AI_NetController_*_win64.exe
+            AI_NetController_*_win64_portable.zip
+            ainet_native.dll
           if-no-files-found: error
 
   build-android-apk:
@@ -349,7 +360,7 @@ jobs:
           set -euo pipefail
           REL_DIR="public/releases/${RELEASE_TAG}"
           mkdir -p "$REL_DIR"
-          find "$DOWNLOAD_DIR" -type f \( -name "*.exe" -o -name "*.zip" -o -name "*.apk" \) -exec cp -f {} "$REL_DIR/" \;
+          find "$DOWNLOAD_DIR" -type f \( -name "*.exe" -o -name "*.zip" -o -name "*.apk" -o -name "*.dll" \) -exec cp -f {} "$REL_DIR/" \;
           REQ_SIG=""
           if [ -n "${AI_MANIFEST_ED25519_KEY_B64:-}" ]; then
             REQ_SIG="--require-signature"

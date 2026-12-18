@@ -492,18 +492,46 @@ Future<void> buildHostNative({
       );
     }
     stdoutSink.writeln('[OK] Built native target $targetName ($config).');
+    if (Platform.isWindows && targetName == 'ainet_native') {
+      final File builtDll = File(p.join(buildDir.path, 'ainet_native.dll'));
+      final File builtDllAlt =
+          File(p.join(buildDir.path, config, 'ainet_native.dll'));
+      final File? srcDll = builtDll.existsSync()
+          ? builtDll
+          : (builtDllAlt.existsSync() ? builtDllAlt : null);
+      if (srcDll != null) {
+        final Directory daemonBuildDir = Directory(
+          p.join(repoRoot.path, 'apps', 'host', 'daemon', 'build'),
+        )..createSync(recursive: true);
+        final File daemonDll = File(p.join(daemonBuildDir.path, 'ainet_native.dll'));
+        srcDll.copySync(daemonDll.path);
+        stdoutSink.writeln('[OK] Staged ainet_native.dll alongside host daemon: ${daemonDll.path}');
+        if (relTag != null && relTag.trim().isNotEmpty) {
+          final Directory relDir = resolveReleaseDir(repoRoot, relTag);
+          relDir.createSync(recursive: true);
+          final File relDll = File(p.join(relDir.path, 'ainet_native.dll'));
+          srcDll.copySync(relDll.path);
+          stdoutSink.writeln('[OK] Staged ainet_native.dll to release dir: ${relDll.path}');
+        }
+      }
+    }
     if (Platform.isWindows &&
         relTag != null &&
         relTag.trim().isNotEmpty &&
         targetName == 'launcher_shim') {
       final File shimExe = File(p.join(buildDir.path, 'AI_NetController.exe'));
-      if (shimExe.existsSync()) {
+      final File shimExeAlt =
+          File(p.join(buildDir.path, config, 'AI_NetController.exe'));
+      final File? srcShim = shimExe.existsSync()
+          ? shimExe
+          : (shimExeAlt.existsSync() ? shimExeAlt : null);
+      if (srcShim != null) {
         final Directory relDir = resolveReleaseDir(repoRoot, relTag);
         relDir.createSync(recursive: true);
         final File staged = File(
           p.join(relDir.path, 'AI_NetController_Launcher_${relTag}_win64.exe'),
         );
-        shimExe.copySync(staged.path);
+        srcShim.copySync(staged.path);
         stdoutSink.writeln('[OK] Staged Launcher Shim executable: ${staged.path}');
       }
     }
@@ -564,7 +592,7 @@ Future<void> buildHostDaemon({
     );
   }
 
-  // Stage into public/releases/<tag>/ if on Windows
+  // Stage into public/releases/<tag>/ if on Windows, and copy ainet_native.dll alongside outExe.
   if (Platform.isWindows && outExe.existsSync()) {
     final Directory relDir = resolveReleaseDir(repoRoot, relTag);
     relDir.createSync(recursive: true);
@@ -573,6 +601,21 @@ Future<void> buildHostDaemon({
     );
     outExe.copySync(staged.path);
     stdoutSink.writeln('[OK] Staged Host Daemon executable: ${staged.path}');
+
+    for (final String dllCand in <String>[
+      p.join(repoRoot.path, 'native', 'win', 'ainet_native', 'build', 'ainet_native.dll'),
+      p.join(repoRoot.path, 'native', 'win', 'ainet_native', 'build', 'Release', 'ainet_native.dll'),
+    ]) {
+      final File f = File(dllCand);
+      if (f.existsSync()) {
+        final File daemonDll = File(p.join(outDir.path, 'ainet_native.dll'));
+        f.copySync(daemonDll.path);
+        final File relDll = File(p.join(relDir.path, 'ainet_native.dll'));
+        f.copySync(relDll.path);
+        stdoutSink.writeln('[OK] Staged ainet_native.dll alongside ${daemonDll.path} and ${relDll.path}');
+        break;
+      }
+    }
   } else {
     stdoutSink.writeln('[OK] Built Host Daemon executable: ${outExe.path}');
   }
@@ -604,6 +647,9 @@ Future<void> buildDesktopUi({
     );
   }
 
+  final bool useShell =
+      Platform.isWindows && flutterBin.toLowerCase().endsWith('.bat');
+
   final List<String> args = <String>[
     'build',
     'windows',
@@ -612,6 +658,7 @@ Future<void> buildDesktopUi({
 
   stdoutSink.writeln('[*] Building Flutter Desktop UI (${debugMode ? 'debug' : 'release'})...');
   if (dryRun) {
+    stdoutSink.writeln('[DRY-RUN] $flutterBin pub get (cwd=${uiDir.path})');
     stdoutSink.writeln('[DRY-RUN] $flutterBin ${args.join(' ')} (cwd=${uiDir.path})');
     return;
   }
@@ -621,7 +668,19 @@ Future<void> buildDesktopUi({
       flutterBin,
       <String>['clean'],
       workingDirectory: uiDir.path,
-      runInShell: Platform.isWindows && flutterBin.toLowerCase().endsWith('.bat'),
+      runInShell: useShell,
+    );
+  }
+
+  final ProcessResult pubGet = await runner(
+    flutterBin,
+    <String>['pub', 'get'],
+    workingDirectory: uiDir.path,
+    runInShell: useShell,
+  );
+  if (pubGet.exitCode != 0) {
+    throw StateError(
+      'flutter pub get failed for Desktop UI (exit ${pubGet.exitCode}):\n${pubGet.stdout}\n${pubGet.stderr}',
     );
   }
 
@@ -629,14 +688,174 @@ Future<void> buildDesktopUi({
     flutterBin,
     args,
     workingDirectory: uiDir.path,
-    runInShell: Platform.isWindows && flutterBin.toLowerCase().endsWith('.bat'),
+    runInShell: useShell,
   );
   if (res.exitCode != 0) {
     throw StateError(
       'flutter build windows failed (exit ${res.exitCode}):\n${res.stdout}\n${res.stderr}',
     );
   }
+
+  final String cfgDir = debugMode ? 'Debug' : 'Release';
+  final Directory runnerDir = Directory(
+    p.join(uiDir.path, 'build', 'windows', 'x64', 'runner', cfgDir),
+  );
+  if (runnerDir.existsSync()) {
+    final Directory daemonBuildDir = Directory(
+      p.join(repoRoot.path, 'apps', 'host', 'daemon', 'build'),
+    )..createSync(recursive: true);
+    _copyDirectoryContents(runnerDir, daemonBuildDir);
+    stdoutSink.writeln('[OK] Staged Desktop UI runtime bundle into ${daemonBuildDir.path}');
+  }
   stdoutSink.writeln('[OK] Built Flutter Desktop UI.');
+}
+
+void _copyDirectoryContents(Directory src, Directory dst) {
+  dst.createSync(recursive: true);
+  for (final FileSystemEntity entity in src.listSync()) {
+    final String name = p.basename(entity.path);
+    if (entity is File) {
+      entity.copySync(p.join(dst.path, name));
+    } else if (entity is Directory) {
+      _copyDirectoryContents(entity, Directory(p.join(dst.path, name)));
+    }
+  }
+}
+
+/// Assembles `public/releases/<tag>/AI_NetController_HostAgent_<tag>_win64_portable.zip`
+/// containing `ainet_host.exe`, `ainet_native.dll`, `ainet_host_ui.exe` (+ runtime DLLs/`data/`),
+/// `AI_NetController.exe`, `web/`, and `PATCH_NOTES.md`.
+Future<File?> assemblePortableZip({
+  required Directory repoRoot,
+  required String relTag,
+  bool debugMode = false,
+  bool dryRun = false,
+  BuildProcessRunner runner = defaultBuildProcessRunner,
+  StringSink? out,
+}) async {
+  final StringSink stdoutSink = out ?? stdout;
+  final Directory relDir = resolveReleaseDir(repoRoot, relTag);
+  final File zipFile = File(
+    p.join(relDir.path, 'AI_NetController_HostAgent_${relTag}_win64_portable.zip'),
+  );
+  if (dryRun) {
+    stdoutSink.writeln('[DRY-RUN] Assemble portable ZIP: ${zipFile.path}');
+    return zipFile;
+  }
+
+  final String cfgDir = debugMode ? 'Debug' : 'Release';
+  final Directory stageDir =
+      Directory.systemTemp.createTempSync('ainet_portable_stage_');
+  try {
+    final List<String> missing = <String>[];
+
+    // 1. ainet_host.exe
+    final File? hostExe = _firstExisting(<String>[
+      p.join(repoRoot.path, 'apps', 'host', 'daemon', 'build', 'ainet_host.exe'),
+      p.join(relDir.path, 'AI_NetController_HostAgent_${relTag}_win64.exe'),
+    ]);
+    if (hostExe != null) {
+      hostExe.copySync(p.join(stageDir.path, 'ainet_host.exe'));
+    } else {
+      missing.add('ainet_host.exe');
+    }
+
+    // 2. ainet_native.dll
+    final File? nativeDll = _firstExisting(<String>[
+      p.join(repoRoot.path, 'native', 'win', 'ainet_native', 'build', 'ainet_native.dll'),
+      p.join(repoRoot.path, 'native', 'win', 'ainet_native', 'build', cfgDir, 'ainet_native.dll'),
+      p.join(repoRoot.path, 'apps', 'host', 'daemon', 'build', 'ainet_native.dll'),
+      p.join(relDir.path, 'ainet_native.dll'),
+    ]);
+    if (nativeDll != null) {
+      nativeDll.copySync(p.join(stageDir.path, 'ainet_native.dll'));
+    } else {
+      missing.add('ainet_native.dll');
+    }
+
+    // 3. AI_NetController.exe (launcher shim)
+    final File? shimExe = _firstExisting(<String>[
+      p.join(repoRoot.path, 'native', 'win', 'launcher_shim', 'build', 'AI_NetController.exe'),
+      p.join(repoRoot.path, 'native', 'win', 'launcher_shim', 'build', cfgDir, 'AI_NetController.exe'),
+      p.join(relDir.path, 'AI_NetController_Launcher_${relTag}_win64.exe'),
+    ]);
+    if (shimExe != null) {
+      shimExe.copySync(p.join(stageDir.path, 'AI_NetController.exe'));
+    }
+
+    // 4. ainet_host_ui.exe (+ Flutter runtime DLLs and data/)
+    final Directory uiRunnerDir = Directory(
+      p.join(repoRoot.path, 'apps', 'host', 'desktop_ui', 'build', 'windows', 'x64', 'runner', cfgDir),
+    );
+    if (uiRunnerDir.existsSync() &&
+        File(p.join(uiRunnerDir.path, 'ainet_host_ui.exe')).existsSync()) {
+      _copyDirectoryContents(uiRunnerDir, stageDir);
+    } else {
+      final File fallbackUi = File(
+        p.join(repoRoot.path, 'apps', 'host', 'daemon', 'build', 'ainet_host_ui.exe'),
+      );
+      if (fallbackUi.existsSync()) {
+        fallbackUi.copySync(p.join(stageDir.path, 'ainet_host_ui.exe'));
+      }
+    }
+
+    // 5. web/ (built SPA)
+    final Directory webDist = Directory(p.join(repoRoot.path, 'apps', 'web', 'dist'));
+    if (webDist.existsSync()) {
+      _copyDirectoryContents(webDist, Directory(p.join(stageDir.path, 'web')));
+    }
+
+    // 6. PATCH_NOTES.md
+    final File patchNotes = File(p.join(repoRoot.path, 'PATCH_NOTES.md'));
+    if (patchNotes.existsSync()) {
+      patchNotes.copySync(p.join(stageDir.path, 'PATCH_NOTES.md'));
+    }
+
+    if (missing.isNotEmpty) {
+      stdoutSink.writeln(
+        '[WARN] Skipping portable ZIP assembly (missing required: ${missing.join(', ')})',
+      );
+      return null;
+    }
+
+    relDir.createSync(recursive: true);
+    if (zipFile.existsSync()) zipFile.deleteSync();
+
+    final ProcessResult res = Platform.isWindows
+        ? await runner(
+            'powershell.exe',
+            <String>[
+              '-NoProfile',
+              '-Command',
+              "Compress-Archive -Path '${stageDir.path.replaceAll("'", "''")}\\*' -DestinationPath '${zipFile.path.replaceAll("'", "''")}' -Force",
+            ],
+            workingDirectory: stageDir.path,
+          )
+        : await runner(
+            'zip',
+            <String>['-r', '-q', zipFile.path, '.'],
+            workingDirectory: stageDir.path,
+          );
+    if (res.exitCode != 0) {
+      throw StateError(
+        'Portable ZIP assembly failed (exit ${res.exitCode}):\n${res.stdout}\n${res.stderr}',
+      );
+    }
+    stdoutSink.writeln('[OK] Assembled portable ZIP: ${zipFile.path}');
+    return zipFile;
+  } finally {
+    try {
+      stageDir.deleteSync(recursive: true);
+    } catch (_) {}
+  }
+}
+
+File? _firstExisting(List<String> candidates) {
+  for (final String c in candidates) {
+    final File f = File(c);
+    if (f.existsSync()) return f;
+  }
+  return null;
 }
 
 /// Builds Native Flutter Android APKs (`apps/mobile`), mirroring `scripts/build_android_app.py`.
@@ -1114,6 +1333,16 @@ class BuildCommand extends Command<int> {
       if (doWeb) {
         await buildWebBundle(
           repoRoot: repoRoot,
+          dryRun: dryRun,
+          runner: processRunner,
+          out: stdoutSink,
+        );
+      }
+      if (Platform.isWindows && (all || doHost)) {
+        await assemblePortableZip(
+          repoRoot: repoRoot,
+          relTag: relTag,
+          debugMode: debug,
           dryRun: dryRun,
           runner: processRunner,
           out: stdoutSink,

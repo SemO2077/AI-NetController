@@ -159,15 +159,41 @@ VersionMeta parseVersionManifest(Directory repoRoot) {
   );
 }
 
-({String content, String eol}) _renderPubspecYaml(File path, VersionMeta meta) {
+({String content, String eol}) _renderPubspecYaml(
+  File path,
+  VersionMeta meta, {
+  bool includeBuildNumber = true,
+}) {
   final ({String text, String eol}) read = readWithEol(path);
-  final String targetLine =
-      'version: ${meta.semver}+${meta.androidVersionCode}';
+  final String targetLine = includeBuildNumber
+      ? 'version: ${meta.semver}+${meta.androidVersionCode}'
+      : 'version: ${meta.semver}';
   final RegExp re = RegExp(r'^version:\s*.*$', multiLine: true);
   if (!re.hasMatch(read.text)) {
     throw FormatException('Could not locate `version:` line in ${path.path}');
   }
   final String updated = read.text.replaceFirst(re, targetLine);
+  return (content: updated, eol: read.eol);
+}
+
+({String content, String eol}) _renderCmakeVersion(
+  File path,
+  VersionMeta meta,
+) {
+  final ({String text, String eol}) read = readWithEol(path);
+  final RegExp re = RegExp(
+    r'(project\([A-Za-z0-9_]+\s+VERSION\s+)[^\s)]+',
+    multiLine: true,
+  );
+  if (!re.hasMatch(read.text)) {
+    throw FormatException(
+      'Could not locate `project(... VERSION ...)` in ${path.path}',
+    );
+  }
+  final String updated = read.text.replaceFirstMapped(
+    re,
+    (Match m) => '${m.group(1)}${meta.semver}',
+  );
   return (content: updated, eol: read.eol);
 }
 
@@ -229,7 +255,7 @@ VersionMeta parseVersionManifest(Directory repoRoot) {
   return (content: content, eol: '\n');
 }
 
-/// Synchronizes (or checks) all 5 versioned files from `VERSION.json`.
+/// Synchronizes (or checks) all versioned repository files from `VERSION.json`.
 SyncVersionResult syncAllVersions(
   Directory repoRoot, {
   bool checkOnly = false,
@@ -270,6 +296,57 @@ SyncVersionResult syncAllVersions(
           path: f(<String>['apps', 'mobile', 'lib', 'constants', 'version.dart']),
           rendered: _renderMobileVersionDart(meta),
         ),
+        if (f(<String>['apps', 'host', 'daemon', 'pubspec.yaml']).existsSync())
+          (
+            path: f(<String>['apps', 'host', 'daemon', 'pubspec.yaml']),
+            rendered: _renderPubspecYaml(
+              f(<String>['apps', 'host', 'daemon', 'pubspec.yaml']),
+              meta,
+              includeBuildNumber: false,
+            ),
+          ),
+        if (f(<String>['apps', 'host', 'desktop_ui', 'pubspec.yaml']).existsSync())
+          (
+            path: f(<String>['apps', 'host', 'desktop_ui', 'pubspec.yaml']),
+            rendered: _renderPubspecYaml(
+              f(<String>['apps', 'host', 'desktop_ui', 'pubspec.yaml']),
+              meta,
+            ),
+          ),
+        if (f(<String>['packages', 'ainet_core', 'pubspec.yaml']).existsSync())
+          (
+            path: f(<String>['packages', 'ainet_core', 'pubspec.yaml']),
+            rendered: _renderPubspecYaml(
+              f(<String>['packages', 'ainet_core', 'pubspec.yaml']),
+              meta,
+              includeBuildNumber: false,
+            ),
+          ),
+        if (f(<String>['packages', 'ainet_cli', 'pubspec.yaml']).existsSync())
+          (
+            path: f(<String>['packages', 'ainet_cli', 'pubspec.yaml']),
+            rendered: _renderPubspecYaml(
+              f(<String>['packages', 'ainet_cli', 'pubspec.yaml']),
+              meta,
+              includeBuildNumber: false,
+            ),
+          ),
+        if (f(<String>['native', 'win', 'ainet_native', 'CMakeLists.txt']).existsSync())
+          (
+            path: f(<String>['native', 'win', 'ainet_native', 'CMakeLists.txt']),
+            rendered: _renderCmakeVersion(
+              f(<String>['native', 'win', 'ainet_native', 'CMakeLists.txt']),
+              meta,
+            ),
+          ),
+        if (f(<String>['native', 'win', 'launcher_shim', 'CMakeLists.txt']).existsSync())
+          (
+            path: f(<String>['native', 'win', 'launcher_shim', 'CMakeLists.txt']),
+            rendered: _renderCmakeVersion(
+              f(<String>['native', 'win', 'launcher_shim', 'CMakeLists.txt']),
+              meta,
+            ),
+          ),
       ];
 
   final List<String> changedOrDrifted = <String>[];

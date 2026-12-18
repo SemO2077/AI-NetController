@@ -22,7 +22,7 @@
     "start": "dart run apps/host/daemon/bin/ainet_host.dart",
     "ainet": "dart run packages/ainet_cli/bin/ainet.dart --",
     "build": "vite build --config apps/web/vite.config.ts apps/web",
-    "build:exe": "npm run ainet -- build --exe",
+    "build:exe": "npm run ainet -- build --host-native --host --desktop-ui --web",
     "build:apk": "npm run ainet -- build --apk",
     "build:releases": "npm run ainet -- build --all",
     "launch:test": "npm run ainet -- test",
@@ -30,7 +30,7 @@
     "preview": "vite preview --config apps/web/vite.config.ts apps/web",
     "clean": "node -e \"require('node:fs').rmSync('apps/web/dist', { recursive: true, force: true })\"",
     "lint": "tsc --noEmit -p apps/web/tsconfig.json",
-    "test": "tsx apps/web/src/tests/verifyPillars.ts && tsx apps/web/src/tests/stressTest.ts && tsx apps/web/src/tests/verifyCryptoAndSecurity.ts && tsx apps/web/src/tests/verifyAiCompanion.ts && tsx apps/web/src/tests/verifyStreamingPipeline.ts"
+    "test": "tsx apps/web/src/tests/verifyPillars.ts && tsx apps/web/src/tests/stressTest.ts && tsx apps/web/src/tests/verifyCryptoAndSecurity.ts && tsx apps/web/src/tests/verifyAiCompanion.ts && tsx apps/web/src/tests/verifyStreamingPipeline.ts && tsx apps/web/src/tests/verifyNetworkWorkerStateMachine.ts"
   },
   "dependencies": {
     "lucide-react": "^1.73.0",

@@ -78,7 +78,7 @@ class HostInspector {
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
     if (!forceRefresh &&
         _cachedAdapters != null &&
-        (nowMs - _cachedAdaptersAtMs) < 10000) {
+        (nowMs - _cachedAdaptersAtMs) < 15000) {
       return _cachedAdapters!;
     }
     final List<AdapterSnapshot> out = <AdapterSnapshot>[];

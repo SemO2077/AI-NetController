@@ -13,6 +13,7 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:ainet_core/crypto.dart' show AeadBackend, ChaCha20Poly1305;
@@ -27,6 +28,9 @@ const int _kCmdEncode = 1;
 const int _kCmdDirtyJpeg = 2;
 const int _kCmdThumb = 3;
 const int _kCmdStop = 4;
+const int _kCmdReconfigure = 5;
+const int _kCmdSetBitrate = 6;
+const int _kCmdRequestKeyframe = 7;
 
 class FfiCaptureSession implements CaptureSession {
   FfiCaptureSession(this._api, this._dllPath, this._handle);
@@ -37,6 +41,8 @@ class FfiCaptureSession implements CaptureSession {
   bool _destroyed = false;
   int _inFlight = 0;
   bool _destroyPending = false;
+  bool _stopSent = false;
+  Completer<void>? _destroyCompleter;
 
   ReceivePort? _replyPort;
   ReceivePort? _errorPort;
@@ -47,18 +53,41 @@ class FfiCaptureSession implements CaptureSession {
   int _nextReqId = 1;
   final Map<int, Completer<Object?>> _pending = <int, Completer<Object?>>{};
   bool _workerStopped = false;
+  bool _workerCrashed = false;
+  String? _lastWorkerError;
 
   @override
-  bool get isDestroyed => _destroyed;
+  bool get isDestroyed => _destroyed || _workerCrashed;
+
+  bool get isWorkerCrashed => _workerCrashed;
+  String? get lastWorkerError => _lastWorkerError;
 
   void _checkAlive() {
     if (_destroyed || _handle == nullptr) {
       throw NativeException(NativeStatus.invalidArg, 'CaptureSession is destroyed');
     }
+    if (_workerCrashed) {
+      throw NativeException(
+        NativeStatus.internal,
+        _lastWorkerError ?? 'Capture worker isolate crashed',
+      );
+    }
+  }
+
+  void _completeDestroyWaiters() {
+    final Completer<void>? dc = _destroyCompleter;
+    if (dc != null && !dc.isCompleted) {
+      dc.complete();
+    }
   }
 
   void _failWorkerAndCleanup(Object error) {
+    final bool wasIntentional = _stopSent || _destroyPending || _destroyed;
     _workerStopped = true;
+    if (!wasIntentional) {
+      _workerCrashed = true;
+      _lastWorkerError = error.toString();
+    }
     _workerPort = null;
     _workerFuture = null;
     _replyPort?.close();
@@ -82,13 +111,21 @@ class FfiCaptureSession implements CaptureSession {
         }
       }
     }
-    _finalizeDestroyIfReady();
+    _finalizeDestroyIfReady(workerGone: true);
   }
 
   Future<SendPort> _ensureWorker() {
     if (_destroyed) {
       return Future<SendPort>.error(
         NativeException(NativeStatus.invalidArg, 'CaptureSession is destroyed'),
+      );
+    }
+    if (_workerCrashed) {
+      return Future<SendPort>.error(
+        NativeException(
+          NativeStatus.internal,
+          _lastWorkerError ?? 'Capture worker isolate crashed',
+        ),
       );
     }
     if (_workerPort != null) return Future<SendPort>.value(_workerPort!);
@@ -113,6 +150,8 @@ class FfiCaptureSession implements CaptureSession {
       if (msg is (int, Object?)) {
         final (int id, Object? payload) = msg;
         if (id == -1) {
+          // Worker has already invoked captureDestroy(session) on its MTA thread.
+          _handle = nullptr;
           _workerStopped = true;
           _replyPort?.close();
           _replyPort = null;
@@ -122,7 +161,7 @@ class FfiCaptureSession implements CaptureSession {
           _exitPort = null;
           _workerPort = null;
           _workerFuture = null;
-          _finalizeDestroyIfReady();
+          _completeDestroyWaiters();
           return;
         }
         final Completer<Object?>? c = _pending.remove(id);
@@ -160,18 +199,30 @@ class FfiCaptureSession implements CaptureSession {
     return _workerFuture!;
   }
 
-  void _finalizeDestroyIfReady() {
-    if (!_destroyPending || _inFlight != 0 || _handle == nullptr) return;
-    if (_workerPort != null && !_workerStopped) {
-      _workerPort!.send((_kCmdStop, -1));
+  void _finalizeDestroyIfReady({bool workerGone = false}) {
+    if (!_destroyPending) return;
+    if (_handle == nullptr) {
+      _completeDestroyWaiters();
       return;
     }
-    if (_workerFuture != null && _workerPort == null && !_workerStopped) {
+    if (_inFlight != 0 && !workerGone) return;
+    if (!workerGone && _workerPort != null && !_workerStopped) {
+      if (!_stopSent) {
+        _stopSent = true;
+        _workerPort!.send((_kCmdStop, -1));
+      }
       return;
     }
+    if (!workerGone && _workerFuture != null && _workerPort == null && !_workerStopped) {
+      return;
+    }
+    // Worker never started or exited unexpectedly; destroy handle directly.
     final Pointer<AinetCaptureSession> ptr = _handle;
     _handle = nullptr;
-    _api._bindings.captureDestroy(ptr);
+    try {
+      _api._bindings.captureDestroy(ptr);
+    } catch (_) {}
+    _completeDestroyWaiters();
   }
 
   @override
@@ -365,34 +416,75 @@ class FfiCaptureSession implements CaptureSession {
   @override
   void reconfigure(CaptureConfig config) {
     _checkAlive();
-    final Pointer<AinetCaptureConfig> cfg = calloc<AinetCaptureConfig>();
+    unawaited(reconfigureAsync(config).catchError((Object e) {
+      _lastWorkerError = e.toString();
+    }));
+  }
+
+  @override
+  Future<void> reconfigureAsync(CaptureConfig config) async {
+    _checkAlive();
+    _inFlight++;
     try {
-      _fillCaptureConfig(cfg.ref, config);
-      final int st = _api._bindings.captureReconfigure(_handle, cfg);
-      if (st != NativeStatus.ok) {
-        throw NativeException(st, _api.lastError);
+      final SendPort worker = await _ensureWorker();
+      if (_destroyed) return;
+      final int id = _nextReqId++;
+      final Completer<Object?> c = Completer<Object?>();
+      _pending[id] = c;
+      worker.send((
+        _kCmdReconfigure,
+        id,
+        config.monitorIndex,
+        config.targetWidth,
+        config.targetHeight,
+        config.fps,
+        config.bitrateBps,
+        config.gopSize,
+        config.codec,
+        config.preferHardware,
+        config.compositeCursor,
+      ));
+      final ({int status, String error}) res =
+          await c.future as ({int status, String error});
+      if (res.status != NativeStatus.ok) {
+        throw NativeException(res.status, res.error);
       }
     } finally {
-      calloc.free(cfg);
+      _inFlight--;
+      _finalizeDestroyIfReady();
     }
   }
 
   @override
   void setBitrate(int bitrateBps) {
     _checkAlive();
-    final int st = _api._bindings.captureSetBitrate(_handle, bitrateBps);
-    if (st != NativeStatus.ok) {
-      throw NativeException(st, _api.lastError);
+    final SendPort? wp = _workerPort;
+    if (wp != null && !_workerStopped) {
+      wp.send((_kCmdSetBitrate, 0, bitrateBps));
+      return;
     }
+    unawaited(_ensureWorker().then(
+      (SendPort worker) {
+        if (!_destroyed) worker.send((_kCmdSetBitrate, 0, bitrateBps));
+      },
+      onError: (_) {},
+    ));
   }
 
   @override
   void requestKeyframe() {
     _checkAlive();
-    final int st = _api._bindings.captureRequestKeyframe(_handle);
-    if (st != NativeStatus.ok) {
-      throw NativeException(st, _api.lastError);
+    final SendPort? wp = _workerPort;
+    if (wp != null && !_workerStopped) {
+      wp.send((_kCmdRequestKeyframe, 0));
+      return;
     }
+    unawaited(_ensureWorker().then(
+      (SendPort worker) {
+        if (!_destroyed) worker.send((_kCmdRequestKeyframe, 0));
+      },
+      onError: (_) {},
+    ));
   }
 
   @override
@@ -400,12 +492,24 @@ class FfiCaptureSession implements CaptureSession {
     if (_destroyed) return;
     _destroyed = true;
     _destroyPending = true;
+    _destroyCompleter ??= Completer<void>();
     _api._sessions.remove(this);
     if (_workerFuture != null && _workerPort == null) {
-      _workerFuture!.then((_) => _finalizeDestroyIfReady(), onError: (_) {});
+      _workerFuture!.then((_) => _finalizeDestroyIfReady(), onError: (_) {
+        _finalizeDestroyIfReady(workerGone: true);
+      });
       return;
     }
     _finalizeDestroyIfReady();
+  }
+
+  @override
+  Future<void> destroyAsync() async {
+    destroy();
+    final Completer<void>? dc = _destroyCompleter;
+    if (dc != null && !dc.isCompleted) {
+      await dc.future.timeout(const Duration(seconds: 3), onTimeout: () {});
+    }
   }
 }
 
@@ -426,7 +530,7 @@ String _readLastError(AinetNativeBindings bindings) {
   try {
     final int len = bindings.getLastError(buf, 512);
     if (len <= 0) return '';
-    return buf.toDartString(length: len);
+    return buf.toDartString(length: math.min(len, 511));
   } finally {
     calloc.free(buf);
   }
@@ -464,6 +568,9 @@ void _captureWorkerEntry((SendPort, String, int) init) {
 
   cmdPort.listen((Object? raw) {
     if (raw is (int, int) && raw.$1 == _kCmdStop) {
+      try {
+        bindings.captureDestroy(session);
+      } catch (_) {}
       calloc.free(encBuf);
       calloc.free(encInfo);
       if (jpegBuf != nullptr) calloc.free(jpegBuf);
@@ -475,6 +582,56 @@ void _captureWorkerEntry((SendPort, String, int) init) {
       if (outStride != nullptr) calloc.free(outStride);
       cmdPort.close();
       mainPort.send((-1, null));
+      return;
+    }
+
+    if (raw is (int, int, int, int, int, int, int, int, int, bool, bool) &&
+        raw.$1 == _kCmdReconfigure) {
+      final (
+        _,
+        int reqId,
+        int monitorIndex,
+        int targetWidth,
+        int targetHeight,
+        int fps,
+        int bitrateBps,
+        int gopSize,
+        int codec,
+        bool preferHardware,
+        bool compositeCursor,
+      ) = raw;
+      final Pointer<AinetCaptureConfig> cfg = calloc<AinetCaptureConfig>();
+      try {
+        cfg.ref.monitorIndex = monitorIndex;
+        cfg.ref.targetWidth = targetWidth;
+        cfg.ref.targetHeight = targetHeight;
+        cfg.ref.fps = fps;
+        cfg.ref.bitrateBps = bitrateBps;
+        cfg.ref.gopSize = gopSize;
+        cfg.ref.codec = codec;
+        cfg.ref.preferHardware = preferHardware ? 1 : 0;
+        cfg.ref.compositeCursor = compositeCursor ? 1 : 0;
+        final int st = bindings.captureReconfigure(session, cfg);
+        mainPort.send((
+          reqId,
+          (
+            status: st,
+            error: st == NativeStatus.ok ? '' : _readLastError(bindings),
+          ),
+        ));
+      } finally {
+        calloc.free(cfg);
+      }
+      return;
+    }
+
+    if (raw is (int, int, int) && raw.$1 == _kCmdSetBitrate) {
+      bindings.captureSetBitrate(session, raw.$3);
+      return;
+    }
+
+    if (raw is (int, int) && raw.$1 == _kCmdRequestKeyframe) {
+      bindings.captureRequestKeyframe(session);
       return;
     }
 
@@ -781,50 +938,107 @@ class FfiNativeApi implements NativeApi {
   Pointer<Uint8>? _clipScratchBuf;
   int _clipScratchCap = 0;
 
-  /// Attempts to load `ainet_native.dll` from [explicitPath] or standard search locations.
-  /// Returns `null` if unavailable (non-Windows, DLL absent, or ABI mismatch).
-  static FfiNativeApi? tryLoad({String? explicitPath}) {
-    if (!Platform.isWindows) return null;
+  /// Exact error from the most recent failed [tryLoad] call (empty if loaded).
+  static String lastLoadError = '';
 
-    final List<String> candidates = <String>[];
+  /// Candidate DLL paths attempted during the most recent [tryLoad] call.
+  static List<String> lastLoadAttemptedPaths = const <String>[];
+
+  static void _addRepoDllCandidates(List<String> out, String baseDir) {
+    String cur = p.normalize(baseDir);
+    for (int depth = 0; depth <= 4; depth++) {
+      out.add(p.normalize(p.join(
+        cur,
+        'native',
+        'win',
+        'ainet_native',
+        'build',
+        'Release',
+        'ainet_native.dll',
+      )));
+      out.add(p.normalize(p.join(
+        cur,
+        'native',
+        'win',
+        'ainet_native',
+        'build',
+        'ainet_native.dll',
+      )));
+      final String parent = p.dirname(cur);
+      if (parent == cur) break;
+      cur = parent;
+    }
+  }
+
+  /// Attempts to load `ainet_native.dll` from [explicitPath] or standard search locations.
+  /// Returns `null` if unavailable (non-Windows, DLL absent, or ABI mismatch) and
+  /// records diagnostics in [lastLoadError] and [lastLoadAttemptedPaths].
+  static FfiNativeApi? tryLoad({String? explicitPath}) {
+    if (!Platform.isWindows) {
+      lastLoadError = 'Native DLL is Windows-only (os=${Platform.operatingSystem}).';
+      lastLoadAttemptedPaths = const <String>[];
+      return null;
+    }
+
+    final List<String> rawCandidates = <String>[];
     if (explicitPath != null && explicitPath.trim().isNotEmpty) {
-      candidates.add(explicitPath.trim());
+      rawCandidates.add(explicitPath.trim());
     }
     final String? envDll = Platform.environment['AINET_NATIVE_DLL'];
     if (envDll != null && envDll.trim().isNotEmpty) {
-      candidates.add(envDll.trim());
+      rawCandidates.add(envDll.trim());
     }
     final String exeDir = p.dirname(Platform.resolvedExecutable);
-    candidates.add(p.join(exeDir, 'ainet_native.dll'));
-    candidates.add(p.join(Directory.current.path, 'ainet_native.dll'));
-    candidates.add(
-      p.normalize(p.join(Directory.current.path, 'native', 'win', 'ainet_native', 'build', 'Release', 'ainet_native.dll')),
-    );
-    candidates.add(
-      p.normalize(p.join(Directory.current.path, 'native', 'win', 'ainet_native', 'build', 'ainet_native.dll')),
-    );
-    candidates.add(
-      p.normalize(p.join(Directory.current.path, '..', '..', '..', 'native', 'win', 'ainet_native', 'build', 'Release', 'ainet_native.dll')),
-    );
-    candidates.add(
-      p.normalize(p.join(Directory.current.path, '..', '..', '..', 'native', 'win', 'ainet_native', 'build', 'ainet_native.dll')),
-    );
-    candidates.add('ainet_native.dll');
+    rawCandidates.add(p.join(exeDir, 'ainet_native.dll'));
+    rawCandidates.add(p.join(Directory.current.path, 'ainet_native.dll'));
+    _addRepoDllCandidates(rawCandidates, exeDir);
+    try {
+      if (Platform.script.scheme == 'file') {
+        _addRepoDllCandidates(rawCandidates, p.dirname(Platform.script.toFilePath()));
+      }
+    } catch (_) {}
+    _addRepoDllCandidates(rawCandidates, Directory.current.path);
+    rawCandidates.add('ainet_native.dll');
 
+    final Set<String> seen = <String>{};
+    final List<String> candidates = <String>[];
+    for (final String c in rawCandidates) {
+      final String key = c.toLowerCase();
+      if (seen.add(key)) candidates.add(c);
+    }
+
+    final List<String> attempted = <String>[];
+    final List<String> errors = <String>[];
     for (final String candidate in candidates) {
+      attempted.add(candidate);
       final bool isBareName = candidate == 'ainet_native.dll';
-      if (!isBareName && !File(candidate).existsSync()) continue;
+      if (!isBareName && !File(candidate).existsSync()) {
+        continue;
+      }
       try {
         final DynamicLibrary lib = DynamicLibrary.open(candidate);
         final AinetNativeBindings bindings = AinetNativeBindings(lib);
         final int ver = bindings.abiVersion();
         if (ver != kAinetAbiVersion) {
+          errors.add(
+            '$candidate: ABI version mismatch (got $ver, expected $kAinetAbiVersion)',
+          );
           continue;
         }
+        lastLoadError = '';
+        lastLoadAttemptedPaths = List<String>.unmodifiable(attempted);
         return FfiNativeApi._(candidate, bindings, ver);
-      } catch (_) {
+      } catch (e) {
+        errors.add('$candidate: $e');
         continue;
       }
+    }
+    lastLoadAttemptedPaths = List<String>.unmodifiable(attempted);
+    if (errors.isNotEmpty) {
+      lastLoadError = errors.join(' | ');
+    } else {
+      lastLoadError =
+          'ainet_native.dll not found in ${attempted.length} searched path(s).';
     }
     return null;
   }
@@ -1337,6 +1551,15 @@ class FfiNativeApi implements NativeApi {
     } finally {
       calloc.free(ptr);
     }
+  }
+
+  /// Awaits graceful worker drain for all active capture sessions before disposing.
+  Future<void> disposeAsync() async {
+    if (_disposed) return;
+    final List<FfiCaptureSession> active =
+        List<FfiCaptureSession>.from(_sessions);
+    await Future.wait(active.map((FfiCaptureSession s) => s.destroyAsync()));
+    dispose();
   }
 
   @override

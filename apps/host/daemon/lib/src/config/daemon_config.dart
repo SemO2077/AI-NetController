@@ -116,7 +116,15 @@ class DaemonConfigManager {
   Set<String> _blacklistSet = const <String>{};
   Set<String> _inputBlockedSet = const <String>{};
   int _revision = 0;
+  bool _dpapiDegraded = false;
+  String _dpapiWarning = '';
+  final Map<String, String> _preservedSealedSecrets = <String, String>{};
   Future<void> _writeQueue = Future<void>.value();
+
+  /// True when persisted DPAPI-sealed secrets could not be unsealed because the
+  /// native DLL is unavailable (they are preserved intact on disk).
+  bool get dpapiDegraded => _dpapiDegraded;
+  String get dpapiWarning => _dpapiWarning;
   final List<void Function(Map<String, dynamic> config)> _listeners =
       <void Function(Map<String, dynamic>)>[];
 
@@ -263,6 +271,10 @@ class DaemonConfigManager {
           final Map<String, dynamic> unsealed =
               Map<String, dynamic>.from(rawDisk);
           bool hadPlainSecretsOnDisk = false;
+          bool preservedAnySealed = false;
+          _preservedSealedSecrets.clear();
+          _dpapiDegraded = false;
+          _dpapiWarning = '';
           for (final String secretKey in const <String>[
             'pairing_token',
             'pairing_pin',
@@ -273,8 +285,18 @@ class DaemonConfigManager {
                 final String? plain = nativeApi.dpapiUnseal(val);
                 if (plain != null && plain.isNotEmpty) {
                   unsealed[secretKey] = plain;
+                } else if (!nativeApi.isAvailable) {
+                  // Native DLL unavailable: preserve persisted DPAPI ciphertext on disk
+                  // and NEVER overwrite/wipe the user's sealed pairing secrets!
+                  _dpapiDegraded = true;
+                  preservedAnySealed = true;
+                  _preservedSealedSecrets[secretKey] = val;
+                  unsealed.remove(secretKey);
+                  _dpapiWarning =
+                      'Native DLL unavailable (${nativeApi.backendLabel}): persisted DPAPI-sealed secrets preserved on disk without overwriting.';
+                  stderr.writeln('[WARN] $_dpapiWarning ($secretKey)');
                 } else {
-                  // Cannot unseal (different user/machine): regenerate safely
+                  // Native DPAPI IS available but cannot unseal (different user/machine): regenerate safely
                   unsealed.remove(secretKey);
                 }
               } else {
@@ -288,8 +310,10 @@ class DaemonConfigManager {
           _refreshHotCache(sanitized);
 
           // Persist back if migrated or if DPAPI sealing is available for plaintext secrets.
+          // Never overwrite disk during degraded headless fallback with sealed secrets present.
           final bool canSeal = nativeApi.dpapiSeal('probe') != null;
-          if (isMigration || (canSeal && hadPlainSecretsOnDisk)) {
+          if (!preservedAnySealed &&
+              (isMigration || (canSeal && hadPlainSecretsOnDisk))) {
             saveSync(sanitized);
           }
           return Map<String, dynamic>.from(sanitized);
@@ -330,6 +354,12 @@ class DaemonConfigManager {
       'pairing_token',
       'pairing_pin',
     ]) {
+      final String? preserved = _preservedSealedSecrets[secretKey];
+      if (!nativeApi.isAvailable && preserved != null && preserved.isNotEmpty) {
+        // Keep the original DPAPI-sealed ciphertext intact on disk while degraded.
+        diskCopy[secretKey] = preserved;
+        continue;
+      }
       final Object? val = diskCopy[secretKey];
       if (val is String && val.isNotEmpty && !val.startsWith(kDpapiPrefix)) {
         final String? sealed = nativeApi.dpapiSeal(val);
