@@ -32,6 +32,17 @@ import {
 import { WebCryptoVault, hmacSha256 } from '../utils/cryptoVault';
 import { extractAvcCodecFromAnnexB } from '../utils/h264AnnexB';
 import { resolveH264ChunkTimestampUs, transferVideoFrameToBitmap } from '../utils/h264FrameHandler';
+import {
+  FallbackDecodeQueue,
+  H264FailureTracker,
+  ImageDecoderFailureTracker,
+  computeAdvertisedCodecs,
+  needsH264Reconfigure,
+  nextMonotonicSeq,
+  resolveH264TargetCodec,
+  safeCloseDrawable,
+  shouldDropH264Delta,
+} from '../utils/streamStateMachine';
 import { APP_VERSION } from '../constants/version';
 import type { StreamCodecName } from '../types';
 
@@ -112,10 +123,30 @@ interface QueuedImageFrame {
 const imageQueue: QueuedImageFrame[] = [];
 let imageDecoding = false;
 
+// Serialized non-OffscreenCanvas fallback queue (latest-frame-wins depth 1 for full frames, FIFO cap 3 for tiles)
+const fallbackQueue = new FallbackDecodeQueue<QueuedImageFrame, QueuedImageFrame>(3);
+let fallbackDecoding = false;
+
+// Worker OffscreenCanvas rAF presentation pacing state (latest decoded frame wins per vblank)
+let pendingPresentDrawable: {
+  drawable: ImageDrawable;
+  width: number;
+  height: number;
+  codec: StreamCodecName;
+  decodeUs: number;
+} | null = null;
+let presentRafId: number | null = null;
+let lastCachedSnapshotFrame: ImageBitmap | null = null;
+let lastCachedSnapshotWidth = 0;
+let lastCachedSnapshotHeight = 0;
+let activeDecodeErrors = 0;
+
 // WebCodecs VideoDecoder (Phase 3: [SecureContext] H.264 Annex-B)
 let h264Supported = false;
 let supportedAvcCodec: string | null = null;
 let h264FallbackTriggered = false;
+const h264FailureTracker = new H264FailureTracker(3);
+const imageDecoderTracker = new ImageDecoderFailureTracker(3);
 let videoDecoder: VideoDecoder | null = null;
 let videoDecoderCodecConfigured: string | null = null;
 let videoDecoderWidth = 0;
@@ -125,7 +156,6 @@ let h264ChunksFedSinceOutput = 0;
 let h264FirstChunkAtMs = 0;
 let needsH264Keyframe = true;
 let lastH264TsUs = 0;
-let h264ErrorTimestamps: number[] = [];
 const pendingH264Meta = new Map<number, { seq: number; startedMs: number }>();
 
 // Live stream telemetry (posted at 1 Hz while streaming)
@@ -185,11 +215,84 @@ function resetVideoDecoder() {
   pendingH264Meta.clear();
 }
 
-function resetStreamPipelineState() {
+function clearPendingPresentation() {
+  if (presentRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(presentRafId);
+    presentRafId = null;
+  }
+  if (pendingPresentDrawable) {
+    safeCloseDrawable(pendingPresentDrawable.drawable);
+    pendingPresentDrawable = null;
+  }
+}
+
+function clearCachedSnapshot() {
+  if (lastCachedSnapshotFrame) {
+    safeCloseDrawable(lastCachedSnapshotFrame);
+    lastCachedSnapshotFrame = null;
+  }
+  lastCachedSnapshotWidth = 0;
+  lastCachedSnapshotHeight = 0;
+}
+
+function scheduleWorkerPresent(
+  drawable: ImageDrawable,
+  width: number,
+  height: number,
+  codec: StreamCodecName,
+  decodeUs: number
+) {
+  if (!workerCanvas || !workerCtx) {
+    safeCloseDrawable(drawable);
+    return;
+  }
+  const paintNow = (d: ImageDrawable, w: number, h: number, c: StreamCodecName, us: number) => {
+    try {
+      if (!workerCanvas || !workerCtx) return;
+      ensureWorkerCanvasSize(w, h);
+      workerCtx.drawImage(d, 0, 0, w, h);
+      baseImageReady = true;
+      activeDecodeErrors = 0;
+      recordDecodeCompletion(us, c, w, h);
+    } finally {
+      safeCloseDrawable(d);
+    }
+  };
+
+  if (typeof requestAnimationFrame !== 'function') {
+    paintNow(drawable, width, height, codec, decodeUs);
+    return;
+  }
+
+  if (pendingPresentDrawable) {
+    safeCloseDrawable(pendingPresentDrawable.drawable);
+    droppedFramesTotal++;
+    droppedDelta++;
+  }
+  pendingPresentDrawable = { drawable, width, height, codec, decodeUs };
+
+  if (presentRafId !== null) return;
+  presentRafId = requestAnimationFrame(() => {
+    presentRafId = null;
+    const next = pendingPresentDrawable;
+    pendingPresentDrawable = null;
+    if (!next) return;
+    paintNow(next.drawable, next.width, next.height, next.codec, next.decodeUs);
+  });
+}
+
+function resetStreamPipelineState(preserveSnapshot = false) {
   imageQueue.length = 0;
   imageDecoding = false;
+  fallbackQueue.clear();
+  fallbackDecoding = false;
+  clearPendingPresentation();
+  if (!preserveSnapshot) {
+    clearCachedSnapshot();
+    lastFullImageBytes = null;
+  }
   baseImageReady = false;
-  lastFullImageBytes = null;
+  activeDecodeErrors = 0;
   resetVideoDecoder();
   resetStreamMetrics();
 }
@@ -225,7 +328,8 @@ async function probeVideoDecoderSupport() {
   self.postMessage({
     type: 'CODEC_CAPS',
     h264Supported,
-    webpSupported: true,
+    h264Disabled: h264FallbackTriggered,
+    webpSupported: false,
     secureContext: secureCtx,
   });
 }
@@ -317,6 +421,7 @@ function startStreamStatsTimer() {
           width: canvasWidth,
           height: canvasHeight,
           lastFrameAtMs,
+          activeDecodeErrors,
         },
       });
     }
@@ -336,12 +441,13 @@ const imageDecoderSupported: Record<'image/jpeg' | 'image/webp', boolean> = {
   'image/jpeg': typeof ImageDecoder !== 'undefined',
   'image/webp': typeof ImageDecoder !== 'undefined',
 };
+void imageDecoderSupported;
 
 async function decodeImageToDrawable(
   bytes: Uint8Array,
   mime: 'image/jpeg' | 'image/webp'
 ): Promise<ImageDrawable> {
-  if (imageDecoderSupported[mime] && typeof ImageDecoder !== 'undefined') {
+  if (imageDecoderTracker.isAllowed(mime) && typeof ImageDecoder !== 'undefined') {
     try {
       const decoder = new ImageDecoder({
         data: bytes as Uint8Array<ArrayBuffer>,
@@ -349,12 +455,13 @@ async function decodeImageToDrawable(
       });
       try {
         const { image } = await decoder.decode({ frameIndex: 0 });
+        imageDecoderTracker.recordSuccess(mime);
         return image;
       } finally {
         decoder.close();
       }
     } catch {
-      imageDecoderSupported[mime] = false;
+      imageDecoderTracker.recordFailure(mime);
     }
   }
   return createImageBitmap(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mime }));
@@ -432,24 +539,151 @@ async function pumpWorkerImageDecode() {
         const natH = 'displayHeight' in drawable ? drawable.displayHeight : drawable.height;
         const targetW = item.width > 0 ? item.width : natW;
         const targetH = item.height > 0 ? item.height : natH;
-        ensureWorkerCanvasSize(targetW, targetH);
-        workerCtx.drawImage(drawable, 0, 0, targetW, targetH);
-        baseImageReady = true;
-        recordDecodeCompletion(decodeUs, item.codec, targetW, targetH);
-      } finally {
-        try {
-          drawable.close();
-        } catch {
-          // ignore
-        }
+        // Transfer ownership to vblank-paced OffscreenCanvas presenter
+        scheduleWorkerPresent(drawable, targetW, targetH, item.codec, decodeUs);
+      } catch {
+        safeCloseDrawable(drawable);
       }
     }
   } catch {
+    activeDecodeErrors++;
     requestKeyframeResync();
   } finally {
     imageDecoding = false;
     if (imageQueue.length > 0 && workerCanvas && workerCtx) {
       void pumpWorkerImageDecode();
+    }
+  }
+}
+
+async function pumpFallbackImageDecode() {
+  if (fallbackDecoding || workerCanvas) return;
+  const next = fallbackQueue.shiftNext();
+  if (!next) return;
+
+  const item = next.item;
+  fallbackDecoding = true;
+  const t0 = performance.now();
+
+  try {
+    if (next.kind === 'tile' && item.tiles && item.tiles.length > 0) {
+      if (typeof createImageBitmap === 'function') {
+        const bitmaps = await Promise.all(
+          item.tiles.map((t) => decodeImageToBitmap(t.data, item.mime))
+        );
+        if (workerCanvas) {
+          for (let i = 0; i < bitmaps.length; i++) safeCloseDrawable(bitmaps[i]);
+          return;
+        }
+        if (item.width > 0 && item.height > 0) {
+          canvasWidth = item.width;
+          canvasHeight = item.height;
+        }
+        const decodeUs = Math.round((performance.now() - t0) * 1000);
+        sendFrameAck(item.seq, decodeUs, fallbackQueue.depth);
+        activeDecodeErrors = 0;
+        recordDecodeCompletion(decodeUs, item.codec, item.width, item.height);
+        const transferTiles = item.tiles.map((t, idx) => ({
+          x: t.x,
+          y: t.y,
+          width: t.width,
+          height: t.height,
+          bitmap: bitmaps[idx],
+        }));
+        (self as unknown as Worker).postMessage(
+          {
+            type: 'SCREEN_BITMAP_TILES',
+            seq: item.seq,
+            width: item.width,
+            height: item.height,
+            codec: item.codec,
+            tiles: transferTiles,
+          },
+          bitmaps
+        );
+      } else {
+        const transferTiles: Array<{ x: number; y: number; width: number; height: number; buffer: ArrayBuffer }> = [];
+        const transferables: ArrayBuffer[] = [];
+        for (let i = 0; i < item.tiles.length; i++) {
+          const t = item.tiles[i];
+          const buf = t.data.slice().buffer as ArrayBuffer;
+          transferTiles.push({ x: t.x, y: t.y, width: t.width, height: t.height, buffer: buf });
+          transferables.push(buf);
+        }
+        if (item.width > 0 && item.height > 0) {
+          canvasWidth = item.width;
+          canvasHeight = item.height;
+        }
+        const decodeUs = Math.round((performance.now() - t0) * 1000);
+        sendFrameAck(item.seq, decodeUs, fallbackQueue.depth);
+        activeCodec = item.codec;
+        lastFrameAtMs = Date.now();
+        (self as unknown as Worker).postMessage(
+          {
+            type: 'SCREEN_FRAME_TILES',
+            seq: item.seq,
+            width: item.width,
+            height: item.height,
+            codec: item.codec,
+            mime: item.mime,
+            tiles: transferTiles,
+          },
+          transferables
+        );
+      }
+    } else if (next.kind === 'full' && item.fullBytes) {
+      lastFullImageBytes = item.fullBytes;
+      lastFullImageMime = item.mime;
+      if (isStreamRequested && typeof createImageBitmap === 'function') {
+        const bitmap = await decodeImageToBitmap(item.fullBytes, item.mime);
+        if (workerCanvas) {
+          safeCloseDrawable(bitmap);
+          return;
+        }
+        const targetW = item.width > 0 ? item.width : bitmap.width;
+        const targetH = item.height > 0 ? item.height : bitmap.height;
+        canvasWidth = targetW;
+        canvasHeight = targetH;
+        const decodeUs = Math.round((performance.now() - t0) * 1000);
+        sendFrameAck(item.seq, decodeUs, fallbackQueue.depth);
+        activeDecodeErrors = 0;
+        recordDecodeCompletion(decodeUs, item.codec, targetW, targetH);
+        (self as unknown as Worker).postMessage(
+          { type: 'SCREEN_BITMAP', bitmap, width: targetW, height: targetH, seq: item.seq, codec: item.codec },
+          [bitmap]
+        );
+      } else {
+        // Legacy fallback / background thumbnail: copy slice when transferring if buffer is shared
+        const frameBuffer = item.fullBytes.slice().buffer as ArrayBuffer;
+        if (item.width > 0 && item.height > 0) {
+          canvasWidth = item.width;
+          canvasHeight = item.height;
+        }
+        activeCodec = item.codec;
+        lastFrameAtMs = Date.now();
+        (self as unknown as Worker).postMessage(
+          {
+            type: 'SCREEN_FRAME',
+            buffer: frameBuffer,
+            byteOffset: 0,
+            byteLength: frameBuffer.byteLength,
+            seq: item.seq,
+            width: item.width,
+            height: item.height,
+            codec: item.codec,
+            mime: item.mime,
+          },
+          [frameBuffer]
+        );
+      }
+    }
+  } catch {
+    activeDecodeErrors++;
+    requestKeyframeResync();
+  } finally {
+    fallbackDecoding = false;
+    if (!workerCanvas && fallbackQueue.depth > 0) {
+      void pumpFallbackImageDecode();
     }
   }
 }
@@ -466,119 +700,53 @@ function enqueueImageFrame(
   const height = envelope ? envelope.height : canvasHeight;
 
   if (!workerCanvas || !workerCtx) {
-    // Fallback mode without OffscreenCanvas: decode to transferable ImageBitmap off-main-thread when possible
+    // Serialized fallback mode (latest-frame-wins depth 1 for full frames, FIFO cap 3 for dirty rects)
     if (tiles && tiles.length > 0 && envelope) {
-      if (typeof createImageBitmap === 'function') {
-        const t0 = performance.now();
-        void Promise.all(tiles.map((t) => decodeImageToBitmap(t.data, mime)))
-          .then((bitmaps) => {
-            if (envelope.width > 0 && envelope.height > 0) {
-              canvasWidth = envelope.width;
-              canvasHeight = envelope.height;
-            }
-            const decodeUs = Math.round((performance.now() - t0) * 1000);
-            sendFrameAck(seq, decodeUs, 0);
-            recordDecodeCompletion(decodeUs, codec, envelope.width, envelope.height);
-            const transferTiles = tiles.map((t, idx) => ({
-              x: t.x,
-              y: t.y,
-              width: t.width,
-              height: t.height,
-              bitmap: bitmaps[idx],
-            }));
-            (self as unknown as Worker).postMessage(
-              {
-                type: 'SCREEN_BITMAP_TILES',
-                seq,
-                width: envelope.width,
-                height: envelope.height,
-                codec,
-                tiles: transferTiles,
-              },
-              bitmaps
-            );
-          })
-          .catch(() => {
-            requestKeyframeResync();
-          });
+      const res = fallbackQueue.enqueueTiles({
+        seq,
+        width: envelope.width,
+        height: envelope.height,
+        mime,
+        codec,
+        fullBytes: null,
+        tiles,
+      });
+      if (res.droppedTiles.length > 0) {
+        for (const dropped of res.droppedTiles) {
+          droppedFramesTotal++;
+          droppedDelta++;
+          sendFrameAck(dropped.seq, 0, fallbackQueue.depth);
+        }
+      }
+      if (res.needsResync) {
+        requestKeyframeResync();
         return;
       }
-      const transferTiles: Array<{ x: number; y: number; width: number; height: number; buffer: ArrayBuffer }> = [];
-      const transferables: ArrayBuffer[] = [];
-      for (let i = 0; i < tiles.length; i++) {
-        const t = tiles[i];
-        const buf = t.data.slice().buffer as ArrayBuffer;
-        transferTiles.push({ x: t.x, y: t.y, width: t.width, height: t.height, buffer: buf });
-        transferables.push(buf);
-      }
-      if (envelope.width > 0 && envelope.height > 0) {
-        canvasWidth = envelope.width;
-        canvasHeight = envelope.height;
-      }
-      activeCodec = codec;
-      lastFrameAtMs = Date.now();
-      (self as unknown as Worker).postMessage(
-        {
-          type: 'SCREEN_FRAME_TILES',
-          seq,
-          width: envelope.width,
-          height: envelope.height,
-          codec,
-          mime,
-          tiles: transferTiles,
-        },
-        transferables
-      );
+      void pumpFallbackImageDecode();
       return;
     }
 
     if (fullBytes) {
-      lastFullImageBytes = fullBytes;
-      lastFullImageMime = mime;
-      if (isStreamRequested && typeof createImageBitmap === 'function') {
-        const t0 = performance.now();
-        void decodeImageToBitmap(fullBytes, mime)
-          .then((bitmap) => {
-            const targetW = width > 0 ? width : bitmap.width;
-            const targetH = height > 0 ? height : bitmap.height;
-            canvasWidth = targetW;
-            canvasHeight = targetH;
-            const decodeUs = Math.round((performance.now() - t0) * 1000);
-            sendFrameAck(seq, decodeUs, 0);
-            recordDecodeCompletion(decodeUs, codec, targetW, targetH);
-            (self as unknown as Worker).postMessage(
-              { type: 'SCREEN_BITMAP', bitmap, width: targetW, height: targetH, seq, codec },
-              [bitmap]
-            );
-          })
-          .catch(() => {
-            requestKeyframeResync();
-          });
-        return;
+      const res = fallbackQueue.enqueueFull({
+        seq,
+        width,
+        height,
+        mime,
+        codec,
+        fullBytes,
+        tiles: null,
+      });
+      if (res.supersededFull) {
+        droppedFramesTotal++;
+        droppedDelta++;
+        sendFrameAck(res.supersededFull.seq, 0, fallbackQueue.depth);
       }
-      // 1 Hz background thumbnail / legacy fallback: zero-copy ArrayBuffer transfer with view bounds
-      lastFullImageBytes = null;
-      const frameBuffer = fullBytes.buffer as ArrayBuffer;
-      if (width > 0 && height > 0) {
-        canvasWidth = width;
-        canvasHeight = height;
+      for (const droppedTile of res.droppedTiles) {
+        droppedFramesTotal++;
+        droppedDelta++;
+        sendFrameAck(droppedTile.seq, 0, fallbackQueue.depth);
       }
-      activeCodec = codec;
-      lastFrameAtMs = Date.now();
-      (self as unknown as Worker).postMessage(
-        {
-          type: 'SCREEN_FRAME',
-          buffer: frameBuffer,
-          byteOffset: fullBytes.byteOffset,
-          byteLength: fullBytes.byteLength,
-          seq,
-          width,
-          height,
-          codec,
-          mime,
-        },
-        [frameBuffer]
-      );
+      void pumpFallbackImageDecode();
     }
     return;
   }
@@ -629,17 +797,17 @@ function disableH264AndFallback() {
   self.postMessage({
     type: 'CODEC_CAPS',
     h264Supported: false,
-    webpSupported: true,
+    h264Disabled: true,
+    webpSupported: false,
     secureContext: typeof self !== 'undefined' && self.isSecureContext !== false,
   });
   requestKeyframeResync(true);
 }
 
 function handleH264DecoderFailure() {
-  const now = performance.now();
-  h264ErrorTimestamps.push(now);
-  h264ErrorTimestamps = h264ErrorTimestamps.filter((ts) => now - ts < 5000);
-  if (h264OutputCount === 0 || h264ErrorTimestamps.length >= 3) {
+  activeDecodeErrors++;
+  const shouldDisable = h264FailureTracker.recordFailure();
+  if (shouldDisable) {
     disableH264AndFallback();
     return;
   }
@@ -652,19 +820,28 @@ function ensureVideoDecoder(
   height?: number,
   codecOverride?: string | null
 ): VideoDecoder | null {
-  const targetCodec = codecOverride || supportedAvcCodec;
+  const targetCodec = resolveH264TargetCodec(
+    codecOverride,
+    videoDecoderCodecConfigured,
+    supportedAvcCodec
+  );
   if (!h264Supported || !targetCodec || typeof VideoDecoder === 'undefined') {
     return null;
   }
   const targetW = width && width > 0 ? width : 0;
   const targetH = height && height > 0 ? height : 0;
-  if (
-    videoDecoder &&
-    videoDecoder.state === 'configured' &&
-    videoDecoderCodecConfigured === targetCodec &&
-    (targetW === 0 || videoDecoderWidth === targetW) &&
-    (targetH === 0 || videoDecoderHeight === targetH)
-  ) {
+  const needsReconfig = needsH264Reconfigure(
+    {
+      configured: Boolean(videoDecoder && videoDecoder.state === 'configured'),
+      codec: videoDecoderCodecConfigured,
+      width: videoDecoderWidth,
+      height: videoDecoderHeight,
+    },
+    targetCodec,
+    targetW,
+    targetH
+  );
+  if (!needsReconfig && videoDecoder) {
     return videoDecoder;
   }
   resetVideoDecoder();
@@ -676,6 +853,8 @@ function ensureVideoDecoder(
           h264OutputCount++;
           h264ChunksFedSinceOutput = 0;
           h264FirstChunkAtMs = 0;
+          h264FailureTracker.recordSuccess();
+          activeDecodeErrors = 0;
 
           const meta = pendingH264Meta.get(frame.timestamp);
           if (meta) {
@@ -691,13 +870,12 @@ function ensureVideoDecoder(
           }
 
           if (workerCanvas && workerCtx) {
-            ensureWorkerCanvasSize(w, h);
-            workerCtx.drawImage(frame, 0, 0, w, h);
-            baseImageReady = true;
-            recordDecodeCompletion(decodeUs, 'h264', w, h);
+            // Transfer ownership to vblank-paced OffscreenCanvas presenter
+            ownershipTransferred = true;
+            scheduleWorkerPresent(frame, w, h, 'h264', decodeUs);
           } else {
             // Main-thread VideoFrame fallback via transferable ImageBitmap;
-            // transferVideoFrameToBitmap awaits createImageBitmap(frame) before closing frame in finally().
+            // keep a lightweight snapshot clone for CAPTURE_SNAPSHOT in non-OffscreenCanvas H.264 mode.
             ownershipTransferred = true;
             void transferVideoFrameToBitmap(
               frame,
@@ -706,6 +884,16 @@ function ensureVideoDecoder(
                 canvasWidth = w;
                 canvasHeight = h;
                 recordDecodeCompletion(decodeUs, 'h264', w, h);
+                if (typeof createImageBitmap === 'function') {
+                  void createImageBitmap(bitmap)
+                    .then((snap) => {
+                      clearCachedSnapshot();
+                      lastCachedSnapshotFrame = snap;
+                      lastCachedSnapshotWidth = w;
+                      lastCachedSnapshotHeight = h;
+                    })
+                    .catch(() => {});
+                }
                 (self as unknown as Worker).postMessage(
                   { type: 'SCREEN_BITMAP', bitmap, width: w, height: h, seq, codec: 'h264' },
                   [bitmap]
@@ -715,7 +903,7 @@ function ensureVideoDecoder(
           }
         } finally {
           if (!ownershipTransferred) {
-            frame.close();
+            safeCloseDrawable(frame);
           }
         }
       },
@@ -752,7 +940,7 @@ function enqueueH264Frame(seq: number, envelope: FrameEnvelope, annexBBytes: Uin
     return;
   }
   const isKeyframe = (envelope.frameFlags & FRAME_FLAG_KEYFRAME) !== 0;
-  if (needsH264Keyframe && !isKeyframe) {
+  if (shouldDropH264Delta(needsH264Keyframe, isKeyframe)) {
     droppedFramesTotal++;
     droppedDelta++;
     sendFrameAck(seq, 0, 0);
@@ -760,17 +948,17 @@ function enqueueH264Frame(seq: number, envelope: FrameEnvelope, annexBBytes: Uin
     return;
   }
 
-  // Zero-output watchdog: fall back cleanly to WebP/JPEG if WebCodecs produces no frames
+  // Zero-output watchdog: fall back cleanly to JPEG if WebCodecs produces no frames across sustained chunks
   if (
     h264OutputCount === 0 &&
     h264ChunksFedSinceOutput > 0 &&
     (h264ChunksFedSinceOutput >= 6 ||
-      (h264FirstChunkAtMs > 0 && performance.now() - h264FirstChunkAtMs > 1500))
+      (h264FirstChunkAtMs > 0 && performance.now() - h264FirstChunkAtMs > 1800))
   ) {
     droppedFramesTotal++;
     droppedDelta++;
     sendFrameAck(seq, 0, 0);
-    disableH264AndFallback();
+    handleH264DecoderFailure();
     return;
   }
 
@@ -780,6 +968,16 @@ function enqueueH264Frame(seq: number, envelope: FrameEnvelope, annexBBytes: Uin
     droppedFramesTotal++;
     droppedDelta++;
     sendFrameAck(seq, 0, 0);
+    return;
+  }
+
+  // Re-check keyframe requirement AFTER ensureVideoDecoder() in case a mid-stream
+  // resolution/codec change reconfigured the decoder and set needsH264Keyframe = true.
+  if (shouldDropH264Delta(needsH264Keyframe, isKeyframe)) {
+    droppedFramesTotal++;
+    droppedDelta++;
+    sendFrameAck(seq, 0, decoder.decodeQueueSize);
+    requestKeyframeResync(true);
     return;
   }
 
@@ -841,7 +1039,7 @@ function sendBinaryOpcode(opcode: number, bodyBytes: Uint8Array): boolean {
     sessionVault &&
     opcode !== Opcode.OP_AUTH
   ) {
-    outboundSeq = ((outboundSeq + 1) >>> 0) || 1;
+    outboundSeq = nextMonotonicSeq(outboundSeq);
     const seq = outboundSeq;
     try {
       socket.send(sessionVault.encryptWirePacket(opcode, bodyBytes, seq));
@@ -946,7 +1144,7 @@ function sendPing() {
     return;
   }
 
-  outboundSeq = ((outboundSeq + 1) >>> 0) || 1;
+  outboundSeq = nextMonotonicSeq(outboundSeq);
   const sentSeq = outboundSeq;
   const sentAt = performance.now();
   lastPingTime = sentAt;
@@ -1133,7 +1331,7 @@ function establishConnection(url: string, token: string = currentToken) {
           self.postMessage({
             type: 'STATUS',
             status: 'timeout',
-            message: 'Host agent did not complete OP_AUTH + ECDH AEAD handshake within 3.5s.',
+            message: 'Host agent did not complete OP_AUTH + ECDH AEAD handshake within 8s.',
           });
           try {
             ws.close(4008, 'Auth handshake timeout');
@@ -1144,7 +1342,7 @@ function establishConnection(url: string, token: string = currentToken) {
             scheduleReconnect();
           }
         }
-      }, 3500);
+      }, 8000);
     };
 
     ws.onmessage = (e: MessageEvent) => {
@@ -1321,7 +1519,7 @@ function startVaultHandshake() {
   resetVaultState();
   sessionVault = new WebCryptoVault(secretStr);
   vaultHandshakePending = true;
-  outboundSeq = ((outboundSeq + 1) >>> 0) || 1;
+  outboundSeq = nextMonotonicSeq(outboundSeq);
   try {
     socket.send(packFrame(Opcode.OP_AUTH, outboundSeq, sessionVault.createMutualInitPayload()));
   } catch {
@@ -1567,26 +1765,39 @@ function parseBinaryFrame(bytes: Uint8Array) {
       startHeartbeat();
       startStreamStatsTimer();
       flushOutboundQueue();
+      const secureCtx = typeof self !== 'undefined' && self.isSecureContext !== false;
+      const advertisedCodecs = computeAdvertisedCodecs({
+        secureContext: secureCtx,
+        hasVideoDecoder: typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined',
+        h264Disabled: h264FallbackTriggered,
+        preference: 'auto',
+      });
+      const helloCaps = [
+        'frame_ack',
+        'frame_ack_v2',
+        'frame_envelope',
+        'dirty_rects',
+        ...(advertisedCodecs.includes('h264') ? ['h264'] : []),
+        'x25519_aead',
+        'op_hello',
+      ];
       sendBinaryOpcode(
         Opcode.OP_HELLO,
         UTF8_ENCODER.encode(
           JSON.stringify({
             app_version: APP_VERSION,
             protocol_version: 3,
-            capabilities: [
-              'frame_ack',
-              'frame_ack_v2',
-              'frame_envelope',
-              'dirty_rects',
-              'h264',
-              'webp',
-              'x25519_aead',
-              'op_hello',
-            ],
+            capabilities: helloCaps,
           })
         )
       );
       sendBinaryOpcode(Opcode.OP_DISPLAY_ENUM, new Uint8Array(0));
+      if (!isStreamRequested) {
+        sendBinaryOpcode(
+          Opcode.OP_VIEWPORT_RESIZE,
+          UTF8_ENCODER.encode(JSON.stringify({ stream_enabled: false }))
+        );
+      }
     } else if (
       vaultHandshakePending &&
       (flags & 0x01) !== 0 &&
@@ -1610,7 +1821,7 @@ function parseBinaryFrame(bytes: Uint8Array) {
         }
         return;
       }
-      outboundSeq = ((outboundSeq + 1) >>> 0) || 1;
+      outboundSeq = nextMonotonicSeq(outboundSeq);
       try {
         socket?.send(packFrame(Opcode.OP_AUTH, outboundSeq, hsResp));
       } catch {
@@ -1820,6 +2031,7 @@ self.onmessage = (event: MessageEvent) => {
     case 'ATTACH_CANVAS': {
       const offscreen = payload?.canvas as OffscreenCanvas | undefined;
       if (offscreen) {
+        fallbackQueue.clear();
         workerCanvas = offscreen;
         workerCtx = offscreen.getContext('2d', { alpha: false, desynchronized: true } as any) as OffscreenCanvasRenderingContext2D | null;
         canvasWidth = offscreen.width || 0;
@@ -1830,27 +2042,34 @@ self.onmessage = (event: MessageEvent) => {
           workerCtx.imageSmoothingEnabled = true;
           workerCtx.imageSmoothingQuality = 'high';
         }
-        if (lastFullImageBytes && lastFullImageBytes.byteLength > 0 && workerCtx && typeof createImageBitmap === 'function') {
+        if (lastCachedSnapshotFrame && workerCtx) {
+          const w = lastCachedSnapshotWidth || lastCachedSnapshotFrame.width;
+          const h = lastCachedSnapshotHeight || lastCachedSnapshotFrame.height;
+          ensureWorkerCanvasSize(w, h);
+          workerCtx.drawImage(lastCachedSnapshotFrame, 0, 0, w, h);
+          baseImageReady = true;
+          recordDecodeCompletion(1000, activeCodec !== 'none' ? activeCodec : 'h264', w, h);
+        } else if (lastFullImageBytes && lastFullImageBytes.byteLength > 0 && workerCtx && typeof createImageBitmap === 'function') {
           const cachedMime = lastFullImageMime;
           void decodeImageToDrawable(lastFullImageBytes, cachedMime)
             .then((drawable) => {
               if (!workerCanvas || !workerCtx) {
-                try { drawable.close(); } catch { /* ignore */ }
+                safeCloseDrawable(drawable);
                 return;
               }
               const w = 'displayWidth' in drawable ? drawable.displayWidth : drawable.width;
               const h = 'displayHeight' in drawable ? drawable.displayHeight : drawable.height;
-              ensureWorkerCanvasSize(w, h);
-              workerCtx.drawImage(drawable, 0, 0, w, h);
-              baseImageReady = true;
-              recordDecodeCompletion(1000, cachedMime === 'image/webp' ? 'webp' : 'jpeg', w, h);
-              try { drawable.close(); } catch { /* ignore */ }
+              scheduleWorkerPresent(drawable, w, h, cachedMime === 'image/webp' ? 'webp' : 'jpeg', 1000);
             })
             .catch(() => {});
         }
         if (sessionAuthenticated && vaultEstablished) {
           isStreamRequested = true;
+          if (!baseImageReady || needsH264Keyframe) {
+            requestKeyframeResync(true);
+          }
         }
+        self.postMessage({ type: 'CANVAS_ATTACHED' });
       }
       break;
     }
@@ -1862,6 +2081,18 @@ self.onmessage = (event: MessageEvent) => {
       canvasHeight = 0;
       isStreamRequested = false;
       resetStreamPipelineState();
+      break;
+    }
+
+    case 'RETRY_H264': {
+      h264FailureTracker.reset();
+      h264FallbackTriggered = false;
+      resetVideoDecoder();
+      void probeVideoDecoderSupport().then(() => {
+        if (sessionAuthenticated && vaultEstablished && isStreamRequested) {
+          requestKeyframeResync(true);
+        }
+      });
       break;
     }
 
@@ -1908,6 +2139,29 @@ self.onmessage = (event: MessageEvent) => {
           .catch(() => {
             self.postMessage({ type: 'SNAPSHOT_RESULT', reqId, buffer: null });
           });
+      } else if (lastCachedSnapshotFrame && typeof OffscreenCanvas !== 'undefined') {
+        try {
+          const snapW = lastCachedSnapshotWidth || lastCachedSnapshotFrame.width;
+          const snapH = lastCachedSnapshotHeight || lastCachedSnapshotFrame.height;
+          const tmp = new OffscreenCanvas(snapW, snapH);
+          const ctx = tmp.getContext('2d');
+          if (!ctx) throw new Error('No 2d ctx');
+          ctx.drawImage(lastCachedSnapshotFrame, 0, 0, snapW, snapH);
+          void tmp
+            .convertToBlob({ type: 'image/jpeg', quality })
+            .then((blob) => blob.arrayBuffer())
+            .then((buffer) => {
+              (self as unknown as Worker).postMessage(
+                { type: 'SNAPSHOT_RESULT', reqId, buffer, width: snapW, height: snapH },
+                [buffer]
+              );
+            })
+            .catch(() => {
+              self.postMessage({ type: 'SNAPSHOT_RESULT', reqId, buffer: null });
+            });
+        } catch {
+          self.postMessage({ type: 'SNAPSHOT_RESULT', reqId, buffer: null });
+        }
       } else if (lastFullImageBytes && lastFullImageBytes.byteLength > 0) {
         const buffer = lastFullImageBytes.slice().buffer as ArrayBuffer;
         (self as unknown as Worker).postMessage(
@@ -1924,7 +2178,7 @@ self.onmessage = (event: MessageEvent) => {
       if (payload?.action === 'AUTHENTICATE') {
         break;
       }
-      outboundSeq = ((outboundSeq + 1) >>> 0) || 1;
+      outboundSeq = nextMonotonicSeq(outboundSeq);
       const seqNum = outboundSeq;
       const envelope: Record<string, unknown> = {
         ...payload,
