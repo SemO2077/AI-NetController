@@ -202,6 +202,47 @@ struct VariantGuard {
   }
 };
 
+// Keeps the process-wide COM MTA apartment alive while an object such as
+// AinetCaptureSession holds live MTA COM interfaces across thread/call exits.
+class MtaUsageGuard {
+ public:
+  MtaUsageGuard() noexcept {
+    HRESULT hr = ::CoIncrementMTAUsage(&cookie_);
+    ok_ = SUCCEEDED(hr) && cookie_ != nullptr;
+  }
+  MtaUsageGuard(const MtaUsageGuard&) = delete;
+  MtaUsageGuard& operator=(const MtaUsageGuard&) = delete;
+  MtaUsageGuard(MtaUsageGuard&& other) noexcept
+      : cookie_(other.cookie_), ok_(other.ok_) {
+    other.cookie_ = nullptr;
+    other.ok_ = false;
+  }
+  MtaUsageGuard& operator=(MtaUsageGuard&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      cookie_ = other.cookie_;
+      ok_ = other.ok_;
+      other.cookie_ = nullptr;
+      other.ok_ = false;
+    }
+    return *this;
+  }
+  ~MtaUsageGuard() noexcept { Reset(); }
+
+  void Reset() noexcept {
+    if (cookie_) {
+      ::CoDecrementMTAUsage(cookie_);
+      cookie_ = nullptr;
+    }
+    ok_ = false;
+  }
+  bool Ok() const noexcept { return ok_; }
+
+ private:
+  CO_MTA_USAGE_COOKIE cookie_ = nullptr;
+  bool ok_ = false;
+};
+
 class ThreadComScope {
  public:
   explicit ThreadComScope(DWORD coinit = COINIT_MULTITHREADED) noexcept {

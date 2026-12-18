@@ -204,6 +204,8 @@ class NormalizedClientCaps {
   final bool? frameAck;
   final int? monitor;
   final bool snapshot;
+  final String? codecPreference;
+  final bool? cursorEnabled;
 
   const NormalizedClientCaps({
     required this.capV,
@@ -222,8 +224,17 @@ class NormalizedClientCaps {
     this.frameAck,
     this.monitor,
     this.snapshot = false,
+    this.codecPreference,
+    this.cursorEnabled,
   });
 }
+
+const Set<String> kValidCodecPreferences = <String>{
+  'auto',
+  'hevc',
+  'h264',
+  'jpeg',
+};
 
 void _validateEnvelopeFields({
   required int version,
@@ -641,56 +652,117 @@ List<String> _normalizeCodecs(Object? rawCodecs) {
 
 /// Validates and clamps `OP_VIEWPORT_RESIZE` (`0x0A`) JSON payloads, preserving
 /// backward compatibility with v1 clients.
-NormalizedClientCaps normalizeClientCaps(Map<String, dynamic> data) {
-  final int capV = _safeBoundedInt(data['cap_v'], 1, 16) ?? 1;
+///
+/// When [base] is provided, omitted fields inherit their previously negotiated
+/// values so partial patches (e.g. `{"stream_enabled": true}`,
+/// `{"width": 1920, "height": 1080}`, `{"monitor": 1}`) never wipe v2
+/// streaming capabilities back to v1 legacy JPEG.
+NormalizedClientCaps normalizeClientCaps(
+  Map<String, dynamic> data, {
+  NormalizedClientCaps? base,
+}) {
+  final bool hasCapV = data.containsKey('cap_v') && data['cap_v'] != null;
+  final int capV =
+      hasCapV ? (_safeBoundedInt(data['cap_v'], 1, 16) ?? 1) : (base?.capV ?? 1);
+
+  final bool hasEnv =
+      data.containsKey('frame_envelope') && data['frame_envelope'] != null;
   final Object? rawEnv = data['frame_envelope'];
-  bool frameEnvelope =
-      rawEnv is bool ? rawEnv : (rawEnv != null ? rawEnv == true : capV >= 2);
+  bool frameEnvelope;
+  if (hasEnv) {
+    frameEnvelope = rawEnv is bool ? rawEnv : rawEnv == true;
+  } else if (hasCapV) {
+    frameEnvelope = capV >= 2;
+  } else {
+    frameEnvelope = base?.frameEnvelope ?? (capV >= 2);
+  }
   if (capV < 2 && rawEnv != true) {
     frameEnvelope = false;
   }
 
+  final bool hasDirty =
+      data.containsKey('dirty_rects') && data['dirty_rects'] != null;
   final Object? rawDirty = data['dirty_rects'];
-  bool dirtyRects = rawDirty is bool
-      ? rawDirty
-      : (rawDirty != null ? rawDirty == true : (capV >= 2 && frameEnvelope));
+  bool dirtyRects;
+  if (hasDirty) {
+    dirtyRects = rawDirty is bool ? rawDirty : rawDirty == true;
+  } else if (hasCapV || hasEnv) {
+    dirtyRects = capV >= 2 && frameEnvelope;
+  } else {
+    dirtyRects = base?.dirtyRects ?? (capV >= 2 && frameEnvelope);
+  }
   if (!frameEnvelope) {
     dirtyRects = false;
   }
 
-  final List<String> codecs =
-      frameEnvelope ? _normalizeCodecs(data['codecs']) : const <String>['jpeg'];
+  final bool hasCodecs = data.containsKey('codecs') && data['codecs'] != null;
+  final List<String> codecs;
+  if (!frameEnvelope) {
+    codecs = const <String>['jpeg'];
+  } else if (hasCodecs) {
+    codecs = _normalizeCodecs(data['codecs']);
+  } else if (base != null && base.frameEnvelope) {
+    codecs = base.codecs;
+  } else {
+    codecs = const <String>['jpeg'];
+  }
 
-  final String rawChroma =
-      (data['chroma'] ?? 'auto').toString().trim().toLowerCase();
-  final String chroma =
-      kValidChromaModes.contains(rawChroma) ? rawChroma : 'auto';
+  final bool hasChroma = data.containsKey('chroma') && data['chroma'] != null;
+  final String chroma;
+  if (hasChroma) {
+    final String rawChroma = data['chroma'].toString().trim().toLowerCase();
+    chroma = kValidChromaModes.contains(rawChroma) ? rawChroma : 'auto';
+  } else {
+    chroma = base?.chroma ?? 'auto';
+  }
 
-  final String rawQMode =
-      (data['quality_mode'] ?? 'balanced').toString().trim().toLowerCase();
-  final String qualityMode =
-      kValidQualityModes.contains(rawQMode) ? rawQMode : 'balanced';
+  final bool hasQMode =
+      data.containsKey('quality_mode') && data['quality_mode'] != null;
+  final String qualityMode;
+  if (hasQMode) {
+    final String rawQMode =
+        data['quality_mode'].toString().trim().toLowerCase();
+    qualityMode =
+        kValidQualityModes.contains(rawQMode) ? rawQMode : 'balanced';
+  } else {
+    qualityMode = base?.qualityMode ?? 'balanced';
+  }
 
-  int? width = _safeBoundedInt(
-    data['width'],
-    kMinViewportWidth,
-    kMaxViewportWidth,
-  );
-  int? height = _safeBoundedInt(
-    data['height'],
-    kMinViewportHeight,
-    kMaxViewportHeight,
-  );
-  final int? maxWidth = _safeBoundedInt(
-    data['max_width'],
-    kMinViewportWidth,
-    kMaxViewportWidth,
-  );
-  final int? maxHeight = _safeBoundedInt(
-    data['max_height'],
-    kMinViewportHeight,
-    kMaxViewportHeight,
-  );
+  final bool hasMaxW =
+      data.containsKey('max_width') && data['max_width'] != null;
+  final bool hasMaxH =
+      data.containsKey('max_height') && data['max_height'] != null;
+  final int? maxWidth = hasMaxW
+      ? _safeBoundedInt(
+          data['max_width'],
+          kMinViewportWidth,
+          kMaxViewportWidth,
+        )
+      : base?.maxWidth;
+  final int? maxHeight = hasMaxH
+      ? _safeBoundedInt(
+          data['max_height'],
+          kMinViewportHeight,
+          kMaxViewportHeight,
+        )
+      : base?.maxHeight;
+
+  final bool hasW = data.containsKey('width') && data['width'] != null;
+  final bool hasH = data.containsKey('height') && data['height'] != null;
+  int? width = hasW
+      ? _safeBoundedInt(
+          data['width'],
+          kMinViewportWidth,
+          kMaxViewportWidth,
+        )
+      : base?.width;
+  int? height = hasH
+      ? _safeBoundedInt(
+          data['height'],
+          kMinViewportHeight,
+          kMaxViewportHeight,
+        )
+      : base?.height;
 
   if (width != null && maxWidth != null && width > maxWidth) {
     width = maxWidth;
@@ -699,18 +771,55 @@ NormalizedClientCaps normalizeClientCaps(Map<String, dynamic> data) {
     height = maxHeight;
   }
 
-  final int? quality = _safeBoundedInt(
-    data['quality'],
-    kMinStreamQuality,
-    kMaxStreamQuality,
-  );
-  final int? fps = _safeBoundedInt(data['fps'], kMinStreamFps, kMaxStreamFps);
+  final bool hasQuality =
+      data.containsKey('quality') && data['quality'] != null;
+  final int? quality = hasQuality
+      ? _safeBoundedInt(
+          data['quality'],
+          kMinStreamQuality,
+          kMaxStreamQuality,
+        )
+      : base?.quality;
+
+  final bool hasFps = data.containsKey('fps') && data['fps'] != null;
+  final int? fps = hasFps
+      ? _safeBoundedInt(data['fps'], kMinStreamFps, kMaxStreamFps)
+      : base?.fps;
+
   final bool? streamEnabled =
-      data.containsKey('stream_enabled') ? data['stream_enabled'] == true : null;
+      data.containsKey('stream_enabled') && data['stream_enabled'] != null
+          ? data['stream_enabled'] == true
+          : base?.streamEnabled;
   final bool? frameAck =
-      data.containsKey('frame_ack') ? data['frame_ack'] == true : null;
-  final int? monitor = _safeBoundedInt(data['monitor'], 1, 64);
+      data.containsKey('frame_ack') && data['frame_ack'] != null
+          ? data['frame_ack'] == true
+          : base?.frameAck;
+
+  final bool hasMonitor =
+      data.containsKey('monitor') && data['monitor'] != null;
+  final int? monitor =
+      hasMonitor ? _safeBoundedInt(data['monitor'], 1, 64) : base?.monitor;
+
   final bool snapshot = data['snapshot'] == true;
+
+  final bool hasCodecPref =
+      data.containsKey('codec_preference') && data['codec_preference'] != null;
+  String? codecPreference = base?.codecPreference;
+  if (hasCodecPref && data['codec_preference'] is String) {
+    final String rawPref =
+        (data['codec_preference'] as String).trim().toLowerCase();
+    if (kValidCodecPreferences.contains(rawPref)) {
+      codecPreference = rawPref;
+    }
+  }
+
+  final bool hasCursor =
+      data.containsKey('cursor_enabled') && data['cursor_enabled'] != null;
+  final bool? cursorEnabled = hasCursor
+      ? (data['cursor_enabled'] is bool
+          ? data['cursor_enabled'] as bool
+          : data['cursor_enabled'] == true)
+      : base?.cursorEnabled;
 
   return NormalizedClientCaps(
     capV: capV,
@@ -729,5 +838,7 @@ NormalizedClientCaps normalizeClientCaps(Map<String, dynamic> data) {
     frameAck: frameAck,
     monitor: monitor,
     snapshot: snapshot,
+    codecPreference: codecPreference,
+    cursorEnabled: cursorEnabled,
   );
 }

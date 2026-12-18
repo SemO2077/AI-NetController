@@ -1,4 +1,5 @@
 #include "ainet_native.h"
+#include "pipeline_helpers.hpp"
 
 #include <windows.h>
 #include <wincrypt.h>
@@ -617,20 +618,253 @@ void testGpuPipeline(const NativeApi& api) {
       std::vector<uint8_t> jpegBuf(4 * 1024 * 1024);
       AinetDirtyRect rects[32]{};
       AinetDirtyJpegInfo jinfo{};
-      const int32_t jst = api.capture_dirty_jpeg(
-          sess, 50, 80, jpegBuf.data(), static_cast<uint32_t>(jpegBuf.size()),
-          rects, 32, &jinfo);
-      if (jst == AINET_OK) {
-        CHECK(jinfo.jpeg_bytes_written > 2);
+      // Force full-frame JPEG & verify BUFFER_TOO_SMALL cached O(1) retry path.
+      CHECK_EQ(api.capture_request_keyframe(sess), AINET_OK);
+      std::vector<uint8_t> tinyBuf(16);
+      AinetDirtyJpegInfo tinyInfo{};
+      const int32_t smallSt = api.capture_dirty_jpeg(
+          sess, 100, 80, tinyBuf.data(), static_cast<uint32_t>(tinyBuf.size()),
+          rects, 32, &tinyInfo);
+      if (smallSt == AINET_ERR_BUFFER_TOO_SMALL) {
+        CHECK(tinyInfo.jpeg_bytes_written > 16);
+        jpegBuf.resize(std::max<size_t>(jpegBuf.size(), tinyInfo.jpeg_bytes_written));
+        const int32_t retrySt = api.capture_dirty_jpeg(
+            sess, 0, 80, jpegBuf.data(), static_cast<uint32_t>(jpegBuf.size()),
+            rects, 32, &jinfo);
+        CHECK_EQ(retrySt, AINET_OK);
+        CHECK_EQ(jinfo.jpeg_bytes_written, tinyInfo.jpeg_bytes_written);
+        CHECK_EQ(jinfo.is_full_frame, 1);
         CHECK_EQ(jpegBuf[0], static_cast<uint8_t>(0xFF));
         CHECK_EQ(jpegBuf[1], static_cast<uint8_t>(0xD8));
-        std::printf("  Dirty JPEG emitted %u bytes (%ux%u, full=%d)\n",
+        std::printf("  Dirty JPEG BUFFER_TOO_SMALL cached retry OK: %u bytes (%ux%u, full=%d)\n",
                     jinfo.jpeg_bytes_written, jinfo.frame_width,
                     jinfo.frame_height, jinfo.is_full_frame);
+      } else if (smallSt == AINET_OK) {
+        CHECK(tinyInfo.jpeg_bytes_written > 2);
+        CHECK_EQ(tinyBuf[0], static_cast<uint8_t>(0xFF));
+        CHECK_EQ(tinyBuf[1], static_cast<uint8_t>(0xD8));
+      } else {
+        std::printf("  Dirty JPEG initial retry test status=%d (static/headless desktop)\n", smallSt);
+      }
+
+      // Verify thumbnail capture path succeeds independently
+      std::vector<uint8_t> thumbBuf(4096 * 2160 * 4);
+      uint32_t tw = 0, th = 0, tstride = 0;
+      const int32_t tst = api.capture_grab_thumbnail_bgra(
+          sess, 50, thumbBuf.data(), static_cast<uint32_t>(thumbBuf.size()),
+          &tw, &th, &tstride);
+      if (tst == AINET_OK) {
+        CHECK(tw > 0 && th > 0 && tstride >= tw * 4);
+        std::printf("  Thumbnail BGRA OK: %ux%u stride=%u\n", tw, th, tstride);
+      } else {
+        std::printf("  Thumbnail BGRA status=%d (unchanged/headless)\n", tst);
+      }
+
+      // Verify reconfigure rollback preserves session usability if codec swap fails
+      AinetCaptureConfig tryHevc = cfg;
+      tryHevc.codec = AINET_CODEC_HEVC;
+      const int32_t rSt = api.capture_reconfigure(sess, &tryHevc);
+      if (rSt != AINET_OK) {
+        char rErr[256]{};
+        api.get_last_error(rErr, sizeof(rErr));
+        std::printf("  Reconfigure H.264->HEVC failed cleanly (rolled back): %s\n", rErr);
+        CHECK(rErr[0] != '\0');
+        // After failed HEVC reconfigure, JPEG fallback must still work without 1.5s wedge
+        CHECK_EQ(api.capture_request_keyframe(sess), AINET_OK);
+        const int32_t postJst = api.capture_dirty_jpeg(
+            sess, 50, 80, jpegBuf.data(), static_cast<uint32_t>(jpegBuf.size()),
+            rects, 32, &jinfo);
+        CHECK(postJst == AINET_OK || postJst == AINET_STATUS_TIMEOUT);
+        if (postJst == AINET_OK) {
+          CHECK_EQ(jpegBuf[0], static_cast<uint8_t>(0xFF));
+          CHECK_EQ(jpegBuf[1], static_cast<uint8_t>(0xD8));
+        }
       }
     }
 
+    if (!gotEncoded) {
+      char encErr[256]{};
+      api.get_last_error(encErr, sizeof(encErr));
+      std::printf("  Codec %d did not emit live encoded AU in 15 tries (last_err=\"%s\")\n",
+                  codec, encErr);
+    }
+
     api.capture_destroy(sess);
+  }
+}
+
+void testPipelineHelpers() {
+  std::printf("[TEST] Pure pipeline helpers (virtualDesktopCoords, cursor clip, multi-tile, Annex-B VCL)...\n");
+
+  // 1. virtualDesktopCoords exact endpoints (0 and 65535)
+  {
+    LONG nx = -1, ny = -1;
+    ainet::detail::computeVirtualDesktopCoords(0, 0, 0, 0, 1920, 1080, 0, nx, ny);
+    CHECK_EQ(nx, 0);
+    CHECK_EQ(ny, 0);
+    ainet::detail::computeVirtualDesktopCoords(1919, 1079, 0, 0, 1920, 1080, 0, nx, ny);
+    CHECK_EQ(nx, 65535);
+    CHECK_EQ(ny, 65535);
+    // Negative multi-monitor virtual desktop origin
+    ainet::detail::computeVirtualDesktopCoords(-1920, 0, -1920, 0, 3840, 1080, 0, nx, ny);
+    CHECK_EQ(nx, 0);
+    CHECK_EQ(ny, 0);
+    ainet::detail::computeVirtualDesktopCoords(1919, 1079, -1920, 0, 3840, 1080, 0, nx, ny);
+    CHECK_EQ(nx, 65535);
+    CHECK_EQ(ny, 65535);
+    // Clamping outside bounds
+    ainet::detail::computeVirtualDesktopCoords(-50, 9999, 0, 0, 1920, 1080, 0, nx, ny);
+    CHECK_EQ(nx, 0);
+    CHECK_EQ(ny, 65535);
+    // Degenerate 1x1 screen
+    ainet::detail::computeVirtualDesktopCoords(0, 0, 0, 0, 1, 1, 0, nx, ny);
+    CHECK_EQ(nx, 0);
+    CHECK_EQ(ny, 0);
+  }
+
+  // 2. Cursor edge clipping with negative hotspot & scaled output
+  {
+    RECT src{}, dst{};
+    // Partially off top-left edge
+    CHECK(ainet::detail::clipCursorRects(-12, -8, 32, 32, 1920, 1080, 1920, 1080, src, dst));
+    CHECK_EQ(src.left, 12);
+    CHECK_EQ(src.top, 8);
+    CHECK_EQ(src.right, 32);
+    CHECK_EQ(src.bottom, 32);
+    CHECK_EQ(dst.left, 0);
+    CHECK_EQ(dst.top, 0);
+    CHECK_EQ(dst.right, 20);
+    CHECK_EQ(dst.bottom, 24);
+
+    // Partially off bottom-right edge with scaling (1920x1080 -> 1280x720)
+    CHECK(ainet::detail::clipCursorRects(1905, 1065, 32, 32, 1920, 1080, 1280, 720, src, dst));
+    CHECK(src.left >= 0 && src.top >= 0 && src.right <= 32 && src.bottom <= 32);
+    CHECK(dst.left >= 0 && dst.top >= 0 && dst.right == 1280 && dst.bottom == 720);
+    CHECK(src.right < 32 && src.bottom < 32);
+
+    // Completely off-screen must return false
+    CHECK(!ainet::detail::clipCursorRects(-40, 100, 32, 32, 1920, 1080, 1920, 1080, src, dst));
+    CHECK(!ainet::detail::clipCursorRects(1920, 500, 32, 32, 1920, 1080, 1920, 1080, src, dst));
+  }
+
+  // 3. Multi-tile dirty-rect coalescing preserves individual tiles (up to 32)
+  {
+    std::vector<AinetDirtyRect> raw;
+    // 6 widely separated small dirty rects across 1920x1080
+    raw.push_back({10, 10, 20, 20});
+    raw.push_back({1800, 10, 20, 20});
+    raw.push_back({10, 1000, 20, 20});
+    raw.push_back({1800, 1000, 20, 20});
+    raw.push_back({900, 100, 20, 20});
+    raw.push_back({900, 800, 20, 20});
+    std::vector<ainet::detail::Box> boxes, merged;
+    std::vector<AinetDirtyRect> out;
+    bool full = false;
+    ainet::detail::coalesceDirtyRectsScratch(raw, 1920, 1080, boxes, merged, out, 16, 2, 32, 0.55, &full);
+    CHECK(!full);
+    CHECK_EQ(out.size(), size_t{6});
+    for (const auto& r : out) {
+      CHECK(r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0);
+      CHECK(r.x + r.width <= 1920 && r.y + r.height <= 1080);
+    }
+
+    // Overflow (>55% screen area) sets fullFrame = true
+    std::vector<AinetDirtyRect> bigRaw = {{0, 0, 1500, 900}};
+    ainet::detail::coalesceDirtyRectsScratch(bigRaw, 1920, 1080, boxes, merged, out, 16, 2, 32, 0.55, &full);
+    CHECK(full);
+    CHECK(out.empty());
+
+    // >32 separated tiles get capped cleanly to <=32
+    std::vector<AinetDirtyRect> many;
+    for (int gy = 0; gy < 6; ++gy) {
+      for (int gx = 0; gx < 8; ++gx) {
+        many.push_back({gx * 230 + 16, gy * 170 + 16, 16, 16});
+      }
+    }
+    ainet::detail::coalesceDirtyRectsScratch(many, 1920, 1080, boxes, merged, out, 16, 0, 32, 0.55, &full);
+    CHECK(!full);
+    CHECK(out.size() > 1 && out.size() <= 32);
+  }
+
+  // 4. Annex-B parameter-set-only gating vs VCL slice emission (H.264 & HEVC)
+  {
+    // H.264 SPS (0x67) + PPS (0x68) only -> must NOT emit as delta frame
+    const uint8_t h264ParamOnly[] = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+    };
+    const uint8_t h264PSlice[] = {
+        0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11,
+    };
+    const uint8_t h264Idr[] = {
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
+    };
+    std::vector<uint8_t> vps, sps, pps, norm;
+    ainet::detail::NaluScratch scratch;
+    bool isKf = false, hasSlice = false, pendingParams = false;
+
+    CHECK(!ainet::detail::normalizeAccessUnit(
+        AINET_CODEC_H264, h264ParamOnly, sizeof(h264ParamOnly),
+        vps, sps, pps, scratch, norm, isKf, &hasSlice, &pendingParams));
+    CHECK(!hasSlice);
+    CHECK(!isKf);
+    CHECK(pendingParams);
+    CHECK(!sps.empty() && !pps.empty());
+
+    // Next non-IDR P-slice pairs with buffered SPS+PPS and clears pendingParams
+    CHECK(ainet::detail::normalizeAccessUnit(
+        AINET_CODEC_H264, h264PSlice, sizeof(h264PSlice),
+        vps, sps, pps, scratch, norm, isKf, &hasSlice, &pendingParams));
+    CHECK(hasSlice);
+    CHECK(!isKf);
+    CHECK(!pendingParams);
+    CHECK(norm.size() == (4 + sps.size()) + (4 + pps.size()) + (4 + 4));
+
+    // Direct path also blocks param-set-only AU and pairs SPS+PPS with IDR
+    uint8_t directBuf[128]{};
+    uint32_t written = 0;
+    CHECK_EQ(ainet::detail::normalizeAccessUnitDirect(
+        AINET_CODEC_H264, h264ParamOnly, sizeof(h264ParamOnly),
+        vps, sps, pps, scratch, directBuf, sizeof(directBuf), written, isKf, &hasSlice, &pendingParams),
+        AINET_STATUS_NEED_MORE);
+    CHECK(!hasSlice);
+    CHECK(pendingParams);
+    CHECK_EQ(written, 0u);
+
+    CHECK_EQ(ainet::detail::normalizeAccessUnitDirect(
+        AINET_CODEC_H264, h264Idr, sizeof(h264Idr),
+        vps, sps, pps, scratch, directBuf, sizeof(directBuf), written, isKf, &hasSlice, &pendingParams),
+        AINET_OK);
+    CHECK(hasSlice);
+    CHECK(isKf);
+    CHECK(!pendingParams);
+    CHECK(written > 16u);
+
+    // HEVC VPS (32) + SPS (33) + PPS (34) only -> blocked until VCL slice
+    const uint8_t hevcParamOnly[] = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C,
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01,
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC0,
+    };
+    const uint8_t hevcIdr[] = {
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x10,
+    };
+    vps.clear();
+    sps.clear();
+    pps.clear();
+    pendingParams = false;
+    CHECK(!ainet::detail::normalizeAccessUnit(
+        AINET_CODEC_HEVC, hevcParamOnly, sizeof(hevcParamOnly),
+        vps, sps, pps, scratch, norm, isKf, &hasSlice, &pendingParams));
+    CHECK(!hasSlice);
+    CHECK(pendingParams);
+    CHECK(ainet::detail::normalizeAccessUnit(
+        AINET_CODEC_HEVC, hevcIdr, sizeof(hevcIdr),
+        vps, sps, pps, scratch, norm, isKf, &hasSlice, &pendingParams));
+    CHECK(hasSlice);
+    CHECK(isKf);
+    CHECK(!pendingParams);
+    CHECK(norm.size() == (4 + vps.size()) + (4 + sps.size()) + (4 + pps.size()) + (4 + 4));
   }
 }
 
@@ -644,6 +878,7 @@ int wmain(int argc, wchar_t** argv) {
   }
 
   CHECK_EQ(api.abi_version(), AINET_ABI_VERSION);
+  testPipelineHelpers();
   testDpapiParity(api);
   testChaCha20Poly1305Rfc8439(api);
   testJobsAndSandboxExec(api);

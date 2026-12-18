@@ -170,6 +170,51 @@ std::string resolveRollbackTarget(
   return "";
 }
 
+fs::path getCurrentExeDir() {
+  std::vector<wchar_t> exeBuf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD exeLen = GetModuleFileNameW(
+        nullptr, exeBuf.data(), static_cast<DWORD>(exeBuf.size()));
+    if (exeLen == 0) break;
+    if (exeLen < exeBuf.size() && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+      return fs::path(std::wstring(exeBuf.data(), exeLen)).parent_path();
+    }
+    if (exeBuf.size() >= 32768) break;
+    exeBuf.resize(exeBuf.size() * 2, L'\0');
+  }
+  return fs::current_path();
+}
+
+bool hasArgFlag(const std::vector<std::wstring>& args, const wchar_t* flag) {
+  for (const auto& a : args) {
+    if (_wcsicmp(a.c_str(), flag) == 0) return true;
+  }
+  return false;
+}
+
+bool launchPortableProcess(
+    const fs::path& exePath,
+    const fs::path& workingDir,
+    const std::vector<std::wstring>& args,
+    PROCESS_INFORMATION& outPi) {
+  ZeroMemory(&outPi, sizeof(outPi));
+  std::wstring cmdLine = buildCommandLine(exePath, args);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  BOOL ok = CreateProcessW(
+      exePath.c_str(),
+      cmdLine.data(),
+      nullptr,
+      nullptr,
+      FALSE,
+      CREATE_UNICODE_ENVIRONMENT,
+      nullptr,
+      workingDir.c_str(),
+      &si,
+      &outPi);
+  return ok != FALSE;
+}
+
 }  // namespace
 
 std::filesystem::path defaultInstallRoot() {
@@ -450,6 +495,42 @@ int runLauncherLoop(const ShimConfig& cfg) {
   const fs::path healthFile = rootDir / (L".health_" + std::to_wstring(GetCurrentProcessId()) + L".json");
 
   std::error_code ec;
+  const bool hasManifests =
+      fs::is_regular_file(currentPath, ec) ||
+      fs::is_regular_file(pendingPath, ec) ||
+      fs::is_regular_file(previousPath, ec);
+  if (!hasManifests) {
+    const fs::path exeDir = getCurrentExeDir();
+    fs::path portableDir;
+    if (fs::is_regular_file(exeDir / L"ainet_host.exe", ec)) {
+      portableDir = exeDir;
+    } else if (fs::is_regular_file(rootDir / L"ainet_host.exe", ec)) {
+      portableDir = rootDir;
+    }
+    if (!portableDir.empty()) {
+      const fs::path siblingHost = portableDir / L"ainet_host.exe";
+      const fs::path siblingUi = portableDir / L"ainet_host_ui.exe";
+      if (!hasArgFlag(cfg.passthroughArgs, L"--headless") &&
+          fs::is_regular_file(siblingUi, ec)) {
+        PROCESS_INFORMATION uiPi{};
+        if (launchPortableProcess(siblingUi, portableDir, {}, uiPi)) {
+          CloseHandle(uiPi.hThread);
+          CloseHandle(uiPi.hProcess);
+        }
+      }
+      PROCESS_INFORMATION hostPi{};
+      if (!launchPortableProcess(siblingHost, portableDir, cfg.passthroughArgs, hostPi)) {
+        return 1;
+      }
+      WaitForSingleObject(hostPi.hProcess, INFINITE);
+      DWORD exitCode = 0;
+      GetExitCodeProcess(hostPi.hProcess, &exitCode);
+      CloseHandle(hostPi.hThread);
+      CloseHandle(hostPi.hProcess);
+      return static_cast<int>(exitCode);
+    }
+  }
+
   fs::create_directories(rootDir, ec);
   fs::create_directories(versionsDir, ec);
 
