@@ -895,7 +895,10 @@ struct AinetCaptureSession {
     if (vp && vp_src_w == srcW && vp_src_h == srcH && !nv12_pool.empty()) {
       return true;
     }
-    if (!video_device || !video_context) return false;
+    if (!video_device || !video_context) {
+      setLastError("ID3D11VideoDevice / ID3D11VideoContext unavailable on current adapter");
+      return false;
+    }
 
     vp.Reset();
     vp_enum.Reset();
@@ -2499,7 +2502,10 @@ AINET_API int32_t AINET_CALL ainet_probe_hw_encoder(
     const int64_t dur = 333'333;
     const int64_t pts = static_cast<int64_t>(f) * dur;
     ComPtr<IMFSample> sample = sess.wrapNv12TextureAsSample(nv12Tex, pts, dur);
-    if (!sample) return AINET_ERR_ENCODE_FAILED;
+    if (!sample) {
+      setLastError("Probe wrapNv12TextureAsSample failed");
+      return AINET_ERR_ENCODE_FAILED;
+    }
 
     if (sess.mft_is_async) {
       sess.drainAsyncEvents(40, true);
@@ -2510,14 +2516,20 @@ AINET_API int32_t AINET_CALL ainet_probe_hw_encoder(
     if (f == 0) sess.triggerForceKeyframe();
     if (sess.mft_is_async && sess.need_input_credits > 0) {
       hr = sess.mft->ProcessInput(0, sample.Get(), 0);
-      if (FAILED(hr)) return AINET_ERR_ENCODE_FAILED;
+      if (FAILED(hr)) {
+        setLastError(formatHr("Probe async MFT ProcessInput failed", hr));
+        return AINET_ERR_ENCODE_FAILED;
+      }
       --sess.need_input_credits;
       ++sess.frame_index;
       ++sess.in_flight_frames;
       sess.drainAsyncEvents(120, true);
     } else if (!sess.mft_is_async) {
       hr = sess.mft->ProcessInput(0, sample.Get(), 0);
-      if (FAILED(hr)) return AINET_ERR_ENCODE_FAILED;
+      if (FAILED(hr)) {
+        setLastError(formatHr("Probe sync MFT ProcessInput failed", hr));
+        return AINET_ERR_ENCODE_FAILED;
+      }
       ++sess.frame_index;
       ++sess.in_flight_frames;
       size_t rIdx = 0;
@@ -2544,6 +2556,7 @@ AINET_API int32_t AINET_CALL ainet_probe_hw_encoder(
       }
     }
   }
+  setLastError("Probe encoder produced no output within warm-up frames");
   return AINET_STATUS_NEED_MORE;
 }
 

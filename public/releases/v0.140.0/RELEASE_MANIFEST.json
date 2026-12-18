@@ -43,8 +43,8 @@
         "local": "/releases/v0.140.0/AI_NetController_HostAgent_v0.140.0_win64_portable.zip"
       },
       "platform": "Windows x64 Portable Bundle (Host Daemon + Native GPU/Win32 DLL + A/B Launcher + Web SPA)",
-      "sha256": "a3f96b7611825433aa021c0c474676f05adda9ea9a1ae483e750eef9b120a468",
-      "sizeBytes": 5880004,
+      "sha256": "55beb3f64b34ef33bdada48880f170f66a37d4817031684d07540dc6acf8a133",
+      "sizeBytes": 5880239,
       "sizeFormatted": "5.61 MB"
     },
     {
@@ -87,7 +87,7 @@
     "local": "/releases/v0.140.0"
   },
   "protocolVersion": 3,
-  "publishedAt": "2026-12-18T10:36:31.112282Z",
+  "publishedAt": "2026-12-18T10:43:08.092708Z",
   "releaseName": "AI NetController v0.140.0 (Beta 0.140.00)",
   "schemaVersion": 2,
   "tag": "v0.140.0",
