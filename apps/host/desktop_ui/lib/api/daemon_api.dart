@@ -147,6 +147,22 @@ class HttpDaemonApi implements DaemonApi {
   void _ensureOk(int statusCode, Map<String, Object?> body, String path) {
     if (statusCode >= 200 && statusCode < 300) return;
     final err = body['error']?.toString();
+    if (statusCode == 401) {
+      throw DaemonApiException(
+        err != null && err.isNotEmpty
+            ? 'Unauthorized (401): $err'
+            : 'Unauthorized (401): supply a valid Control Token or PIN in Settings.',
+        statusCode: statusCode,
+      );
+    }
+    if (statusCode == 429) {
+      throw DaemonApiException(
+        err != null && err.isNotEmpty
+            ? 'Rate limited (429): $err'
+            : 'Rate limited (429): loopback request quota reached; retrying shortly.',
+        statusCode: statusCode,
+      );
+    }
     throw DaemonApiException(
       err != null && err.isNotEmpty ? err : 'HTTP $statusCode from $path',
       statusCode: statusCode,

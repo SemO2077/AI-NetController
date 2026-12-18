@@ -6,20 +6,67 @@ import '../theme/cyber_glass_theme.dart';
 import '../widgets/glass_card.dart';
 
 /// Host Agent update manager: displays current vs. latest versions, Ed25519
-/// signature verification status, rollback warning banner, and apply progress.
+/// signature verification status, rollback warning banner, exit-42 confirmation
+/// guard, and apply progress.
 class UpdatesScreen extends StatelessWidget {
   const UpdatesScreen({super.key, required this.controller});
 
   final HostController controller;
 
+  Future<void> _confirmAndApply(BuildContext context, String latestTag) async {
+    final palette = CyberPalette.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        backgroundColor: palette.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: palette.warning, width: 1.5),
+        ),
+        title: Row(
+          children: <Widget>[
+            Icon(Icons.system_update_alt, color: palette.warning),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('Confirm Host Agent Update')),
+          ],
+        ),
+        content: Text(
+          'Applying $latestTag restarts the Host Daemon (exit code 42). '
+          'If launched standalone without the AI NetController launcher shim, '
+          'you will need to restart ainet_host.exe manually after staging finishes.\n\n'
+          'Active remote viewer sessions will temporarily disconnect.',
+        ),
+        actions: <Widget>[
+          OutlinedButton(
+            key: const Key('update_confirm_cancel'),
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('update_confirm_apply'),
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: const Text('Apply Update'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await controller.applyHostUpdate();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: controller,
+      listenable: Listenable.merge(<Listenable>[
+        controller.updateRevision,
+        controller.connectionRevision,
+      ]),
       builder: (context, _) {
         final palette = CyberPalette.of(context);
         final status = controller.updateStatus;
         final daemon = controller.daemon;
+        final online = controller.connected && daemon.isRunning;
         final updateState = controller.effectiveUpdateState;
         final lastResult = controller.lastUpdateResult;
 
@@ -32,221 +79,236 @@ class UpdatesScreen extends StatelessWidget {
         final verification = status?.verification ?? const UpdateVerification();
         final isInFlight =
             controller.applyingUpdate || (updateState?.inFlight ?? false);
-        final canApply = !isInFlight &&
-            !verification.isInvalid &&
+        final signatureBlocked = verification.isInvalid || verification.isMissing;
+        final canApply = online &&
+            !isInFlight &&
+            !signatureBlocked &&
             (status?.agentReachable ?? daemon.isRunning);
 
         return ListView(
-      padding: const EdgeInsets.all(20),
-      children: <Widget>[
-        if (controller.showRollbackBanner) ...<Widget>[
-          _RollbackBanner(
-            state: updateState!,
-            onDismiss: controller.dismissRollbackBanner,
-          ),
-          const SizedBox(height: 16),
-        ],
-        GlassCard(
-          highlighted: status?.updateAvailable ?? false,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Wrap(
-                spacing: 12,
-                runSpacing: 10,
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
+          padding: const EdgeInsets.all(20),
+          children: <Widget>[
+            if (controller.showRollbackBanner) ...<Widget>[
+              _RollbackBanner(
+                state: updateState!,
+                onDismiss: controller.dismissRollbackBanner,
+              ),
+              const SizedBox(height: 16),
+            ],
+            GlassCard(
+              highlighted: status?.updateAvailable ?? false,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 10,
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: <Widget>[
-                      Text(
-                        'Host Agent Updates',
-                        style: Theme.of(context).textTheme.headlineSmall,
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            'Host Agent Updates',
+                            style: Theme.of(context).textTheme.headlineSmall,
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Verified staged updates with Ed25519 manifest signature & automatic rollback guard.',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        'Verified staged updates with Ed25519 manifest signature & automatic rollback guard.',
-                        style: Theme.of(context).textTheme.bodySmall,
+                      _VerificationBadge(verification: verification),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+                  Wrap(
+                    spacing: 28,
+                    runSpacing: 12,
+                    children: <Widget>[
+                      _VersionMetric(
+                        key: const Key('update_current_version'),
+                        label: 'CURRENT VERSION',
+                        value: currentVersion,
+                        accent: palette.textPrimary,
+                      ),
+                      _VersionMetric(
+                        key: const Key('update_latest_version'),
+                        label: 'LATEST RELEASE',
+                        value: latestTag,
+                        accent: (status?.updateAvailable ?? false)
+                            ? palette.primary
+                            : palette.success,
+                      ),
+                      _VersionMetric(
+                        label: 'STATUS',
+                        value: _friendlyStatus(status, updateState),
+                        accent: palette.sky,
+                      ),
+                      if (status?.channel != null)
+                        _VersionMetric(
+                          label: 'CHANNEL',
+                          value: status!.channel!.toUpperCase(),
+                          accent: palette.textSecondary,
+                        ),
+                    ],
+                  ),
+                  if (status?.sha256 != null) ...<Widget>[
+                    const SizedBox(height: 14),
+                    Text(
+                      'ARTIFACT SHA-256',
+                      style: Theme.of(context).textTheme.labelSmall,
+                    ),
+                    const SizedBox(height: 4),
+                    SelectableText(
+                      status!.sha256!,
+                      style: TextStyle(
+                        fontFamily: 'Consolas',
+                        fontSize: 12,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ],
+                  if (verification.reason != null) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Verification note: ${verification.reason}',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: signatureBlocked
+                                ? palette.accent
+                                : palette.textSecondary,
+                          ),
+                    ),
+                  ] else if (verification.isMissing) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Apply is blocked because the release manifest is missing an Ed25519 signature.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: palette.accent,
+                          ),
+                    ),
+                  ],
+                  if (isInFlight) ...<Widget>[
+                    const SizedBox(height: 16),
+                    _UpdateProgressPanel(
+                      key: const Key('update_progress_panel'),
+                      state: updateState,
+                    ),
+                  ],
+                  const SizedBox(height: 18),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: <Widget>[
+                      OutlinedButton.icon(
+                        key: const Key('update_check_button'),
+                        onPressed: (!online || controller.checkingUpdates)
+                            ? null
+                            : controller.checkForUpdates,
+                        icon: const Icon(Icons.sync, size: 16),
+                        label: Text(
+                          controller.checkingUpdates
+                              ? 'Checking...'
+                              : 'Check for Updates',
+                        ),
+                      ),
+                      FilledButton.icon(
+                        key: const Key('update_apply_button'),
+                        onPressed: canApply
+                            ? () => _confirmAndApply(context, latestTag)
+                            : null,
+                        icon: const Icon(Icons.system_update_alt, size: 16),
+                        label: Text(
+                          isInFlight
+                              ? 'Applying Update...'
+                              : ((status?.updateAvailable ?? false)
+                                  ? 'Apply $latestTag'
+                                  : 'Apply / Verify Latest'),
+                        ),
                       ),
                     ],
                   ),
-                  _VerificationBadge(verification: verification),
                 ],
               ),
-              const SizedBox(height: 18),
-              Wrap(
-                spacing: 28,
-                runSpacing: 12,
-                children: <Widget>[
-                  _VersionMetric(
-                    key: const Key('update_current_version'),
-                    label: 'CURRENT VERSION',
-                    value: currentVersion,
-                    accent: palette.textPrimary,
-                  ),
-                  _VersionMetric(
-                    key: const Key('update_latest_version'),
-                    label: 'LATEST RELEASE',
-                    value: latestTag,
-                    accent: (status?.updateAvailable ?? false)
-                        ? palette.primary
-                        : palette.success,
-                  ),
-                  _VersionMetric(
-                    label: 'STATUS',
-                    value: _friendlyStatus(status, updateState),
-                    accent: palette.sky,
-                  ),
-                  if (status?.channel != null)
-                    _VersionMetric(
-                      label: 'CHANNEL',
-                      value: status!.channel!.toUpperCase(),
-                      accent: palette.textSecondary,
-                    ),
-                ],
-              ),
-              if (status?.sha256 != null) ...<Widget>[
-                const SizedBox(height: 14),
-                Text(
-                  'ARTIFACT SHA-256',
-                  style: Theme.of(context).textTheme.labelSmall,
-                ),
-                const SizedBox(height: 4),
-                SelectableText(
-                  status!.sha256!,
-                  style: TextStyle(
-                    fontFamily: 'Consolas',
-                    fontSize: 12,
-                    color: palette.textSecondary,
-                  ),
-                ),
-              ],
-              if (verification.reason != null) ...<Widget>[
-                const SizedBox(height: 8),
-                Text(
-                  'Verification note: ${verification.reason}',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: verification.isInvalid
-                            ? palette.accent
-                            : palette.textSecondary,
+            ),
+            if ((status?.changelog.isNotEmpty ?? false) ||
+                (lastResult != null && lastResult.logs.isNotEmpty) ||
+                (lastResult?.error != null)) ...<Widget>[
+              const SizedBox(height: 16),
+              GlassCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    if (status?.changelog.isNotEmpty ?? false) ...<Widget>[
+                      Text(
+                        'Release Notes',
+                        style: Theme.of(context).textTheme.titleMedium,
                       ),
+                      const SizedBox(height: 8),
+                      Text(
+                        status!.changelog,
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                    ],
+                    if (lastResult != null &&
+                        (lastResult.logs.isNotEmpty ||
+                            lastResult.error != null)) ...<Widget>[
+                      if (status?.changelog.isNotEmpty ?? false)
+                        const Divider(height: 24),
+                      Text(
+                        'Update Execution Output',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 8),
+                      if (lastResult.error != null)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Text(
+                            lastResult.error!,
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(
+                                  color: palette.accent,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                        ),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: palette.terminalBackground,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: palette.dividerColor),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            for (final line in lastResult.logs)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: Text(
+                                  line,
+                                  style: TextStyle(
+                                    fontFamily: 'Consolas',
+                                    fontSize: 12,
+                                    color: palette.terminalText,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
-              ],
-              if (isInFlight) ...<Widget>[
-                const SizedBox(height: 16),
-                _UpdateProgressPanel(
-                  key: const Key('update_progress_panel'),
-                  state: updateState,
-                ),
-              ],
-              const SizedBox(height: 18),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: <Widget>[
-                  OutlinedButton.icon(
-                    key: const Key('update_check_button'),
-                    onPressed: controller.checkingUpdates
-                        ? null
-                        : controller.checkForUpdates,
-                    icon: const Icon(Icons.sync, size: 16),
-                    label: Text(
-                      controller.checkingUpdates
-                          ? 'Checking...'
-                          : 'Check for Updates',
-                    ),
-                  ),
-                  FilledButton.icon(
-                    key: const Key('update_apply_button'),
-                    onPressed: canApply ? controller.applyHostUpdate : null,
-                    icon: const Icon(Icons.system_update_alt, size: 16),
-                    label: Text(
-                      isInFlight
-                          ? 'Applying Update...'
-                          : ((status?.updateAvailable ?? false)
-                              ? 'Apply $latestTag'
-                              : 'Apply / Verify Latest'),
-                    ),
-                  ),
-                ],
               ),
             ],
-          ),
-        ),
-        if ((status?.changelog.isNotEmpty ?? false) ||
-            (lastResult != null && lastResult.logs.isNotEmpty) ||
-            (lastResult?.error != null)) ...<Widget>[
-          const SizedBox(height: 16),
-          GlassCard(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                if (status?.changelog.isNotEmpty ?? false) ...<Widget>[
-                  Text(
-                    'Release Notes',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    status!.changelog,
-                    style: Theme.of(context).textTheme.bodyMedium,
-                  ),
-                ],
-                if (lastResult != null &&
-                    (lastResult.logs.isNotEmpty ||
-                        lastResult.error != null)) ...<Widget>[
-                  if (status?.changelog.isNotEmpty ?? false)
-                    const Divider(height: 24),
-                  Text(
-                    'Update Execution Output',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 8),
-                  if (lastResult.error != null)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Text(
-                        lastResult.error!,
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                              color: palette.accent,
-                              fontWeight: FontWeight.w600,
-                            ),
-                      ),
-                    ),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: palette.terminalBackground,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: palette.dividerColor),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        for (final line in lastResult.logs)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: Text(
-                              line,
-                              style: TextStyle(
-                                fontFamily: 'Consolas',
-                                fontSize: 12,
-                                color: palette.terminalText,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ],
-      ],
-    );
+          ],
+        );
       },
     );
   }
@@ -280,7 +342,8 @@ class _RollbackBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = CyberPalette.of(context);
-    final prev = state.previousVersion ?? state.currentVersion ?? 'previous build';
+    final prev =
+        state.previousVersion ?? state.currentVersion ?? 'previous build';
     final failed = state.pendingVersion ?? 'staged release';
 
     return GlassCard(
@@ -352,6 +415,14 @@ class _VerificationBadge extends StatelessWidget {
         icon: Icons.gpp_bad,
       );
     }
+    if (verification.isMissing) {
+      return StatusPill(
+        key: const Key('update_verify_badge'),
+        label: 'SIGNATURE MISSING',
+        color: palette.accent,
+        icon: Icons.gpp_maybe,
+      );
+    }
     return StatusPill(
       key: const Key('update_verify_badge'),
       label: 'VERIFY: ${verification.ed25519Status.toUpperCase()}',
@@ -404,8 +475,7 @@ class _UpdateProgressPanel extends StatelessWidget {
     final palette = CyberPalette.of(context);
     final stage = state?.state ?? 'APPLYING';
     final progress = state?.progress;
-    final pctLabel =
-        progress != null ? ' ${(progress * 100).round()}%' : '';
+    final pctLabel = progress != null ? ' ${(progress * 100).round()}%' : '';
 
     return Container(
       padding: const EdgeInsets.all(12),

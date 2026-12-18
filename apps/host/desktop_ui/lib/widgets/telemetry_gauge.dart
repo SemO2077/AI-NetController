@@ -17,6 +17,8 @@ class TelemetryGaugeCard extends StatelessWidget {
     this.subtitle = '',
     this.history = const <double>[],
     this.maxHistoryValue = 100,
+    this.historyRevision = 0,
+    this.reserveSparklineSpace = true,
   });
 
   final String label;
@@ -27,6 +29,8 @@ class TelemetryGaugeCard extends StatelessWidget {
   final Color accentColor;
   final List<double> history;
   final double maxHistoryValue;
+  final int historyRevision;
+  final bool reserveSparklineSpace;
 
   @override
   Widget build(BuildContext context) {
@@ -111,10 +115,13 @@ class TelemetryGaugeCard extends StatelessWidget {
                     samples: history,
                     maxValue: maxHistoryValue,
                     color: accentColor,
+                    revision: historyRevision,
                   ),
                 ),
               ),
             ),
+          ] else if (reserveSparklineSpace) ...<Widget>[
+            const SizedBox(height: 26),
           ],
           if (subtitle.isNotEmpty) ...<Widget>[
             const SizedBox(height: 6),
@@ -190,11 +197,13 @@ class _SparklinePainter extends CustomPainter {
     required this.samples,
     required this.maxValue,
     required this.color,
+    this.revision = 0,
   });
 
   final List<double> samples;
   final double maxValue;
   final Color color;
+  final int revision;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -221,7 +230,8 @@ class _SparklinePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_SparklinePainter oldDelegate) =>
-      oldDelegate.samples != samples ||
+      oldDelegate.revision != revision ||
+      oldDelegate.samples.length != samples.length ||
       oldDelegate.maxValue != maxValue ||
       oldDelegate.color != color;
 }

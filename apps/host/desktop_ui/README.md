@@ -6,7 +6,7 @@ Lightweight, tray-free Flutter Windows control panel replacing the legacy Tkinte
 
 - **Zero coupling to daemon internals**: communicates exclusively with the Host Daemon over its local HTTP control API (`http://127.0.0.1:3000/api/*`) via the abstract `DaemonApi` interface (`HttpDaemonApi` using `dart:io` `HttpClient`, plus `FakeDaemonApi` for widget tests).
 - **Minimal dependencies**: zero third-party runtime packages beyond the Flutter SDK. Includes a pure-Dart ISO/IEC 18004 QR code encoder ported from `agent/cyber_ui_theme.py` (`lib/qr/qr_encoder.dart`).
-- **Cyber-Glass visual language**: adapted from `apps/mobile/lib/theme/fluid_theme.dart` with Vibrant Dark & Bright Daylight polarities and 6 accent presets, without `BackdropFilter` over animated widgets.
+- **Cyber-Glass visual language**: adapted from `apps/mobile/lib/theme/fluid_theme.dart` with Vibrant Dark, Obsidian OLED & Bright Daylight polarities, 10 accent presets, 6 curated atmospheres, and 6 backdrop engines without `BackdropFilter` over animated widgets.
 
 ## Control API Endpoints Used
 
