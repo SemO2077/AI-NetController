@@ -174,6 +174,33 @@ void main() {
     expect(upd.sha256, 'abc123def456');
     expect(upd.changelog, 'Real changelog notes');
     expect(upd.verification.isMissing, isTrue);
+
+    // String aead values ('ChaCha20-Poly1305' / 'none') & encrypted fallback
+    final cAeadStr = ConnectedClient.fromJson(<String, Object?>{
+      'sessionId': 's-1',
+      'device': 'Phone A',
+      'aead': 'ChaCha20-Poly1305',
+      'encrypted': true,
+    });
+    expect(cAeadStr.aead, isTrue);
+
+    final cAeadNone = ConnectedClient.fromJson(<String, Object?>{
+      'sessionId': 's-2',
+      'device': 'Phone B',
+      'aead': 'none',
+      'encrypted': false,
+    });
+    expect(cAeadNone.aead, isFalse);
+
+    // Nested latestRelease.remoteCheckError
+    final updNestedErr = UpdateStatus.fromJson(<String, Object?>{
+      'agentVersion': '0.140.0',
+      'latestRelease': <String, Object?>{
+        'tag': 'v0.141.0',
+        'remoteCheckError': 'GitHub rate limit exceeded',
+      },
+    });
+    expect(updNestedErr.remoteCheckError, 'GitHub rate limit exceeded');
   });
 
   test('activePairUri preserves TLS &fp= fingerprint across PIN rotation', () async {

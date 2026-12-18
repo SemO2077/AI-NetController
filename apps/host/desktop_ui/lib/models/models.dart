@@ -378,6 +378,16 @@ class ConnectedClient {
     );
     final rawName =
         m['device'] ?? m['name'] ?? m['device_name'] ?? m['deviceName'];
+    final rawAead = m['aead'];
+    final aeadActive = switch (rawAead) {
+      bool b => b,
+      num n => n != 0,
+      String s => s.trim().isNotEmpty &&
+          !const <String>{'none', 'false', '0', 'off', 'disabled'}
+              .contains(s.trim().toLowerCase()),
+      _ => _bool(m['encrypted']),
+    } ||
+        _bool(m['encrypted']);
     return ConnectedClient(
       id: id,
       name: _str(rawName, id),
@@ -387,7 +397,7 @@ class ConnectedClient {
       decodeMs: _numOrNull(m['decodeMs'] ?? m['decode_ms']),
       renderFps: _numOrNull(m['renderFps'] ?? m['render_fps']),
       codec: _strOrNull(m['codec']),
-      aead: _bool(m['aead']),
+      aead: aeadActive,
       trusted: _bool(m['trusted'] ?? m['isTrusted']),
       inputEnabled: _bool(m['inputEnabled'] ?? m['inputAllowed'], true),
       connectedAt: _strOrNull(m['connectedAt'] ?? m['connected_at']),
@@ -864,7 +874,8 @@ class UpdateStatus {
       sha256: _strOrNull(m['sha256'] ?? agent['sha256']),
       verification: verification,
       state: us is Map ? AgentUpdateState.fromJson(us) : null,
-      remoteCheckError: _strOrNull(m['remoteCheckError']),
+      remoteCheckError:
+          _strOrNull(m['remoteCheckError'] ?? latest['remoteCheckError']),
     );
   }
 
