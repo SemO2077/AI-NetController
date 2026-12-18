@@ -77,6 +77,25 @@ class HostDaemonOptions {
   final String appVersion;
 }
 
+/// Auto-detects web console assets at `<exeDir>/web`, `<cwd>/web`, or `<cwd>/apps/web/dist`.
+Directory? resolveDefaultWebDistDir({
+  String? exeDir,
+  String? cwd,
+}) {
+  final String resolvedExeDir = exeDir ?? p.dirname(Platform.resolvedExecutable);
+  final String resolvedCwd = cwd ?? Directory.current.path;
+  final List<String> candidates = <String>[
+    p.join(resolvedExeDir, 'web'),
+    p.join(resolvedCwd, 'web'),
+    p.join(resolvedCwd, 'apps', 'web', 'dist'),
+  ];
+  for (final String candidate in candidates) {
+    final Directory dir = Directory(candidate);
+    if (dir.existsSync()) return dir;
+  }
+  return null;
+}
+
 class HostDaemon {
   HostDaemon({
     HostDaemonOptions options = const HostDaemonOptions(),
@@ -87,11 +106,32 @@ class HostDaemon {
     ReleaseCatalogService? releaseCatalogOverride,
     void Function(int exitCode)? onRequestExit,
   }) : options = options {
-    nativeApi = nativeApiOverride ??
-        (options.headless
-            ? FakeNativeApi(headlessFallback: true)
-            : (FfiNativeApi.tryLoad(explicitPath: options.nativeDllPath) ??
-                FakeNativeApi(headlessFallback: true)));
+    if (nativeApiOverride != null) {
+      nativeApi = nativeApiOverride;
+    } else if (options.headless) {
+      nativeApi = FakeNativeApi(
+        headlessFallback: true,
+        lastError: 'Started in explicit --headless mode.',
+      );
+    } else {
+      final FfiNativeApi? loaded =
+          FfiNativeApi.tryLoad(explicitPath: options.nativeDllPath);
+      if (loaded != null) {
+        nativeApi = loaded;
+      } else {
+        final String reason = FfiNativeApi.lastLoadError.isNotEmpty
+            ? FfiNativeApi.lastLoadError
+            : 'ainet_native.dll unavailable';
+        stderr.writeln(
+          '[WARN] Native DLL load failed — running in DEGRADED headless fallback '
+          '(streaming & input disabled): $reason',
+        );
+        nativeApi = FakeNativeApi(
+          headlessFallback: true,
+          lastError: reason,
+        );
+      }
+    }
 
     final Directory dataDir = options.appDataDir ?? resolveDefaultAppDataDir();
     final Directory installDir =
@@ -200,6 +240,11 @@ class HostDaemon {
     aiHub.close();
     releaseCatalog.close();
     selfUpdater.close();
-    nativeApi.dispose();
+    final NativeApi api = nativeApi;
+    if (api is FfiNativeApi) {
+      await api.disposeAsync();
+    } else {
+      api.dispose();
+    }
   }
 }

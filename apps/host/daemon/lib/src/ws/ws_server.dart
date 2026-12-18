@@ -48,6 +48,7 @@ class DaemonLogEntry {
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'timestamp': timestamp,
+        'time': timestamp,
         'level': level,
         'message': message,
       };
@@ -131,7 +132,14 @@ class HostWsServer {
   int _activeCapFps = 0;
   int _activeCapCodec = VideoCodec.h264;
   int _activeCapBitrateBps = 0;
+  bool _activeCapCursorEnabled = true;
   int _lastBitrateUpdateMs = 0;
+  int _captureErrorBackoffMs = 0;
+  int _nextCaptureRetryMs = 0;
+  int _droppedFrames = 0;
+  bool _encodersProbed = false;
+  bool _hwAccel = false;
+  List<MonitorInfo> _monitorsCache = const <MonitorInfo>[];
   final List<ClientSession> _readyScratch = <ClientSession>[];
   final Uint8List _dirtyTileHeaderScratch = Uint8List(12);
   http.Client? _llmHttpClient;
@@ -165,6 +173,8 @@ class HostWsServer {
   int _activeHeight = 1080;
 
   bool get isRunning => _running;
+  bool get configListenerRegistered => _configListener != null;
+  bool get trayStarted => _trayStarted;
   bool get tlsActive => _tlsActive;
   String get tlsFingerprint => _tlsFingerprint;
   int get boundPort => _server?.port ?? (portOverride ?? (config['port'] as int? ?? kDefaultWsPort));
@@ -176,6 +186,152 @@ class HostWsServer {
   int get commandsExecuted => _commandsExecuted;
   int get exitCode => _exitCode;
   String get localIp => _localIpCache;
+  bool get h264Available => _h264Available;
+  bool get hevcAvailable => _hevcAvailable;
+  bool get hwAccel => _hwAccel;
+  String get hwEncoderName => _hwEncoderName;
+  String get activeCodecName => FrameCodec.nameOf(_activeCodecId);
+  int get droppedFrames => _droppedFrames;
+  int get activeCapBitrateBps => _activeCapBitrateBps;
+  int get activeCapWidth => _activeCapWidth > 0 ? _activeCapWidth : _activeWidth;
+  int get activeCapHeight => _activeCapHeight > 0 ? _activeCapHeight : _activeHeight;
+
+  Map<String, dynamic> get streamTelemetryJson {
+    final List<Map<String, dynamic>> monitorsJson = _monitorsCache.isNotEmpty
+        ? _monitorsCache
+            .map((MonitorInfo m) => <String, dynamic>{
+                  'index': m.index + 1,
+                  'name': m.deviceName.isNotEmpty
+                      ? m.deviceName
+                      : 'Display ${m.index + 1}',
+                  'width': m.width,
+                  'height': m.height,
+                  'left': m.left,
+                  'top': m.top,
+                  'isPrimary': m.isPrimary,
+                  'dpi': 96,
+                })
+            .toList()
+        : <Map<String, dynamic>>[
+            <String, dynamic>{
+              'index': 1,
+              'name': 'Display 1',
+              'width': _activeWidth,
+              'height': _activeHeight,
+              'left': _activeLeft,
+              'top': _activeTop,
+              'isPrimary': true,
+              'dpi': 96,
+            },
+          ];
+    final bool isPaused = config['paused'] == true || !_running;
+    final bool hasLiveViewer = _sessions.values.any(
+      (ClientSession s) => s.authenticated && !s.streamPaused && abrManager.getProfile(s.id).streamEnabled,
+    );
+    return <String, dynamic>{
+      'active': !isPaused && hasLiveViewer && _captureSession != null,
+      'paused': isPaused,
+      'codec': FrameCodec.nameOf(_activeCodecId),
+      'codecPolicy': abrManager.codecPolicy,
+      'encoderName': _hwEncoderName.isNotEmpty
+          ? _hwEncoderName
+          : (nativeApi.isAvailable ? 'WIC Dirty-JPEG' : nativeApi.backendLabel),
+      'h264Available': _h264Available,
+      'hevcAvailable': _hevcAvailable,
+      'hwAccel': _hwAccel,
+      'captureFps': _captureFps,
+      'targetFps': abrManager.defaultFps,
+      'width': activeCapWidth,
+      'height': activeCapHeight,
+      'bitrateKbps': _activeCapBitrateBps > 0 ? (_activeCapBitrateBps ~/ 1000) : 0,
+      'droppedFrames': _droppedFrames,
+      'activeMonitorIndex': _activeMonitorIndex,
+      'cursorEnabled': abrManager.cursorEnabled,
+      'monitors': monitorsJson,
+    };
+  }
+
+  /// Applies host-level streaming settings from `config.json`.
+  void applyStreamConfig(Map<String, dynamic> cfg) {
+    final Object? rawFps = cfg['target_fps'];
+    if (rawFps is num) {
+      abrManager.setTargetFps(rawFps.toInt());
+      _currentStreamTargetFps = abrManager.defaultFps;
+    }
+    final Object? rawPolicy = cfg['codec_policy'];
+    if (rawPolicy is String && rawPolicy.trim().isNotEmpty) {
+      abrManager.setCodecPolicy(rawPolicy);
+    }
+    final Object? rawCursor = cfg['cursor_enabled'];
+    if (rawCursor is bool) {
+      abrManager.setCursorEnabled(rawCursor);
+    }
+    final Object? rawMon = cfg['active_monitor'];
+    if (rawMon is num && rawMon.toInt() >= 1) {
+      _activeMonitorIndex = rawMon.toInt();
+    }
+  }
+
+  void setTargetFps(int fps) {
+    abrManager.setTargetFps(fps);
+    _currentStreamTargetFps = abrManager.defaultFps;
+  }
+
+  void setCodecPolicy(String policy) {
+    abrManager.setCodecPolicy(policy);
+    _captureErrorBackoffMs = 0;
+    _nextCaptureRetryMs = 0;
+    _triggerKeyframeResync();
+    addLog('INFO', 'Codec policy set to ${abrManager.codecPolicy.toUpperCase()}.');
+  }
+
+  void setCursorEnabled(bool enabled) {
+    abrManager.setCursorEnabled(enabled);
+    _triggerKeyframeResync();
+    addLog('INFO', 'Cursor capture ${enabled ? "enabled" : "disabled"}.');
+  }
+
+  void selectMonitor(int monitor1Based) {
+    _switchActiveMonitor(monitor1Based);
+    addLog('INFO', 'Active capture monitor switched to Display $_activeMonitorIndex.');
+  }
+
+  void forceKeyframe() {
+    _triggerKeyframeResync();
+    addLog('INFO', 'Forced IDR keyframe resync.');
+  }
+
+  void restartCapture() {
+    _captureSession?.destroy();
+    _captureSession = null;
+    _captureErrorBackoffMs = 0;
+    _nextCaptureRetryMs = 0;
+    _encodersProbed = false;
+    _hwEncoderName = '';
+    _hwAccel = false;
+    _activeCapWidth = 0;
+    _activeCapHeight = 0;
+    _activeCapFps = 0;
+    _activeCapBitrateBps = 0;
+    _triggerKeyframeResync();
+    addLog('INFO', 'Capture pipeline reset; will re-probe and restart on next frame.');
+  }
+
+  Map<String, dynamic> probeEncodersNow() {
+    _refreshMonitorCache();
+    _probeEncodersSafe(force: true);
+    return <String, dynamic>{
+      'h264Available': _h264Available,
+      'hevcAvailable': _hevcAvailable,
+      'hwAccel': _hwAccel,
+      'encoderName': _hwEncoderName,
+      'codecPolicy': abrManager.codecPolicy,
+    };
+  }
+
+  Future<void> setMdnsEnabled(bool enabled) async {
+    await _discovery?.setMdnsEnabled(enabled);
+  }
 
   int get uptimeSec {
     if (_startedAtMs <= 0) return 0;
@@ -232,14 +388,16 @@ class HostWsServer {
     _localIpCache = await HostInspector.detectPrimaryLanIp();
 
     // Probe monitors lazily (only when capture/display-enum is requested) and
-    // avoid loading heavy GPU/MediaFoundation encoder DLLs during idle startup!
+    // probe H.264/HEVC lazily on first active stream (never blindly assume HEVC).
+    applyStreamConfig(config);
     if (!nativeApi.isAvailable) {
       _refreshMonitorCache();
       _probeEncodersSafe();
     } else {
-      // Native DLL supports H.264 & HEVC hardware/software MF encoders lazily on first stream.
-      _h264Available = true;
-      _hevcAvailable = true;
+      _refreshMonitorCache();
+      _h264Available = false;
+      _hevcAvailable = false;
+      _encodersProbed = false;
     }
 
     final Map<String, dynamic> cfg = config;
@@ -347,14 +505,6 @@ class HostWsServer {
 
     // Echo-free host clipboard monitor: prefer native WM_CLIPBOARDUPDATE listener
     // when FfiNativeApi is active, falling back to 750ms polling on error.
-    if (_configListener != null) {
-      configManager.removeListener(_configListener!);
-      _configListener = null;
-    }
-    _llmHttpClient?.close();
-    _llmHttpClient = null;
-    _trayStarted = false;
-
     if (nativeApi.isAvailable) {
       bool watchStarted = false;
       try {
@@ -484,6 +634,7 @@ class HostWsServer {
     try {
       final List<MonitorInfo> mons = nativeApi.enumMonitors();
       if (mons.isNotEmpty) {
+        _monitorsCache = List<MonitorInfo>.unmodifiable(mons);
         _cachedMonitorCount = mons.length;
         final int idx0 = (_activeMonitorIndex - 1).clamp(0, mons.length - 1);
         final MonitorInfo m = mons[idx0];
@@ -497,7 +648,13 @@ class HostWsServer {
     _cachedMonitorCount = 1;
   }
 
-  void _probeEncodersSafe() {
+  void _probeEncodersSafe({bool force = false}) {
+    if (_encodersProbed && !force) return;
+    _encodersProbed = true;
+    _h264Available = false;
+    _hevcAvailable = false;
+    _hwAccel = false;
+    _hwEncoderName = '';
     try {
       final HwProbeResult h264 = nativeApi.probeHwEncoder(
         codec: VideoCodec.h264,
@@ -507,8 +664,16 @@ class HostWsServer {
       if (h264.status == NativeStatus.ok) {
         _h264Available = true;
         _hwEncoderName = h264.backendName;
+        _hwAccel = h264.isHardware;
+      } else {
+        addLog(
+          'WARN',
+          'H.264 probe unavailable (status=${h264.status}): ${nativeApi.lastError}',
+        );
       }
-    } catch (_) {}
+    } catch (e) {
+      addLog('WARN', 'H.264 probe threw: $e');
+    }
     try {
       final HwProbeResult hevc = nativeApi.probeHwEncoder(
         codec: VideoCodec.hevc,
@@ -517,8 +682,19 @@ class HostWsServer {
       );
       if (hevc.status == NativeStatus.ok) {
         _hevcAvailable = true;
+        if (_hwEncoderName.isEmpty) {
+          _hwEncoderName = hevc.backendName;
+          _hwAccel = hevc.isHardware;
+        }
+      } else {
+        addLog(
+          'INFO',
+          'HEVC probe unavailable (status=${hevc.status}); will use H.264/JPEG.',
+        );
       }
-    } catch (_) {}
+    } catch (e) {
+      addLog('INFO', 'HEVC probe threw: $e');
+    }
   }
 
   static InternetAddress _resolveBindAddress(String host) {
@@ -567,8 +743,13 @@ class HostWsServer {
     if (hn == 'localhost' || hn == '127.0.0.1' || hn == '::1') return true;
     if (isAllowedAgentTargetIp(hn)) {
       final int port = parsed.hasPort ? parsed.port : (scheme == 'https' ? 443 : 80);
-      return const <int>{80, 443, 3000, 3001, 4173, 5173, 8080, 8443, 8765}
-          .contains(port);
+      final int cfgWsPort = (config['port'] is int ? config['port'] as int : kDefaultWsPort);
+      final int cfgHttpPort = (config['http_port'] is int ? config['http_port'] as int : 3000);
+      return port == boundPort ||
+          port == cfgWsPort ||
+          port == cfgHttpPort ||
+          const <int>{80, 443, 3000, 3001, 4173, 5173, 8080, 8443, 8765}
+              .contains(port);
     }
     return false;
   }
@@ -2341,8 +2522,11 @@ class HostWsServer {
         session.streamPaused = data['stream_enabled'] == false;
       }
 
+      final NormalizedClientCaps baseCaps =
+          abrManager.getProfile(session.id).toCapsBase();
       if (data['snapshot'] == true) {
-        final NormalizedClientCaps snapCaps = normalizeClientCaps(data);
+        final NormalizedClientCaps snapCaps =
+            normalizeClientCaps(data, base: baseCaps);
         abrManager.applyViewportCaps(session.id, snapCaps);
         final Uint8List? snapBytes = await captureSnapshotJpeg(
           quality: (snapCaps.quality ?? 55).clamp(15, 95),
@@ -2353,7 +2537,8 @@ class HostWsServer {
         return;
       }
 
-      final NormalizedClientCaps caps = normalizeClientCaps(data);
+      final NormalizedClientCaps caps =
+          normalizeClientCaps(data, base: baseCaps);
       abrManager.applyViewportCaps(session.id, caps);
       if (caps.monitor != null) {
         _switchActiveMonitor(caps.monitor!);
@@ -2482,7 +2667,18 @@ class HostWsServer {
     final FrameAckV2? ack = parseFrameAck(payload);
     if (ack == null) return;
     abrManager.getProfile(session.id).ackCapable = true;
-    abrManager.getController(session.id).onFrameAck(ack);
+    final ClientCongestionController ctrl = abrManager.getController(session.id);
+    ctrl.onFrameAck(ack);
+    session.lastRttMs = double.parse(ctrl.ewmaAckRttMs.toStringAsFixed(1));
+    session.lastDecodeMs = double.parse(ctrl.ewmaDecodeMs.toStringAsFixed(1));
+    if (ack.isV2 && ack.droppedDelta > 0) {
+      _droppedFrames += ack.droppedDelta;
+      session.needsKeyframe = true;
+      session.explicitSyncRequested = true;
+      try {
+        _captureSession?.requestKeyframe();
+      } catch (_) {}
+    }
   }
 
   void _triggerKeyframeResync([ClientSession? session]) {
@@ -3484,13 +3680,19 @@ class HostWsServer {
 
     _streamTickInFlight = true;
     int nextIntervalUs = 1000000 ~/ _currentStreamTargetFps.clamp(5, 120);
+    int activeTargetCodecId = _activeCodecId;
     bool rescheduleInFinally = true;
     try {
+      if (!_encodersProbed) {
+        _probeEncodersSafe();
+      }
+
       final EffectiveStreamTarget target = abrManager.computeEffectiveTarget(
         _readyScratch.map((ClientSession s) => s.id),
         h264Available: _h264Available,
         hevcAvailable: _hevcAvailable,
       );
+      activeTargetCodecId = target.codecId;
       if (target.activeClientCount == 0) {
         rescheduleInFinally = false;
         _captureFps = 0.0;
@@ -3499,26 +3701,27 @@ class HostWsServer {
         return;
       }
 
-      // Check credit window across live clients BEFORE spending GPU/CPU capture cycles
+      // Check credit window across live clients BEFORE spending GPU/CPU capture cycles.
+      // Momentary credit-window saturation is normal pacing, NOT a dropped frame —
+      // never call onFrameDropped() or trigger a keyframe storm here.
       bool anyCanAccept = false;
       for (final ClientSession s in _readyScratch) {
         final ClientStreamProfile prof = abrManager.getProfile(s.id);
-        if (prof.isSnapshotOnly) continue;
+        if (prof.isSnapshotOnly || !prof.streamEnabled) continue;
         final ClientCongestionController ctrl = abrManager.getController(s.id);
         if (!prof.ackCapable || ctrl.canSendFrame()) {
           anyCanAccept = true;
+          break;
         }
       }
       if (!anyCanAccept) {
-        for (final ClientSession s in _readyScratch) {
-          final ClientStreamProfile prof = abrManager.getProfile(s.id);
-          if (prof.isSnapshotOnly) continue;
-          abrManager.getController(s.id).onFrameDropped(reason: 'backpressure');
-          if (target.codecId != FrameCodec.jpeg) {
-            s.needsKeyframe = true;
-          }
-        }
-        nextIntervalUs = 10000;
+        nextIntervalUs = 8000;
+        return;
+      }
+
+      final int nowBackoffMs = DateTime.now().millisecondsSinceEpoch;
+      if (_nextCaptureRetryMs > 0 && nowBackoffMs < _nextCaptureRetryMs) {
+        nextIntervalUs = (_nextCaptureRetryMs - nowBackoffMs).clamp(10, 250) * 1000;
         return;
       }
 
@@ -3529,32 +3732,47 @@ class HostWsServer {
       final int wantCodec = target.codecId == FrameCodec.hevcAnnexB
           ? VideoCodec.hevc
           : VideoCodec.h264;
+      final bool wantHw = target.codecId != FrameCodec.jpeg;
+      final bool wantCursor = abrManager.cursorEnabled;
 
       if (_captureSession == null || _captureSession!.isDestroyed) {
         _captureSession = _createCaptureSessionSafe(target);
       } else if (_activeCapCodec != wantCodec ||
           _activeCapWidth != target.width ||
           _activeCapHeight != target.height ||
-          _activeCapFps != target.fps) {
+          _activeCapFps != target.fps ||
+          _activeCapCursorEnabled != wantCursor) {
         try {
-          _captureSession!.reconfigure(CaptureConfig(
+          await _captureSession!.reconfigureAsync(CaptureConfig(
             monitorIndex: _activeMonitorIndex - 1,
             targetWidth: target.width,
             targetHeight: target.height,
             fps: target.fps,
             bitrateBps: target.h264BitrateBps,
             codec: wantCodec,
+            preferHardware: wantHw,
+            compositeCursor: wantCursor,
           ));
           _activeCapWidth = target.width;
           _activeCapHeight = target.height;
           _activeCapFps = target.fps;
           _activeCapCodec = wantCodec;
           _activeCapBitrateBps = target.h264BitrateBps;
+          _activeCapCursorEnabled = wantCursor;
           _lastBitrateUpdateMs = DateTime.now().millisecondsSinceEpoch;
           for (final ClientSession s in _readyScratch) {
             s.needsKeyframe = true;
           }
-        } catch (_) {}
+        } on NativeException catch (e) {
+          _handleCaptureFailure(target.codecId, e);
+          return;
+        } catch (e) {
+          _handleCaptureFailure(
+            target.codecId,
+            NativeException(NativeStatus.internal, e.toString()),
+          );
+          return;
+        }
       } else if (_activeCapBitrateBps > 0) {
         final int diff = (target.h264BitrateBps - _activeCapBitrateBps).abs();
         final int nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -3593,10 +3811,13 @@ class HostWsServer {
           target.codecId == FrameCodec.hevcAnnexB) {
         final EncodedPacket? pkt = await cap.encodeNext(timeoutMs: captureTimeoutMs);
         if (pkt != null && pkt.data.isNotEmpty) {
+          _captureErrorBackoffMs = 0;
+          _nextCaptureRetryMs = 0;
           _activeCodecId = pkt.codec == VideoCodec.hevc
               ? FrameCodec.hevcAnnexB
               : FrameCodec.h264AnnexB;
           if (pkt.backendName.isNotEmpty) _hwEncoderName = pkt.backendName;
+          _hwAccel = pkt.isHardware;
           isKeyOrFull = pkt.isKeyframe;
           final int frameFlags = isKeyOrFull ? FrameFlags.keyframe : 0;
           if (target.useFrameEnvelope) {
@@ -3617,6 +3838,8 @@ class HostWsServer {
           quality: target.quality,
         );
         if (dj != null && dj.jpeg.isNotEmpty) {
+          _captureErrorBackoffMs = 0;
+          _nextCaptureRetryMs = 0;
           _activeCodecId = FrameCodec.jpeg;
           if (target.useFrameEnvelope) {
             final DirtyRect? dirty =
@@ -3662,34 +3885,46 @@ class HostWsServer {
 
       if (rawPayload == null) return;
 
+      final String activeCodecLabel = FrameCodec.nameOf(_activeCodecId);
+      final List<Future<void>> dispatches = <Future<void>>[];
       for (final ClientSession s in _readyScratch) {
         final ClientStreamProfile prof = abrManager.getProfile(s.id);
-        if (prof.isSnapshotOnly) continue;
+        if (prof.isSnapshotOnly || !prof.streamEnabled) continue;
         final ClientCongestionController ctrl = abrManager.getController(s.id);
         if (prof.ackCapable && !ctrl.canSendFrame()) {
-          ctrl.onFrameDropped(reason: 'backpressure');
-          if (target.codecId != FrameCodec.jpeg) {
-            s.needsKeyframe = true;
-          }
+          // Per-client credit window full: skip this client cleanly without keyframe storm.
           continue;
         }
-        // Prevent decoder reference corruption by holding P-frames when client needs an IDR.
-        if (target.codecId != FrameCodec.jpeg && s.needsKeyframe && !isKeyOrFull) {
+        // Prevent decoder reference corruption by holding P-frames (and partial JPEG tiles)
+        // when client needs a keyframe / full frame.
+        if (s.needsKeyframe && !isKeyOrFull) {
           continue;
         }
-        if (isKeyOrFull || target.codecId == FrameCodec.jpeg) {
+        if (isKeyOrFull) {
           s.needsKeyframe = false;
         }
         s.explicitSyncRequested = false;
+        s.activeCodec = activeCodecLabel;
+        final Uint8List? clientMid =
+            midHeader != null ? Uint8List.fromList(midHeader) : null;
         final int t0Us = _streamClock.elapsedMicroseconds;
-        final int sentSeq = await (envelope != null
-                ? s.sendFrameEnvelope(envelope, rawPayload, midHeader: midHeader)
-                : s.sendPacket(BinaryOpcode.frame, rawPayload))
-            .catchError((_) => 0);
-        final double sendDtMs = (_streamClock.elapsedMicroseconds - t0Us) / 1000.0;
-        if (sentSeq > 0) {
-          ctrl.onFrameDispatched(sentSeq, sendDtMs: sendDtMs);
-        }
+        final FrameEnvelope? env = envelope;
+        final Uint8List payloadToSend = rawPayload;
+        dispatches.add(
+          (env != null
+                  ? s.sendFrameEnvelope(env, payloadToSend, midHeader: clientMid)
+                  : s.sendPacket(BinaryOpcode.frame, payloadToSend))
+              .then((int sentSeq) {
+            final double sendDtMs =
+                (_streamClock.elapsedMicroseconds - t0Us) / 1000.0;
+            if (sentSeq > 0) {
+              ctrl.onFrameDispatched(sentSeq, sendDtMs: sendDtMs);
+            }
+          }).catchError((_) {}),
+        );
+      }
+      if (dispatches.isNotEmpty) {
+        await Future.wait(dispatches);
       }
 
       // Measure real live FPS over 1s sliding window
@@ -3703,12 +3938,9 @@ class HostWsServer {
         _framesWindowStartMs = nowMs;
       }
     } on NativeException catch (e) {
-      if (e.status == NativeStatus.accessLost) {
-        _captureSession?.destroy();
-        _captureSession = null;
-      }
-    } catch (_) {
-      // Keep stream loop resilient
+      _handleCaptureFailure(activeTargetCodecId, e);
+    } catch (e) {
+      addLog('WARN', 'Stream tick error: $e');
     } finally {
       _streamTickInFlight = false;
       if (rescheduleInFinally && _running && _readyScratch.isNotEmpty) {
@@ -3740,11 +3972,69 @@ class HostWsServer {
     bd.setUint32(offset + 8, byteLength, Endian.big);
   }
 
+  void _handleCaptureFailure(int failedCodecId, NativeException e) {
+    final String nativeMsg = e.message.isNotEmpty ? e.message : nativeApi.lastError;
+    final bool isCodecError = e.status == NativeStatus.initFailed ||
+        e.status == NativeStatus.encodeFailed ||
+        e.status == NativeStatus.notSupported ||
+        e.status == NativeStatus.osFailed;
+
+    if (isCodecError && failedCodecId == FrameCodec.hevcAnnexB && _hevcAvailable) {
+      _hevcAvailable = false;
+      addLog(
+        'WARN',
+        'HEVC capture/encode failed (status=${e.status}: $nativeMsg); stepping down to ${_h264Available ? "H.264" : "Dirty-JPEG"}.',
+      );
+      _captureSession?.destroy();
+      _captureSession = null;
+      for (final ClientSession s in _sessions.values) {
+        if (s.authenticated) s.needsKeyframe = true;
+      }
+      return;
+    }
+
+    if (isCodecError && failedCodecId == FrameCodec.h264AnnexB && _h264Available) {
+      _h264Available = false;
+      _hwAccel = false;
+      addLog(
+        'WARN',
+        'H.264 capture/encode failed (status=${e.status}: $nativeMsg); stepping down to Dirty-JPEG.',
+      );
+      _captureSession?.destroy();
+      _captureSession = null;
+      for (final ClientSession s in _sessions.values) {
+        if (s.authenticated) s.needsKeyframe = true;
+      }
+      return;
+    }
+
+    if (e.status == NativeStatus.accessLost ||
+        e.status == NativeStatus.internal ||
+        e.status == NativeStatus.osFailed ||
+        isCodecError) {
+      _captureSession?.destroy();
+      _captureSession = null;
+      _captureErrorBackoffMs = _captureErrorBackoffMs <= 0
+          ? 100
+          : (_captureErrorBackoffMs * 2).clamp(100, 2000);
+      _nextCaptureRetryMs =
+          DateTime.now().millisecondsSinceEpoch + _captureErrorBackoffMs;
+      addLog(
+        'ERROR',
+        'Capture pipeline error (status=${e.status}: $nativeMsg); retrying in ${_captureErrorBackoffMs}ms.',
+      );
+      for (final ClientSession s in _sessions.values) {
+        if (s.authenticated) s.needsKeyframe = true;
+      }
+    }
+  }
+
   CaptureSession? _createCaptureSessionSafe(EffectiveStreamTarget target) {
     try {
       final int codec = target.codecId == FrameCodec.hevcAnnexB
           ? VideoCodec.hevc
           : VideoCodec.h264;
+      final bool wantCursor = abrManager.cursorEnabled;
       final CaptureSession cap = nativeApi.createCapture(CaptureConfig(
         monitorIndex: _activeMonitorIndex - 1,
         targetWidth: target.width,
@@ -3752,40 +4042,51 @@ class HostWsServer {
         fps: target.fps,
         bitrateBps: target.h264BitrateBps,
         codec: codec,
+        preferHardware: target.codecId != FrameCodec.jpeg,
+        compositeCursor: wantCursor,
       ));
       _activeCapWidth = target.width;
       _activeCapHeight = target.height;
       _activeCapFps = target.fps;
       _activeCapCodec = codec;
       _activeCapBitrateBps = target.h264BitrateBps;
+      _activeCapCursorEnabled = wantCursor;
       _lastBitrateUpdateMs = DateTime.now().millisecondsSinceEpoch;
       return cap;
-    } catch (_) {
+    } on NativeException catch (e) {
+      _handleCaptureFailure(target.codecId, e);
+      return null;
+    } catch (e) {
+      _handleCaptureFailure(
+        target.codecId,
+        NativeException(NativeStatus.internal, e.toString()),
+      );
       return null;
     }
   }
 
-  /// Captures a single JPEG snapshot for Vision AI or preview tiles.
+  /// Captures a single full-frame JPEG snapshot decoupled from dirty-rect stream state.
   Future<Uint8List?> captureSnapshotJpeg({int quality = 70}) async {
     try {
-      if (_captureSession != null && !_captureSession!.isDestroyed) {
-        final DirtyJpeg? dj =
-            await _captureSession!.dirtyJpeg(timeoutMs: 150, quality: quality);
-        if (dj != null && dj.jpeg.isNotEmpty) return dj.jpeg;
-      }
       final CaptureSession temp = nativeApi.createCapture(CaptureConfig(
         monitorIndex: _activeMonitorIndex - 1,
         fps: 15,
+        compositeCursor: abrManager.cursorEnabled,
       ));
       try {
         final DirtyJpeg? dj =
-            await temp.dirtyJpeg(timeoutMs: 150, quality: quality);
+            await temp.dirtyJpeg(timeoutMs: 250, quality: quality);
         if (dj != null && dj.jpeg.isNotEmpty) return dj.jpeg;
       } finally {
         temp.destroy();
       }
-    } catch (_) {}
-    return nativeApi.isAvailable ? null : Uint8List.fromList(kMinimalValidJpeg);
+    } catch (e) {
+      addLog('WARN', 'Snapshot capture failed: $e');
+    }
+    if (nativeApi.isAvailable || nativeApi.backendLabel == 'headless') {
+      return null;
+    }
+    return Uint8List.fromList(kMinimalValidJpeg);
   }
 
   /// Samples real OS CPU, RAM, and Disk counters when native DLL is loaded,
@@ -4109,26 +4410,36 @@ class HostWsServer {
   /// Directly executes a local mouse/keyboard/media PC control action.
   void executeLocalInput(Map<String, dynamic> actionPayload) {
     final String type = (actionPayload['type'] ?? '').toString().toLowerCase();
+    (int, int)? resolveLocalXy() {
+      if (actionPayload['nx'] is num && actionPayload['ny'] is num) {
+        return _mapNormalizedXy(
+          actionPayload['nx'] as num,
+          actionPayload['ny'] as num,
+        );
+      }
+      if (actionPayload['x'] is num && actionPayload['y'] is num) {
+        return (
+          (actionPayload['x'] as num).round(),
+          (actionPayload['y'] as num).round(),
+        );
+      }
+      return null;
+    }
+
     switch (type) {
       case 'mouse_move':
+        final (int, int) pt = resolveLocalXy() ?? (0, 0);
         nativeApi.sendMouse(MouseInput(
           action: MouseAction.moveAbs,
-          x: (actionPayload['x'] is num ? (actionPayload['x'] as num).round() : 0),
-          y: (actionPayload['y'] is num ? (actionPayload['y'] as num).round() : 0),
+          x: pt.$1,
+          y: pt.$2,
         ));
       case 'mouse_click':
       case 'mouse_double_click':
-        final bool hasCoords =
-            actionPayload.containsKey('x') && actionPayload.containsKey('y');
-        final int x = (hasCoords && actionPayload['x'] is num)
-            ? (actionPayload['x'] as num).round()
-            : MouseInput.kMouseNoCoord;
-        final int y = (hasCoords && actionPayload['y'] is num)
-            ? (actionPayload['y'] as num).round()
-            : MouseInput.kMouseNoCoord;
-        if (hasCoords &&
-            x != MouseInput.kMouseNoCoord &&
-            y != MouseInput.kMouseNoCoord) {
+        final (int, int)? pt = resolveLocalXy();
+        final int x = pt?.$1 ?? MouseInput.kMouseNoCoord;
+        final int y = pt?.$2 ?? MouseInput.kMouseNoCoord;
+        if (pt != null) {
           nativeApi.sendMouse(
               MouseInput(action: MouseAction.moveAbs, x: x, y: y));
         }
@@ -4141,7 +4452,38 @@ class HostWsServer {
           x: x,
           y: y,
         ));
+      case 'mouse_down':
+        final (int, int)? pt = resolveLocalXy();
+        if (pt != null) {
+          nativeApi.sendMouse(
+              MouseInput(action: MouseAction.moveAbs, x: pt.$1, y: pt.$2));
+        }
+        nativeApi.sendMouse(MouseInput(
+          action: MouseAction.down,
+          button: _mouseButtonCode(
+              (actionPayload['button'] ?? 'left').toString()),
+          x: pt?.$1 ?? MouseInput.kMouseNoCoord,
+          y: pt?.$2 ?? MouseInput.kMouseNoCoord,
+        ));
+      case 'mouse_up':
+        final (int, int)? pt = resolveLocalXy();
+        if (pt != null) {
+          nativeApi.sendMouse(
+              MouseInput(action: MouseAction.moveAbs, x: pt.$1, y: pt.$2));
+        }
+        nativeApi.sendMouse(MouseInput(
+          action: MouseAction.up,
+          button: _mouseButtonCode(
+              (actionPayload['button'] ?? 'left').toString()),
+          x: pt?.$1 ?? MouseInput.kMouseNoCoord,
+          y: pt?.$2 ?? MouseInput.kMouseNoCoord,
+        ));
       case 'mouse_scroll':
+        final (int, int)? pt = resolveLocalXy();
+        if (pt != null) {
+          nativeApi.sendMouse(
+              MouseInput(action: MouseAction.moveAbs, x: pt.$1, y: pt.$2));
+        }
         final int dy =
             actionPayload['dy'] is num ? (actionPayload['dy'] as num).round() : 0;
         nativeApi.sendMouse(

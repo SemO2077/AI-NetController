@@ -14,6 +14,7 @@ class ClientStreamProfile {
     this.targetHeight = 1080,
     this.targetQuality = 80,
     this.targetFps = 60,
+    this.streamEnabled = false,
   });
 
   final String clientId;
@@ -21,7 +22,7 @@ class ClientStreamProfile {
   int targetHeight;
   int targetQuality;
   int targetFps;
-  bool streamEnabled = true;
+  bool streamEnabled;
   bool isSnapshotOnly = false;
   bool ackCapable = false;
   int capV = 1;
@@ -30,7 +31,29 @@ class ClientStreamProfile {
   List<String> codecs = <String>['jpeg'];
   String chroma = 'auto';
   String qualityMode = 'balanced';
+  String codecPreference = 'auto';
+  bool cursorEnabled = true;
   int? preferredMonitor;
+
+  /// Converts the current profile back into a [NormalizedClientCaps] base for
+  /// partial `OP_VIEWPORT_RESIZE` patches so omitted keys are preserved.
+  NormalizedClientCaps toCapsBase() => NormalizedClientCaps(
+        capV: capV,
+        frameEnvelope: frameEnvelope,
+        dirtyRects: dirtyRects,
+        codecs: List<String>.from(codecs),
+        chroma: chroma,
+        qualityMode: qualityMode,
+        codecPreference: codecPreference,
+        cursorEnabled: cursorEnabled,
+        width: targetWidth,
+        height: targetHeight,
+        fps: targetFps,
+        quality: targetQuality,
+        streamEnabled: streamEnabled,
+        frameAck: ackCapable,
+        monitor: preferredMonitor,
+      );
 
   void applyCaps(NormalizedClientCaps caps) {
     if (caps.frameAck != null) {
@@ -54,6 +77,12 @@ class ClientStreamProfile {
     codecs = List<String>.from(caps.codecs);
     chroma = caps.chroma;
     qualityMode = caps.qualityMode;
+    if (caps.codecPreference != null) {
+      codecPreference = caps.codecPreference!;
+    }
+    if (caps.cursorEnabled != null) {
+      cursorEnabled = caps.cursorEnabled!;
+    }
 
     if (caps.width != null && caps.height != null) {
       targetWidth = caps.width!.clamp(kMinViewportWidth, kMaxViewportWidth);
@@ -366,6 +395,28 @@ class StreamAbrManager {
   int defaultHeight;
   int defaultQuality;
   int defaultFps;
+  String codecPolicy = 'auto';
+  bool cursorEnabled = true;
+
+  void setTargetFps(int fps) {
+    final int clamped = fps.clamp(kMinStreamFps, kMaxStreamFps);
+    defaultFps = clamped;
+    for (final ClientStreamProfile p in _profiles.values) {
+      p.targetFps = clamped;
+      _controllers[p.clientId]?.setRequestedTargets(p.targetQuality, clamped);
+    }
+  }
+
+  void setCodecPolicy(String policy) {
+    final String norm = policy.trim().toLowerCase();
+    if (const <String>{'auto', 'hevc', 'h264', 'jpeg'}.contains(norm)) {
+      codecPolicy = norm;
+    }
+  }
+
+  void setCursorEnabled(bool enabled) {
+    cursorEnabled = enabled;
+  }
 
   final Map<String, ClientStreamProfile> _profiles =
       <String, ClientStreamProfile>{};
@@ -479,7 +530,8 @@ class StreamAbrManager {
         .clamp(kMinViewportWidth, kMaxViewportWidth);
     final int effH = ((reqH * effScale).round() & ~1)
         .clamp(kMinViewportHeight, kMaxViewportHeight);
-    final int effFps = reqFps < maxCtrlFps ? reqFps : maxCtrlFps;
+    final int rawEffFps = reqFps < maxCtrlFps ? reqFps : maxCtrlFps;
+    final int effFps = rawEffFps < defaultFps ? rawEffFps : defaultFps;
 
     final bool chroma444 = anyForced420
         ? false
@@ -487,14 +539,31 @@ class StreamAbrManager {
             ? (abrAllows444 || isSettling)
             : (abrAllows444 && (isSettling || effQ >= 78));
 
+    bool allowHevc = hevcAvailable;
+    bool allowH264 = h264Available;
+    if (codecPolicy == 'jpeg') {
+      allowHevc = false;
+      allowH264 = false;
+    } else if (codecPolicy == 'h264') {
+      allowHevc = false;
+    }
+    for (final ClientStreamProfile p in _liveScratch) {
+      if (p.codecPreference == 'jpeg') {
+        allowHevc = false;
+        allowH264 = false;
+      } else if (p.codecPreference == 'h264') {
+        allowHevc = false;
+      }
+    }
+
     int codecId = FrameCodec.jpeg;
     if (useEnvelope) {
       final bool allowVideo = !blockVideoForSharp;
       if (_liveScratch.length == 1) {
         final List<String> cList = first.codecs;
-        if (hevcAvailable && allowVideo && !isSettling && cList.contains('hevc')) {
+        if (allowHevc && allowVideo && !isSettling && cList.contains('hevc')) {
           codecId = FrameCodec.hevcAnnexB;
-        } else if (h264Available && allowVideo && !isSettling && cList.contains('h264')) {
+        } else if (allowH264 && allowVideo && !isSettling && cList.contains('h264')) {
           codecId = FrameCodec.h264AnnexB;
         } else if (cList.contains('jpeg')) {
           codecId = FrameCodec.jpeg;
@@ -506,9 +575,9 @@ class StreamAbrManager {
         for (int i = 1; i < _liveScratch.length; i++) {
           common = common.intersection(_liveScratch[i].codecs.toSet());
         }
-        if (hevcAvailable && common.contains('hevc') && allowVideo && !isSettling) {
+        if (allowHevc && common.contains('hevc') && allowVideo && !isSettling) {
           codecId = FrameCodec.hevcAnnexB;
-        } else if (h264Available &&
+        } else if (allowH264 &&
             common.contains('h264') &&
             allowVideo &&
             !isSettling) {
@@ -522,8 +591,9 @@ class StreamAbrManager {
     }
 
     final int pixels = effW * effH;
+    final int dynamicFloor = (pixels * 0.6).round().clamp(500000, 2500000);
     final int baseBps =
-        ((pixels * effFps * 0.12) * (effQ / 80.0)).round().clamp(2500000, 35000000);
+        ((pixels * effFps * 0.12) * (effQ / 80.0)).round().clamp(dynamicFloor, 35000000);
 
     return EffectiveStreamTarget(
       width: effW,

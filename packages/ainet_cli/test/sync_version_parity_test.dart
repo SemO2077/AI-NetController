@@ -27,7 +27,7 @@ void main() {
       );
       expect(
         dartOut.toString(),
-        contains('[OK] All 5 versioned files match VERSION.json'),
+        contains('[OK] All 11 versioned files match VERSION.json'),
       );
     });
 

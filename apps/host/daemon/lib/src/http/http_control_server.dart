@@ -1056,20 +1056,48 @@ class HttpControlServer {
     final bool requireTls = cfg['require_tls'] == true || wsServer.tlsActive;
 
     // Combine persisted paired_clients with live connected sessions
-    final List<Map<String, dynamic>> liveClients = wsServer.allSessions
-        .map((ClientSession s) => s.toClientJson())
-        .toList();
     final List<dynamic> persistedClients = cfg['paired_clients'] is List
         ? List<dynamic>.from(cfg['paired_clients'] as List)
         : <dynamic>[];
-    final List<dynamic> mergedClients = <dynamic>[
+    final List<Map<String, dynamic>> liveClients = wsServer.allSessions.map((ClientSession s) {
+      final Map<dynamic, dynamic>? saved = persistedClients.cast<Object?>().firstWhere(
+            (Object? c) => c is Map && (c['id'] == s.id || c['ip'] == s.remoteIp),
+            orElse: () => null,
+          ) as Map<dynamic, dynamic>?;
+      return s.toClientJson(
+        isTrusted: saved != null && saved['isTrusted'] == true,
+        inputAllowed: saved == null || saved['inputAllowed'] != false,
+      );
+    }).toList();
+    final List<Map<String, dynamic>> mergedClients = <Map<String, dynamic>>[
       ...liveClients,
       for (final Object? c in persistedClients)
         if (c is Map &&
             !liveClients.any((Map<String, dynamic> l) =>
                 l['id'] == c['id'] || l['ip'] == c['ip']))
-          c,
+          <String, dynamic>{
+            ...Map<String, dynamic>.from(c),
+            'sessionId': (c['sessionId'] ?? c['id'] ?? '').toString(),
+            'ip': (c['ip'] ?? '').toString(),
+            'device': (c['device'] ?? c['name'] ?? c['id'] ?? 'Paired Device').toString(),
+            'name': (c['name'] ?? c['device'] ?? c['id'] ?? 'Paired Device').toString(),
+            'rttMs': (c['rttMs'] is num) ? (c['rttMs'] as num).toDouble() : 0.0,
+            'decodeMs': (c['decodeMs'] is num) ? (c['decodeMs'] as num).toDouble() : 0.0,
+            'renderFps': (c['renderFps'] is num) ? (c['renderFps'] as num).toDouble() : 0.0,
+            'codec': (c['codec'] ?? 'jpeg').toString(),
+            'aead': (c['aead'] ?? (c['encrypted'] == true ? 'ChaCha20-Poly1305' : 'none')).toString(),
+            'trusted': c['isTrusted'] == true || c['trusted'] == true,
+            'isTrusted': c['isTrusted'] == true || c['trusted'] == true,
+            'inputEnabled': c['inputAllowed'] != false && c['inputEnabled'] != false,
+            'inputAllowed': c['inputAllowed'] != false && c['inputEnabled'] != false,
+            'connectedAt': c['connectedAt'] ?? 0,
+          },
     ];
+
+    final Object? rawPinIssuedAt = cfg['pin_issued_at'];
+    final int? pinIssuedAt = (rawPinIssuedAt is num && rawPinIssuedAt.toInt() > 0)
+        ? rawPinIssuedAt.toInt()
+        : null;
 
     final Map<String, dynamic> updateState = selfUpdater.getUpdateStatus();
     final sysMetrics = wsServer.sampleSystemMetrics();
@@ -1103,13 +1131,16 @@ class HttpControlServer {
       'fileTransferEnabled': cfg['file_transfer_enabled'] != false,
       'audioControlEnabled': cfg['audio_control_enabled'] != false,
       'ollamaBridgeEnabled': cfg['ollama_bridge_enabled'] != false,
-      'targetFps': cfg['target_fps'] ?? 60,
+      'targetFps': wsServer.abrManager.defaultFps,
       'setupCompleted': cfg['setup_completed'] == true,
       'securityProfile': (cfg['security_profile'] ?? 'balanced').toString(),
       'pairingPin': safePin,
-      'pinIssuedAt': cfg['pin_issued_at'] ?? 0,
+      'pinIssuedAt': pinIssuedAt,
       'pinTtlSeconds': cfg['pin_ttl_seconds'] ?? 900,
       'hasPairingToken': rawTok.length >= 16,
+      'dpapiDegraded': configManager.dpapiDegraded,
+      if (configManager.dpapiWarning.isNotEmpty)
+        'dpapiWarning': configManager.dpapiWarning,
       'requireTls': requireTls,
       'tlsFingerprint':
           wsServer.tlsFingerprint.isNotEmpty ? wsServer.tlsFingerprint : null,
@@ -1117,6 +1148,14 @@ class HttpControlServer {
       'uptime': '$hrs:$mins:$secs',
       'agentUptimeSec': elapsedSec,
       'updateState': updateState,
+      'native': <String, dynamic>{
+        'available': nativeApi.isAvailable,
+        'backendLabel': nativeApi.backendLabel,
+        'abiVersion': nativeApi.abiVersion,
+        'lastError': nativeApi.lastError,
+      },
+      'stream': wsServer.streamTelemetryJson,
+      'pendingApprovals': hitlManager.listPendingJson(),
       'cpuPercent': sysMetrics.cpuPercent,
       'cpuCores': Platform.numberOfProcessors,
       'ramPercent': sysMetrics.ramPercent,
@@ -1126,6 +1165,7 @@ class HttpControlServer {
       'captureFps': wsServer.captureFps,
       'connectedClientsCount': wsServer.authenticatedSessions.length,
       'connectedClients': mergedClients,
+      'clients': mergedClients,
       'blacklistedDevices': cfg['blacklisted_devices'] is List
           ? cfg['blacklisted_devices']
           : const <dynamic>[],
@@ -1176,6 +1216,7 @@ class HttpControlServer {
               : !(c['mdns_enabled'] != false);
           return <String, dynamic>{'mdns_enabled': nextVal};
         });
+        await wsServer.setMdnsEnabled(nextVal);
         final PersistedUiSettings ui = configManager.readUiSettings();
         configManager.writeUiSettings(PersistedUiSettings(
           isAutoDiscovery: nextVal,
@@ -1347,8 +1388,53 @@ class HttpControlServer {
           final int fps = rawFps.toInt();
           if (const <int>{15, 30, 60, 120}.contains(fps)) {
             await configManager.patch(<String, dynamic>{'target_fps': fps});
+            wsServer.setTargetFps(fps);
           }
         }
+      case 'select_monitor':
+        final Object? rawMon = body['monitor'];
+        if (rawMon is num) {
+          final int mon = rawMon.toInt();
+          if (mon >= 1) {
+            await configManager.patch(<String, dynamic>{'active_monitor': mon});
+            wsServer.selectMonitor(mon);
+          }
+        }
+      case 'set_codec_policy':
+        final String policy = (body['policy'] ?? '').toString().trim().toLowerCase();
+        if (!const <String>{'auto', 'hevc', 'h264', 'jpeg'}.contains(policy)) {
+          await _sendJson(
+            res,
+            <String, dynamic>{
+              'error': 'policy must be one of: auto, hevc, h264, jpeg',
+            },
+            statusCode: HttpStatus.badRequest,
+          );
+          return;
+        }
+        await configManager.patch(<String, dynamic>{'codec_policy': policy});
+        wsServer.setCodecPolicy(policy);
+      case 'toggle_cursor_capture':
+        bool nextCursor = true;
+        await configManager.update((Map<String, dynamic> c) {
+          nextCursor = body['enabled'] is bool
+              ? body['enabled'] as bool
+              : !(c['cursor_enabled'] != false);
+          return <String, dynamic>{'cursor_enabled': nextCursor};
+        });
+        wsServer.setCursorEnabled(nextCursor);
+      case 'force_keyframe':
+        wsServer.forceKeyframe();
+      case 'restart_capture':
+        wsServer.restartCapture();
+      case 'probe_encoders':
+        final Map<String, dynamic> probe = wsServer.probeEncodersNow();
+        await _sendJson(res, <String, dynamic>{
+          'success': true,
+          'probe': probe,
+          'daemon': await buildDaemonSnapshot(),
+        });
+        return;
       case 'rotate_token':
         final String nextTok = await configManager.rotateToken();
         wsServer.addLog('SECURITY', 'Pairing token rotated and sealed.');
@@ -1517,10 +1603,16 @@ class HttpControlServer {
       'set "CST_AGENT_PORT=$wsPort"',
       'cd /d "%~dp0"',
       'netsh advfirewall firewall add rule name="AI NetController Daemon" dir=in action=allow protocol=TCP localport=$wsPort profile=private >nul 2>nul',
+      'if not exist "ainet_native.dll" (',
+      '    echo [WARN] ainet_native.dll not found alongside ainet_host.exe - streaming/input will run in degraded headless mode.',
+      ')',
       'if exist "ainet_host.exe" (',
       '    start "AI NetController Host" "ainet_host.exe"',
       ') else (',
       '    echo [!] Place this script alongside ainet_host.exe.',
+      ')',
+      'if exist "ainet_host_ui.exe" (',
+      '    start "AI NetController Control Panel" "ainet_host_ui.exe"',
       ')',
       'pause',
     ];
@@ -1805,15 +1897,102 @@ class HttpControlServer {
   }
 
   Future<void> _handleUpdateCheck(HttpResponse res) async {
-    final Map<String, dynamic> inv =
-        _buildUpdateInventoryPayload(checkedRemote: true);
+    final Map<String, dynamic> merged =
+        await releaseCatalog.getMergedLatestRelease(forceRemote: true);
+    final String latestTagRaw =
+        (merged['latestTag'] ?? 'v$appVersion').toString().trim();
+    final String normalizedLatest =
+        latestTagRaw.startsWith('v') || latestTagRaw.startsWith('V')
+            ? 'v${latestTagRaw.substring(1)}'
+            : 'v$latestTagRaw';
+    final String normalizedAgent =
+        appVersion.startsWith('v') || appVersion.startsWith('V')
+            ? 'v${appVersion.substring(1)}'
+            : 'v$appVersion';
+    final bool updateAvailable = compareSemver(normalizedLatest, normalizedAgent) > 0;
+    final Map<String, dynamic> verification = merged['verification'] is Map
+        ? Map<String, dynamic>.from(merged['verification'] as Map)
+        : <String, dynamic>{'ed25519Status': 'missing'};
+    final String ed25519Status =
+        (verification['ed25519Status'] ?? 'missing').toString();
+    final String releaseNotes = (merged['releaseNotes'] ?? '').toString();
+
+    String sha256 = '';
+    final Object? rawManifest = merged['manifest'];
+    if (rawManifest is Map && rawManifest['artifacts'] is List) {
+      final List<dynamic> arts = rawManifest['artifacts'] as List<dynamic>;
+      Map<dynamic, dynamic>? preferred;
+      for (final Object? a in arts) {
+        if (a is! Map<dynamic, dynamic>) continue;
+        final String name = (a['name'] ?? a['filename'] ?? '').toString().toLowerCase();
+        if (name.contains('portable.zip') || name.contains('hostagent')) {
+          preferred = a;
+          if (name.contains('portable.zip')) break;
+        }
+        preferred ??= a;
+      }
+      if (preferred != null) {
+        sha256 = (preferred['sha256'] ?? preferred['checksum'] ?? '').toString();
+      }
+    }
+
+    final Map<String, dynamic> updateState = selfUpdater.getUpdateStatus();
+    final List<Map<String, dynamic>> components = <Map<String, dynamic>>[
+      <String, dynamic>{
+        'id': 'cst-host-agent',
+        'name': 'AI NetController Unified Host Daemon (ainet_host.exe)',
+        'category': 'core_system',
+        'engineType': 'host_daemon',
+        'currentVersion': normalizedAgent,
+        'latestVersion': normalizedLatest,
+        'agentReachable': wsServer.isRunning,
+        'protocolVersion': kProtocolVersion,
+        'status': updateAvailable ? 'available' : 'up_to_date',
+        'ed25519Status': ed25519Status,
+        'ed25519Reason': (verification['ed25519Reason'] ?? '').toString(),
+        'updateState': updateState,
+        'lastChecked': 'Just now',
+        'artifacts': rawManifest is Map && rawManifest['artifacts'] is List
+            ? rawManifest['artifacts']
+            : const <dynamic>[],
+      },
+      <String, dynamic>{
+        'id': 'control-server',
+        'name': 'Embedded Control Server & Web Console',
+        'category': 'core_system',
+        'engineType': 'host_daemon',
+        'currentVersion': normalizedAgent,
+        'latestVersion': normalizedLatest,
+        'status': updateAvailable ? 'available' : 'up_to_date',
+        'size': 'Dart AOT Binary',
+        'ed25519Status': ed25519Status,
+        'ed25519Reason': (verification['ed25519Reason'] ?? '').toString(),
+        'lastChecked': 'Just now',
+      },
+    ];
+
     await _sendJson(res, <String, dynamic>{
       'success': true,
       'timestamp': DateTime.now().toUtc().toIso8601String(),
-      'checkedComponents': inv['components'],
-      'latestRelease': inv['latestRelease'],
+      'agentVersion': normalizedAgent,
+      'latestVersion': normalizedLatest,
+      'updateAvailable': updateAvailable,
+      'sha256': sha256,
+      'changelog': releaseNotes,
+      'releaseNotes': releaseNotes,
+      'ed25519Status': ed25519Status,
+      'checkedComponents': components,
+      'latestRelease': <String, dynamic>{
+        'tag': normalizedLatest,
+        'source': merged['source'] ?? 'fallback',
+        'fromCache': merged['fromCache'] == true,
+        if (merged['remoteCheckError'] != null)
+          'remoteCheckError': merged['remoteCheckError'],
+        'verification': verification,
+        'manifest': rawManifest,
+        'mirrors': merged['mirrors'] ?? <String, String>{},
+      },
       'agentReachable': wsServer.isRunning,
-      'agentVersion': appVersion,
       'systemInfo': <String, dynamic>{
         'runtime': 'Dart AOT',
         'dartVersion': Platform.version,

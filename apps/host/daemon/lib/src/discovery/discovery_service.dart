@@ -145,7 +145,7 @@ class DiscoveryService {
 
   Uint8List _getOrBuildUdpPayload(DiscoveryMetadata meta) {
     final String key =
-        '${meta.hostname}|${meta.wsPort}|${meta.tlsEnabled}|${meta.tlsFingerprint.isNotEmpty}|${meta.osName}|${meta.version}';
+        '${meta.hostname}|${meta.wsPort}|${meta.tlsEnabled}|${meta.osName}|${meta.version}';
     if (_cachedUdpKey == key && _cachedUdpPayload != null) {
       return _cachedUdpPayload!;
     }
@@ -161,7 +161,7 @@ class DiscoveryService {
       'protocol': kDiscoveryProtocolToken,
       'hostname': meta.hostname,
       'ws_port': meta.wsPort,
-      'tls': meta.tlsEnabled || meta.tlsFingerprint.isNotEmpty,
+      'tls': meta.tlsEnabled,
       'os': meta.osName,
       'version': meta.version,
     })));
@@ -293,8 +293,8 @@ class DiscoveryService {
       'version=${meta.version}',
       'ai=ollama-bridge',
       'hostname=${meta.hostname}',
-      'tls=${(meta.tlsEnabled || meta.tlsFingerprint.isNotEmpty) ? "1" : "0"}',
-      'fp=${meta.tlsFingerprint}',
+      'tls=${meta.tlsEnabled ? "1" : "0"}',
+      'fp=${meta.tlsEnabled ? meta.tlsFingerprint : ""}',
     ];
     final BytesBuilder txtData = BytesBuilder(copy: false);
     for (final String pair in txtPairs) {
@@ -346,7 +346,18 @@ class DiscoveryService {
     return b.toBytes();
   }
 
-  Future<void> stop() async {
+  /// Dynamically starts or stops the mDNS responder without restarting UDP discovery.
+  Future<void> setMdnsEnabled(bool enabled) async {
+    if (enabled) {
+      if (!_mdnsActive) {
+        await _startMdns();
+      }
+      return;
+    }
+    await _stopMdns();
+  }
+
+  Future<void> _stopMdns() async {
     _mdnsAnnounceTimer?.cancel();
     _mdnsAnnounceTimer = null;
     if (_mdnsActive) {
@@ -357,6 +368,10 @@ class DiscoveryService {
     _mdnsSub = null;
     _mdnsSocket?.close();
     _mdnsSocket = null;
+  }
+
+  Future<void> stop() async {
+    await _stopMdns();
 
     await _udpSub?.cancel();
     _udpSub = null;

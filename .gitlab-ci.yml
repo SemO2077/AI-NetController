@@ -86,7 +86,8 @@ windows:build:
       ctest --test-dir native/win/launcher_shim/build --output-on-failure
       $ver = (Get-Content VERSION.json -Raw | ConvertFrom-Json).semver
       $tag = if ($env:CI_COMMIT_TAG) { $env:CI_COMMIT_TAG } else { "v$ver" }
-      dart run packages/ainet_cli/bin/ainet.dart build --host --tag "$tag"
+      dart run packages/ainet_cli/bin/ainet.dart build --host-native --host --desktop-ui --tag "$tag"
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       $exePath = "public/releases/$tag/AI_NetController_HostAgent_${tag}_win64.exe"
       if ($env:AI_CODESIGN_PFX_B64) {
         $pfxPath = Join-Path $env:TEMP "codesign.pfx"
@@ -103,6 +104,9 @@ windows:build:
     expire_in: 30 days
     paths:
       - public/releases/*/AI_NetController_HostAgent_*_win64.exe
+      - public/releases/*/AI_NetController_HostAgent_*_win64_portable.zip
+      - public/releases/*/AI_NetController_Launcher_*_win64.exe
+      - public/releases/*/ainet_native.dll
 
 android:build:
   stage: build
@@ -196,6 +200,12 @@ release:publish:
       links:
         - name: "Windows Host Agent (Standalone .EXE)"
           url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_HostAgent_${CI_COMMIT_TAG}_win64.exe"
+          link_type: package
+        - name: "Windows Host Agent (Portable .ZIP)"
+          url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_HostAgent_${CI_COMMIT_TAG}_win64_portable.zip"
+          link_type: package
+        - name: "Windows Native Capture/Crypto Library (.DLL)"
+          url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/ainet_native.dll"
           link_type: package
         - name: "Android Universal Companion (.APK)"
           url: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/ainetcontroller/$CI_COMMIT_TAG/AI_NetController_${CI_COMMIT_TAG}.apk"

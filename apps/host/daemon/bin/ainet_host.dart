@@ -61,9 +61,7 @@ Future<void> main(List<String> arguments) async {
   if (webDistArg != null && webDistArg.trim().isNotEmpty) {
     webDistDir = Directory(webDistArg.trim());
   } else {
-    final Directory defaultDist =
-        Directory(p.join(Directory.current.path, 'apps', 'web', 'dist'));
-    if (defaultDist.existsSync()) webDistDir = defaultDist;
+    webDistDir = resolveDefaultWebDistDir();
   }
 
   final String? relArg = args.option('releases-dir');

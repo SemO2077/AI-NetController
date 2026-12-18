@@ -19,6 +19,7 @@ const Set<String> kAllowedGithubReleaseSuffixes = <String>{
 
 const Set<String> kAllowedGitlabReleaseSuffixes = <String>{
   '.exe',
+  '.dll',
   '.apk',
   '.zip',
   '.msix',
@@ -601,6 +602,8 @@ Future<int> publishGitlabRelease({
   final List<String> priorityOrder = <String>[
     'AI_NetController_HostAgent_${targetTag}_win64.exe',
     'AI_NetController_HostAgent_${targetTag}_win64_portable.zip',
+    'AI_NetController_Launcher_${targetTag}_win64.exe',
+    'ainet_native.dll',
     'AI_NetController_$targetTag.apk',
     'AI_NetController_${targetTag}_arm64-v8a.apk',
     'SHA256SUMS.txt',
@@ -735,6 +738,9 @@ Future<int> publishGitlabRelease({
         'Windows Host Agent (Standalone .EXE)',
     'AI_NetController_HostAgent_${targetTag}_win64_portable.zip':
         'Windows Host Agent (Portable .ZIP)',
+    'AI_NetController_Launcher_${targetTag}_win64.exe':
+        'Windows Launcher Shim (.EXE)',
+    'ainet_native.dll': 'Windows Native Capture/Crypto Library (.DLL)',
     'AI_NetController_$targetTag.apk': 'Android Universal Companion (.APK)',
     'AI_NetController_${targetTag}_arm64-v8a.apk':
         'Android arm64-v8a Companion (.APK)',
