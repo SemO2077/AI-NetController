@@ -591,7 +591,8 @@ void main() {
       await tester.ensureVisible(settingsBtn);
       await tester.pump();
       await tester.tap(settingsBtn);
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
 
       await tester.tap(find.byKey(const ValueKey('stream-fps-60')));
       await tester.pump();
