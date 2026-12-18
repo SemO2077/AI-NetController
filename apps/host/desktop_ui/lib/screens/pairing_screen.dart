@@ -30,10 +30,14 @@ class PairingScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: controller,
+      listenable: Listenable.merge(<Listenable>[
+        controller.pinClockRevision,
+        controller.connectionRevision,
+      ]),
       builder: (context, _) {
         final palette = CyberPalette.of(context);
         final d = controller.daemon;
+        final online = controller.connected && d.isRunning;
         final pin = controller.activePin;
         final pairUri = controller.activePairUri;
 
@@ -67,13 +71,15 @@ class PairingScreen extends StatelessWidget {
                   final detailsColumn = Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      Row(
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: <Widget>[
                           Text(
                             'Mobile Companion Pairing',
                             style: Theme.of(context).textTheme.headlineSmall,
                           ),
-                          const SizedBox(width: 10),
                           StatusPill(
                             label: d.requireTls ? 'TLS / WSS' : 'LAN WS',
                             color: d.requireTls ? palette.success : palette.sky,
@@ -102,8 +108,10 @@ class PairingScreen extends StatelessWidget {
                             return Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: <Widget>[
-                                Row(
-                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 10,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
                                   children: <Widget>[
                                     Container(
                                       padding: const EdgeInsets.symmetric(
@@ -134,12 +142,12 @@ class PairingScreen extends StatelessWidget {
                                         ),
                                       ),
                                     ),
-                                    const SizedBox(width: 12),
                                     FilledButton.icon(
                                       key: const Key('rotate_pin_button'),
-                                      onPressed: controller.rotatingPin
-                                          ? null
-                                          : controller.rotatePin,
+                                      onPressed:
+                                          (!online || controller.rotatingPin)
+                                              ? null
+                                              : controller.rotatePin,
                                       icon: const Icon(Icons.refresh, size: 16),
                                       label: Text(
                                         controller.rotatingPin
@@ -147,15 +155,13 @@ class PairingScreen extends StatelessWidget {
                                             : 'Rotate PIN',
                                       ),
                                     ),
-                                    if (pin.isNotEmpty) ...<Widget>[
-                                      const SizedBox(width: 8),
+                                    if (pin.isNotEmpty)
                                       OutlinedButton.icon(
                                         onPressed: () =>
                                             _copy(context, pin, 'Pairing PIN'),
                                         icon: const Icon(Icons.copy, size: 15),
                                         label: const Text('Copy'),
                                       ),
-                                    ],
                                   ],
                                 ),
                                 const SizedBox(height: 14),

@@ -39,12 +39,22 @@ class _HitlApprovalDialogState extends State<HitlApprovalDialog> {
   void initState() {
     super.initState();
     _remainingSec = _computeRemaining();
+    if (_remainingSec <= 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          // Return null on timeout so the caller does not dispatch a redundant
+          // deny request for an approval that already expired.
+          Navigator.of(context).pop(null);
+        }
+      });
+      return;
+    }
     _tick = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       final next = _computeRemaining();
       if (next <= 0) {
         _tick?.cancel();
-        Navigator.of(context).pop(false);
+        Navigator.of(context).pop(null);
         return;
       }
       setState(() {

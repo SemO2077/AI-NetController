@@ -24,8 +24,6 @@ class GlassCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = CyberPalette.of(context);
     final effectiveRadius = borderRadius ?? palette.cardRadius;
-    final effectiveBorder = borderColor ??
-        (highlighted ? palette.glassBorderActive : palette.glassBorderIdle);
     final rimColors = borderColor != null
         ? <Color>[borderColor!, borderColor!]
         : palette.rimGradientColors(highlighted: highlighted);
@@ -34,10 +32,6 @@ class GlassCard extends StatelessWidget {
       decoration: BoxDecoration(
         gradient: palette.cardGradient(highlighted: highlighted),
         borderRadius: BorderRadius.circular(effectiveRadius),
-        border: Border.all(
-          color: effectiveBorder,
-          width: highlighted ? 1.3 : 1.0,
-        ),
         boxShadow: <BoxShadow>[
           BoxShadow(
             color: palette.isDaylight
@@ -57,10 +51,10 @@ class GlassCard extends StatelessWidget {
         ],
       ),
       child: CustomPaint(
-        foregroundPainter: _DesktopRimPainter(
+        foregroundPainter: DesktopRimPainter(
           radius: effectiveRadius,
           colors: rimColors,
-          strokeWidth: highlighted ? 1.35 : 0.9,
+          strokeWidth: highlighted ? 1.35 : 1.0,
         ),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(effectiveRadius),
@@ -101,8 +95,12 @@ class GlassCard extends StatelessWidget {
   }
 }
 
-class _DesktopRimPainter extends CustomPainter {
-  const _DesktopRimPainter({
+/// Specular gradient rim painter for [GlassCard].
+///
+/// Exposed publicly as [DesktopRimPainter] so unit tests can assert
+/// [shouldRepaint] reacts to color value changes, not just list length.
+class DesktopRimPainter extends CustomPainter {
+  const DesktopRimPainter({
     required this.radius,
     required this.colors,
     required this.strokeWidth,
@@ -136,10 +134,19 @@ class _DesktopRimPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_DesktopRimPainter oldDelegate) =>
-      oldDelegate.radius != radius ||
-      oldDelegate.strokeWidth != strokeWidth ||
-      oldDelegate.colors.length != colors.length;
+  bool shouldRepaint(DesktopRimPainter oldDelegate) {
+    if (oldDelegate.radius != radius ||
+        oldDelegate.strokeWidth != strokeWidth ||
+        oldDelegate.colors.length != colors.length) {
+      return true;
+    }
+    for (var i = 0; i < colors.length; i++) {
+      if (oldDelegate.colors[i] != colors[i]) {
+        return true;
+      }
+    }
+    return false;
+  }
 }
 
 /// Compact pill badge for online/offline, verification, and security states.

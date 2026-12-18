@@ -68,14 +68,75 @@ class FakeDaemonApi implements DaemonApi {
                   id: 'pixel-9',
                   name: 'Pixel 9 Pro',
                   ip: '192.168.1.44',
+                  sessionId: 'sess-1',
+                  rttMs: 12,
+                  decodeMs: 4.5,
+                  codec: 'h264',
+                  aead: true,
+                  trusted: true,
+                  inputEnabled: true,
+                ),
+              ],
+              blacklistedDevices: <BlacklistedDevice>[
+                BlacklistedDevice(
+                  id: 'BAN-0001',
+                  ip: '192.168.1.99',
+                  device: 'Rogue Phone',
+                  reason: 'Repeated auth failure',
                 ),
               ],
               blacklistedCount: 1,
+              native: NativeStatus(
+                available: true,
+                backendLabel: 'DXGI HW',
+                abiVersion: 1,
+              ),
+              stream: StreamStatus(
+                active: true,
+                paused: false,
+                codec: 'h264',
+                codecPolicy: 'auto',
+                encoderName: 'NVENC H.264',
+                h264Available: true,
+                hevcAvailable: true,
+                hwAccel: true,
+                captureFps: 58,
+                targetFps: 60,
+                width: 1920,
+                height: 1080,
+                bitrateKbps: 12400,
+                droppedFrames: 0,
+                activeMonitorIndex: 0,
+                cursorEnabled: true,
+                monitors: <DisplayMonitor>[
+                  DisplayMonitor(
+                    index: 0,
+                    name: 'DISPLAY1 (Primary)',
+                    width: 1920,
+                    height: 1080,
+                    isPrimary: true,
+                    dpi: 96,
+                  ),
+                  DisplayMonitor(
+                    index: 1,
+                    name: 'DISPLAY2 (Side)',
+                    width: 2560,
+                    height: 1440,
+                    left: 1920,
+                    dpi: 120,
+                  ),
+                ],
+              ),
               logs: <DaemonLogEntry>[
                 DaemonLogEntry(
                   time: '12:00:01',
                   level: 'SECURITY',
                   message: 'Host Daemon initialized on WORKSTATION-01',
+                ),
+                DaemonLogEntry(
+                  time: '12:00:02',
+                  level: 'DIAG',
+                  message: 'DXGI duplication active on monitor #0',
                 ),
               ],
             ),
@@ -243,7 +304,111 @@ class FakeDaemonApi implements DaemonApi {
         daemon = _copyDaemon(autoStartOnBoot: !daemon.autoStartOnBoot);
       case 'set_target_fps':
         final fps = (payload['fps'] as num?)?.toInt();
-        if (fps != null) daemon = _copyDaemon(targetFps: fps);
+        if (fps != null) {
+          daemon = _copyDaemon(
+            targetFps: fps,
+            stream: _copyStream(targetFps: fps),
+          );
+        }
+      case 'select_monitor':
+        final mon = (payload['monitor'] as num?)?.toInt();
+        if (mon != null) {
+          daemon = _copyDaemon(stream: _copyStream(activeMonitorIndex: mon));
+        }
+      case 'set_codec_policy':
+        final pol = payload['policy']?.toString();
+        if (pol != null) {
+          daemon = _copyDaemon(stream: _copyStream(codecPolicy: pol));
+        }
+      case 'toggle_cursor_capture':
+        final enabled = payload['enabled'] as bool? ??
+            !(daemon.stream?.cursorEnabled ?? true);
+        daemon = _copyDaemon(stream: _copyStream(cursorEnabled: enabled));
+      case 'force_keyframe':
+      case 'restart_capture':
+      case 'probe_encoders':
+      case 'run_diagnostics':
+        break;
+      case 'toggle_client_trust':
+        final id = payload['clientId']?.toString() ?? '';
+        daemon = _copyDaemon(
+          connectedClients: daemon.connectedClients
+              .map((c) => c.id == id
+                  ? ConnectedClient(
+                      id: c.id,
+                      name: c.name,
+                      ip: c.ip,
+                      sessionId: c.sessionId,
+                      rttMs: c.rttMs,
+                      decodeMs: c.decodeMs,
+                      renderFps: c.renderFps,
+                      codec: c.codec,
+                      aead: c.aead,
+                      trusted: !c.trusted,
+                      inputEnabled: c.inputEnabled,
+                      connectedAt: c.connectedAt,
+                    )
+                  : c)
+              .toList(growable: false),
+        );
+      case 'toggle_client_input':
+        final id = payload['clientId']?.toString() ?? '';
+        daemon = _copyDaemon(
+          connectedClients: daemon.connectedClients
+              .map((c) => c.id == id
+                  ? ConnectedClient(
+                      id: c.id,
+                      name: c.name,
+                      ip: c.ip,
+                      sessionId: c.sessionId,
+                      rttMs: c.rttMs,
+                      decodeMs: c.decodeMs,
+                      renderFps: c.renderFps,
+                      codec: c.codec,
+                      aead: c.aead,
+                      trusted: c.trusted,
+                      inputEnabled: !c.inputEnabled,
+                      connectedAt: c.connectedAt,
+                    )
+                  : c)
+              .toList(growable: false),
+        );
+      case 'disconnect_client':
+        final id = payload['clientId']?.toString() ?? '';
+        daemon = _copyDaemon(
+          connectedClients: daemon.connectedClients
+              .where((c) => c.id != id)
+              .toList(growable: false),
+        );
+      case 'blacklist_client':
+        final ip = payload['ip']?.toString() ?? '';
+        final nextBans = <BlacklistedDevice>[
+          ...daemon.blacklistedDevices,
+          BlacklistedDevice(
+            id: 'BAN-${daemon.blacklistedDevices.length + 1}',
+            ip: ip,
+            device: payload['device']?.toString() ?? ip,
+            reason: payload['reason']?.toString() ?? '',
+          ),
+        ];
+        daemon = _copyDaemon(
+          blacklistedDevices: nextBans,
+          blacklistedCount: nextBans.length,
+        );
+      case 'unban_device':
+        final banId = payload['banId']?.toString() ?? '';
+        final nextBans = daemon.blacklistedDevices
+            .where((b) => b.id != banId)
+            .toList(growable: false);
+        daemon = _copyDaemon(
+          blacklistedDevices: nextBans,
+          blacklistedCount: nextBans.length,
+        );
+      case 'clear_blacklist':
+        daemon = _copyDaemon(
+          blacklistedDevices: const <BlacklistedDevice>[],
+          blacklistedCount: 0,
+        );
       case 'update_port':
         final port = (payload['port'] as num?)?.toInt();
         if (port != null) daemon = _copyDaemon(port: port);
@@ -300,6 +465,35 @@ class FakeDaemonApi implements DaemonApi {
     return daemon;
   }
 
+  StreamStatus? _copyStream({
+    int? targetFps,
+    int? activeMonitorIndex,
+    String? codecPolicy,
+    bool? cursorEnabled,
+  }) {
+    final s = daemon.stream;
+    if (s == null) return null;
+    return StreamStatus(
+      active: s.active,
+      paused: s.paused,
+      codec: s.codec,
+      codecPolicy: codecPolicy ?? s.codecPolicy,
+      encoderName: s.encoderName,
+      h264Available: s.h264Available,
+      hevcAvailable: s.hevcAvailable,
+      hwAccel: s.hwAccel,
+      captureFps: s.captureFps,
+      targetFps: targetFps ?? s.targetFps,
+      width: s.width,
+      height: s.height,
+      bitrateKbps: s.bitrateKbps,
+      droppedFrames: s.droppedFrames,
+      activeMonitorIndex: activeMonitorIndex ?? s.activeMonitorIndex,
+      cursorEnabled: cursorEnabled ?? s.cursorEnabled,
+      monitors: s.monitors,
+    );
+  }
+
   DaemonState _copyDaemon({
     int? port,
     bool? isPaused,
@@ -318,6 +512,11 @@ class FakeDaemonApi implements DaemonApi {
     String? pairingPin,
     int? pinIssuedAt,
     int? connectedClientsCount,
+    List<ConnectedClient>? connectedClients,
+    List<BlacklistedDevice>? blacklistedDevices,
+    int? blacklistedCount,
+    NativeStatus? native,
+    StreamStatus? stream,
     AgentUpdateState? updateState,
     List<DaemonLogEntry>? logs,
   }) {
@@ -362,8 +561,12 @@ class FakeDaemonApi implements DaemonApi {
       captureFps: daemon.captureFps,
       connectedClientsCount:
           connectedClientsCount ?? daemon.connectedClientsCount,
-      connectedClients: daemon.connectedClients,
-      blacklistedCount: daemon.blacklistedCount,
+      connectedClients: connectedClients ?? daemon.connectedClients,
+      blacklistedDevices: blacklistedDevices ?? daemon.blacklistedDevices,
+      blacklistedCount: blacklistedCount ?? daemon.blacklistedCount,
+      native: native ?? daemon.native,
+      stream: stream ?? daemon.stream,
+      pendingApprovals: daemon.pendingApprovals,
       updateState: updateState ?? daemon.updateState,
       logs: logs ?? daemon.logs,
     );

@@ -56,7 +56,10 @@ void main() {
     expect(find.text('PAUSED'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('telemetry_panic_button')));
-    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm Panic Disconnect'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('panic_confirm_button')));
+    await tester.pumpAndSettle();
     expect(api.actions.last.action, 'panic_disconnect');
   });
 
@@ -210,7 +213,13 @@ void main() {
     await tester.tap(find.byKey(const Key('nav_updates')));
     await tester.pump();
 
-    expect(find.text('v0.130.0'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('update_current_version')),
+        matching: find.text('v0.130.0'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('v0.131.0'), findsOneWidget);
     expect(find.text('ED25519 VERIFIED'), findsOneWidget);
 
@@ -219,6 +228,10 @@ void main() {
     expect(api.updateCheckCount, 1);
 
     await tester.tap(find.byKey(const Key('update_apply_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm Host Agent Update'), findsOneWidget);
+    expect(find.textContaining('exit code 42'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('update_confirm_apply')));
     await tester.pump();
     expect(api.updateExecuteCount, 1);
     expect(find.byKey(const Key('update_progress_panel')), findsOneWidget);
@@ -392,9 +405,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(controller.themeMode, AppThemeMode.daylight);
 
-    // Keyboard shortcut Ctrl+5 switches to Settings screen
+    // Keyboard shortcut Ctrl+6 switches to Settings screen (Ctrl+2 is Stream & Displays)
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
-    await tester.sendKeyEvent(LogicalKeyboardKey.digit5);
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit6);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('settings_theme_mode')), findsOneWidget);

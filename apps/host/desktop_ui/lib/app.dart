@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +9,7 @@ import 'models/models.dart';
 import 'screens/pairing_screen.dart';
 import 'screens/security_screen.dart';
 import 'screens/settings_screen.dart';
+import 'screens/stream_center_screen.dart';
 import 'screens/telemetry_screen.dart';
 import 'screens/updates_screen.dart';
 import 'theme/cyber_glass_theme.dart';
@@ -58,43 +60,81 @@ class HostShellScreen extends StatefulWidget {
 }
 
 class _HostShellScreenState extends State<HostShellScreen> {
+  static const int _maxPromptedApprovalIds = 200;
+  static const List<String> _screenTitles = <String>[
+    'Live Telemetry',
+    'Stream & Displays',
+    'QR Pairing',
+    'Security & HITL',
+    'Updates',
+    'Settings',
+  ];
+
   int _selectedIndex = 0;
   bool _hitlModalOpen = false;
-  final Set<String> _promptedApprovalIds = <String>{};
-  String? _lastShownToast;
+  final LinkedHashSet<String> _promptedApprovalIds = LinkedHashSet<String>();
+  int _lastShownToastSeq = 0;
+  late List<Widget> _screens;
 
   @override
   void initState() {
     super.initState();
-    widget.controller.addListener(_onControllerChanged);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _onControllerChanged());
+    _lastShownToastSeq = widget.controller.toastSequence;
+    _screens = _buildScreens(widget.controller);
+    widget.controller.securityRevision.addListener(_maybePresentHitlDialog);
+    widget.controller.connectionRevision.addListener(_maybeShowActionToast);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _maybePresentHitlDialog();
+      _maybeShowActionToast();
+    });
   }
+
+  List<Widget> _buildScreens(HostController controller) => <Widget>[
+        RepaintBoundary(child: TelemetryScreen(controller: controller)),
+        RepaintBoundary(child: StreamCenterScreen(controller: controller)),
+        RepaintBoundary(child: PairingScreen(controller: controller)),
+        RepaintBoundary(child: SecurityScreen(controller: controller)),
+        RepaintBoundary(child: UpdatesScreen(controller: controller)),
+        RepaintBoundary(child: SettingsScreen(controller: controller)),
+      ];
 
   @override
   void didUpdateWidget(covariant HostShellScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_onControllerChanged);
-      widget.controller.addListener(_onControllerChanged);
+      oldWidget.controller.securityRevision
+          .removeListener(_maybePresentHitlDialog);
+      oldWidget.controller.connectionRevision
+          .removeListener(_maybeShowActionToast);
+      _lastShownToastSeq = widget.controller.toastSequence;
+      _screens = _buildScreens(widget.controller);
+      widget.controller.securityRevision.addListener(_maybePresentHitlDialog);
+      widget.controller.connectionRevision.addListener(_maybeShowActionToast);
     }
   }
 
   @override
   void dispose() {
-    widget.controller.removeListener(_onControllerChanged);
+    widget.controller.securityRevision.removeListener(_maybePresentHitlDialog);
+    widget.controller.connectionRevision.removeListener(_maybeShowActionToast);
     super.dispose();
   }
 
-  void _onControllerChanged() {
-    if (!mounted) return;
-    _maybePresentHitlDialog();
-    _maybeShowActionToast();
+  void _rememberPrompted(String approvalId) {
+    _promptedApprovalIds.remove(approvalId);
+    _promptedApprovalIds.add(approvalId);
+    while (_promptedApprovalIds.length > _maxPromptedApprovalIds) {
+      _promptedApprovalIds.remove(_promptedApprovalIds.first);
+    }
   }
 
   void _maybeShowActionToast() {
+    if (!mounted) return;
+    final seq = widget.controller.toastSequence;
     final msg = widget.controller.actionMessage;
-    if (msg == null || msg == _lastShownToast) return;
-    _lastShownToast = msg;
+    if (msg == null || seq == _lastShownToastSeq) return;
+    _lastShownToastSeq = seq;
     final messenger = ScaffoldMessenger.maybeOf(context);
     if (messenger == null) return;
     final palette = CyberPalette.of(context);
@@ -110,13 +150,15 @@ class _HostShellScreenState extends State<HostShellScreen> {
   }
 
   void _maybePresentHitlDialog() {
-    if (_hitlModalOpen) return;
+    if (!mounted || _hitlModalOpen) return;
     final pending = widget.controller.pendingApprovals;
     if (pending.isEmpty) return;
 
+    final nowSec = (widget.clock ?? DateTime.now)().millisecondsSinceEpoch ~/ 1000;
     PendingApproval? next;
     for (final item in pending) {
-      if (!_promptedApprovalIds.contains(item.approvalId)) {
+      if (!_promptedApprovalIds.contains(item.approvalId) &&
+          item.deadline > nowSec) {
         next = item;
         break;
       }
@@ -124,7 +166,7 @@ class _HostShellScreenState extends State<HostShellScreen> {
     if (next == null) return;
 
     _hitlModalOpen = true;
-    _promptedApprovalIds.add(next.approvalId);
+    _rememberPrompted(next.approvalId);
     final approval = next;
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
@@ -141,10 +183,11 @@ class _HostShellScreenState extends State<HostShellScreen> {
             clock: widget.clock,
           ),
         );
-        if (mounted) {
+        // Only send explicit user decisions; null means timeout auto-dismiss.
+        if (mounted && approved != null) {
           await widget.controller.resolveApproval(
             approval.approvalId,
-            approved: approved == true,
+            approved: approved,
           );
         }
       } finally {
@@ -161,14 +204,6 @@ class _HostShellScreenState extends State<HostShellScreen> {
     final controller = widget.controller;
     final palette = CyberPalette.of(context);
 
-    final screens = <Widget>[
-      RepaintBoundary(child: TelemetryScreen(controller: controller)),
-      RepaintBoundary(child: PairingScreen(controller: controller)),
-      RepaintBoundary(child: SecurityScreen(controller: controller)),
-      RepaintBoundary(child: UpdatesScreen(controller: controller)),
-      RepaintBoundary(child: SettingsScreen(controller: controller)),
-    ];
-
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.digit1, control: true): () =>
@@ -181,6 +216,15 @@ class _HostShellScreenState extends State<HostShellScreen> {
             setState(() => _selectedIndex = 3),
         const SingleActivator(LogicalKeyboardKey.digit5, control: true): () =>
             setState(() => _selectedIndex = 4),
+        const SingleActivator(LogicalKeyboardKey.digit6, control: true): () =>
+            setState(() => _selectedIndex = 5),
+        const SingleActivator(LogicalKeyboardKey.keyP, control: true): () {
+          if (controller.connected &&
+              controller.daemon.isRunning &&
+              !controller.busyAction) {
+            unawaited(controller.togglePause());
+          }
+        },
         const SingleActivator(LogicalKeyboardKey.keyR, control: true): () =>
             unawaited(controller.refreshAll()),
       },
@@ -200,7 +244,12 @@ class _HostShellScreenState extends State<HostShellScreen> {
               Row(
                 children: <Widget>[
                   ListenableBuilder(
-                    listenable: controller,
+                    listenable: Listenable.merge(<Listenable>[
+                      controller.connectionRevision,
+                      controller.securityRevision,
+                      controller.updateRevision,
+                      controller.streamRevision,
+                    ]),
                     builder: (context, _) => RepaintBoundary(
                       child: _NavRailPanel(
                         selectedIndex: _selectedIndex,
@@ -210,6 +259,10 @@ class _HostShellScreenState extends State<HostShellScreen> {
                                     false) ||
                                 controller.showRollbackBanner,
                         connected: controller.connected,
+                        versionLabel: controller.daemon.agentVersion ??
+                            controller.updateStatus?.agentVersion ??
+                            'Host UI',
+                        nativeStatus: controller.daemon.native,
                         onSelect: (index) =>
                             setState(() => _selectedIndex = index),
                       ),
@@ -224,22 +277,20 @@ class _HostShellScreenState extends State<HostShellScreen> {
                     child: Column(
                       children: <Widget>[
                         ListenableBuilder(
-                          listenable: controller,
+                          listenable: Listenable.merge(<Listenable>[
+                            controller.connectionRevision,
+                            controller.securityRevision,
+                            controller.themeRevision,
+                          ]),
                           builder: (context, _) => RepaintBoundary(
                             child: _TopControlBar(
                               controller: controller,
-                              screenTitle: const <String>[
-                                'Live Telemetry',
-                                'QR Pairing',
-                                'Security & HITL',
-                                'Updates',
-                                'Settings',
-                              ][_selectedIndex],
+                              screenTitle: _screenTitles[_selectedIndex],
                             ),
                           ),
                         ),
                         ListenableBuilder(
-                          listenable: controller,
+                          listenable: controller.connectionRevision,
                           builder: (context, _) {
                             final err = controller.connectionError;
                             if (err == null) return const SizedBox.shrink();
@@ -252,7 +303,7 @@ class _HostShellScreenState extends State<HostShellScreen> {
                         Expanded(
                           child: IndexedStack(
                             index: _selectedIndex,
-                            children: screens,
+                            children: _screens,
                           ),
                         ),
                       ],
@@ -274,6 +325,8 @@ class _NavRailPanel extends StatelessWidget {
     required this.pendingHitlCount,
     required this.hasUpdateBadge,
     required this.connected,
+    required this.versionLabel,
+    required this.nativeStatus,
     required this.onSelect,
   });
 
@@ -281,13 +334,23 @@ class _NavRailPanel extends StatelessWidget {
   final int pendingHitlCount;
   final bool hasUpdateBadge;
   final bool connected;
+  final String versionLabel;
+  final NativeStatus? nativeStatus;
   final ValueChanged<int> onSelect;
 
   @override
   Widget build(BuildContext context) {
     final palette = CyberPalette.of(context);
+    final isDegraded = nativeStatus != null && !nativeStatus!.available;
+    final pillColor = !connected
+        ? palette.textTertiary
+        : (isDegraded ? palette.accent : palette.success);
+    final pillText = !connected
+        ? 'OFFLINE'
+        : (nativeStatus != null ? nativeStatus!.shortPillLabel : 'CONNECTED');
+
     return Container(
-      width: 184,
+      width: 190,
       color: palette.surface.withValues(alpha: palette.isDaylight ? 0.82 : 0.72),
       child: Column(
         children: <Widget>[
@@ -343,11 +406,20 @@ class _NavRailPanel extends StatelessWidget {
             onTap: () => onSelect(0),
           ),
           _NavItem(
+            key: const Key('nav_stream'),
+            icon: Icons.monitor,
+            label: 'Stream & Displays',
+            showDot: isDegraded,
+            badgeColor: palette.accent,
+            selected: selectedIndex == 1,
+            onTap: () => onSelect(1),
+          ),
+          _NavItem(
             key: const Key('nav_pairing'),
             icon: Icons.qr_code_2,
             label: 'QR Pairing',
-            selected: selectedIndex == 1,
-            onTap: () => onSelect(1),
+            selected: selectedIndex == 2,
+            onTap: () => onSelect(2),
           ),
           _NavItem(
             key: const Key('nav_security'),
@@ -355,8 +427,8 @@ class _NavRailPanel extends StatelessWidget {
             label: 'Security',
             badgeCount: pendingHitlCount,
             badgeColor: palette.accent,
-            selected: selectedIndex == 2,
-            onTap: () => onSelect(2),
+            selected: selectedIndex == 3,
+            onTap: () => onSelect(3),
           ),
           _NavItem(
             key: const Key('nav_updates'),
@@ -364,25 +436,44 @@ class _NavRailPanel extends StatelessWidget {
             label: 'Updates',
             showDot: hasUpdateBadge,
             badgeColor: palette.warning,
-            selected: selectedIndex == 3,
-            onTap: () => onSelect(3),
+            selected: selectedIndex == 4,
+            onTap: () => onSelect(4),
           ),
           _NavItem(
             key: const Key('nav_settings'),
             icon: Icons.tune,
             label: 'Settings',
-            selected: selectedIndex == 4,
-            onTap: () => onSelect(4),
+            selected: selectedIndex == 5,
+            onTap: () => onSelect(5),
           ),
           const Spacer(),
           Padding(
             padding: const EdgeInsets.all(14),
-            child: Text(
-              'Tray-Free Control Panel',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: palette.textTertiary,
-                    fontSize: 11,
-                  ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                StatusPill(
+                  key: const Key('nav_footer_pill'),
+                  label: pillText,
+                  color: pillColor,
+                  icon: isDegraded
+                      ? Icons.warning_amber_rounded
+                      : (connected ? Icons.memory : Icons.cloud_off),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  versionLabel.startsWith('v')
+                      ? versionLabel
+                      : (versionLabel == 'Host UI'
+                          ? versionLabel
+                          : 'v$versionLabel'),
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: palette.textTertiary,
+                        fontSize: 11,
+                        fontFamily: 'Consolas',
+                      ),
+                ),
+              ],
             ),
           ),
         ],
@@ -454,8 +545,10 @@ class _NavItem extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                      color: selected ? palette.textPrimary : palette.textSecondary,
+                      color:
+                          selected ? palette.textPrimary : palette.textSecondary,
                     ),
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
                 if (badgeCount > 0)
@@ -513,14 +606,18 @@ class _TopControlBar extends StatelessWidget {
       height: 54,
       padding: const EdgeInsets.symmetric(horizontal: 20),
       decoration: BoxDecoration(
-        color: palette.surface.withValues(alpha: palette.isDaylight ? 0.78 : 0.65),
+        color:
+            palette.surface.withValues(alpha: palette.isDaylight ? 0.78 : 0.65),
         border: Border(bottom: BorderSide(color: palette.dividerColor)),
       ),
       child: Row(
         children: <Widget>[
-          Text(
-            screenTitle,
-            style: Theme.of(context).textTheme.titleMedium,
+          Flexible(
+            child: Text(
+              screenTitle,
+              style: Theme.of(context).textTheme.titleMedium,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
           const Spacer(),
           StatusPill(
@@ -529,6 +626,22 @@ class _TopControlBar extends StatelessWidget {
             icon: Icons.security,
           ),
           const SizedBox(width: 8),
+          Tooltip(
+            message: 'Quick View-Only Mode',
+            child: IconButton(
+              key: const Key('topbar_view_only_toggle'),
+              onPressed: (controller.connected &&
+                      d.isRunning &&
+                      !controller.busyAction)
+                  ? () => controller.sendAction('toggle_view_only')
+                  : null,
+              icon: Icon(
+                d.viewOnlyMode ? Icons.visibility : Icons.mouse,
+                size: 18,
+                color: d.viewOnlyMode ? palette.warning : palette.textSecondary,
+              ),
+            ),
+          ),
           Tooltip(
             message: 'Cycle Polarity (${controller.themeMode.shortLabel})',
             child: IconButton(
@@ -605,13 +718,16 @@ class _ConnectionErrorStrip extends StatelessWidget {
           Icon(Icons.error_outline, size: 16, color: palette.accent),
           const SizedBox(width: 8),
           Expanded(
-            child: Text(
-              message,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: palette.textPrimary,
-                  ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            child: Tooltip(
+              message: message,
+              child: Text(
+                message,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: palette.textPrimary,
+                    ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
           ),
           TextButton(
