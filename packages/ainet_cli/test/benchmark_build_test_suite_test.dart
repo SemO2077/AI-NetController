@@ -197,7 +197,7 @@ void main() {
       final int code = await AinetCliRunner(out: out, err: StringBuffer())
           .run(<String>['--version']);
       expect(code, 0);
-      expect(out.toString(), contains('ainet v0.130.0'));
+      expect(out.toString(), contains('ainet ${getReleaseTag(repoRoot)}'));
     });
 
     test('test command runs suites with mocked runner and summarizes JSON', () async {

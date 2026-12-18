@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to build and publish (defaults to VERSION.json version, e.g. v0.130.0)"
+        description: "Release tag to build and publish (defaults to VERSION.json version, e.g. v0.140.0)"
         required: false
         default: ""
 
@@ -87,24 +87,11 @@ jobs:
             if ($code -ne 0) { exit $code }
           }
 
-      - name: Build and test C++20 native targets (ainet_native & launcher_shim)
-        shell: pwsh
-        run: |
-          dart run packages/ainet_cli/bin/ainet.dart build --host-native
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir native/win/ainet_native/build --output-on-failure
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir native/win/launcher_shim/build --output-on-failure
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build Windows Host Daemon & Desktop UI
+      - name: Resolve target release tag
+        id: win_meta
         shell: pwsh
         env:
           RELEASE_TAG_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
-          AI_CODESIGN_THUMBPRINT: ${{ secrets.AI_CODESIGN_THUMBPRINT }}
-          AI_CODESIGN_PFX_B64: ${{ secrets.AI_CODESIGN_PFX_B64 }}
-          AI_CODESIGN_PFX_PASSWORD: ${{ secrets.AI_CODESIGN_PFX_PASSWORD }}
-          AI_CODESIGN_TIMESTAMP_URL: ${{ vars.AI_CODESIGN_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
         run: |
           $tag = $env:RELEASE_TAG_INPUT
           if (-not $tag -or $tag -eq "main") {
@@ -115,6 +102,30 @@ jobs:
             Write-Error "Invalid release tag format: $tag"
             exit 1
           }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build and test C++20 native targets (ainet_native & launcher_shim)
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.win_meta.outputs.tag }}
+        run: |
+          dart run packages/ainet_cli/bin/ainet.dart build --host-native --tag "$env:RELEASE_TAG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir native/win/ainet_native/build --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir native/win/launcher_shim/build --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows Host Daemon & Desktop UI
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.win_meta.outputs.tag }}
+          AI_CODESIGN_THUMBPRINT: ${{ secrets.AI_CODESIGN_THUMBPRINT }}
+          AI_CODESIGN_PFX_B64: ${{ secrets.AI_CODESIGN_PFX_B64 }}
+          AI_CODESIGN_PFX_PASSWORD: ${{ secrets.AI_CODESIGN_PFX_PASSWORD }}
+          AI_CODESIGN_TIMESTAMP_URL: ${{ vars.AI_CODESIGN_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          $tag = $env:RELEASE_TAG
           if ($env:AI_CODESIGN_PFX_B64) {
             $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:AI_CODESIGN_PFX_B64))
@@ -124,21 +135,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $relDir = "public/releases/$tag"
           $exePath = "$relDir/AI_NetController_HostAgent_${tag}_win64.exe"
+          $launcherPath = "$relDir/AI_NetController_Launcher_${tag}_win64.exe"
           if ($env:AI_CODESIGN_THUMBPRINT -or $env:AI_CODESIGN_PFX) {
-            dart run packages/ainet_cli/bin/ainet.dart sign $exePath --timestamp-url "$env:AI_CODESIGN_TIMESTAMP_URL"
+            dart run packages/ainet_cli/bin/ainet.dart sign $exePath --timestamp-url "$env:AI_CODESIGN_TIMESTAMP_URL" --skip-defender
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path $launcherPath) {
+              dart run packages/ainet_cli/bin/ainet.dart sign $launcherPath --timestamp-url "$env:AI_CODESIGN_TIMESTAMP_URL" --skip-defender
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
           } else {
             Write-Output "::warning::Neither AI_CODESIGN_THUMBPRINT nor AI_CODESIGN_PFX_B64 configured; signing with persistent self-signed dev cert."
-            dart run packages/ainet_cli/bin/ainet.dart sign $exePath --allow-self-signed --skip-timestamp
+            dart run packages/ainet_cli/bin/ainet.dart sign $exePath --allow-self-signed --skip-timestamp --skip-defender
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path $launcherPath) {
+              dart run packages/ainet_cli/bin/ainet.dart sign $launcherPath --allow-self-signed --skip-timestamp --skip-defender
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
           }
           Copy-Item $exePath "." -Force
+          if (Test-Path $launcherPath) {
+            Copy-Item $launcherPath "." -Force
+          }
 
       - name: Upload Windows Host Daemon artifacts
         uses: actions/upload-artifact@v7
         with:
           name: windows-agent-release
-          path: AI_NetController_HostAgent_*_win64.exe
+          path: AI_NetController_*_win64.exe
           if-no-files-found: error
 
   build-android-apk:
@@ -202,8 +225,10 @@ jobs:
             chmod 600 "$KS_PATH"
             export AI_ANDROID_KEYSTORE="$KS_PATH"
             export AI_RELEASE_BUILD=1
+          elif [[ "${GITHUB_REF:-}" == refs/tags/* ]] && [ -f "public/releases/${TAG}/RELEASE_MANIFEST.json.sig" ]; then
+            echo "::notice::Offline-signed release (${TAG}) already commits RELEASE_MANIFEST.json.sig; running debug-signed Android APK verification build without replacing local release binaries."
           elif [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
-            echo "ERROR: AI_ANDROID_KEYSTORE_B64 secret is required for tagged release builds." >&2
+            echo "ERROR: AI_ANDROID_KEYSTORE_B64 secret is required for tagged release builds without a committed Ed25519 manifest signature." >&2
             exit 1
           else
             echo "::warning::AI_ANDROID_KEYSTORE_B64 not configured for manual dispatch; falling back to debug signing."
@@ -291,7 +316,31 @@ jobs:
         with:
           path: ${{ runner.temp }}/release-downloads
 
+      - name: Determine offline-signed vs CI-signed release mode
+        id: mode
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          AI_MANIFEST_ED25519_KEY_B64: ${{ secrets.AI_MANIFEST_ED25519_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          SIG_FILE="public/releases/${RELEASE_TAG}/RELEASE_MANIFEST.json.sig"
+          if [ -z "${AI_MANIFEST_ED25519_KEY_B64:-}" ] && [ -f "$SIG_FILE" ]; then
+            echo "offline_signed=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Committed Ed25519 signature found at $SIG_FILE and AI_MANIFEST_ED25519_KEY_B64 is absent; verifying committed manifest without overwriting offline-signed GitHub Release assets."
+          else
+            echo "offline_signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify committed offline-signed release manifest
+        if: steps.mode.outputs.offline_signed == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dart run packages/ainet_cli/bin/ainet.dart verify --tag "$RELEASE_TAG" --skip-checksums
+
       - name: Stage release directory, checksums, and signed schema-v2 manifest
+        if: steps.mode.outputs.offline_signed != 'true'
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           DOWNLOAD_DIR: ${{ runner.temp }}/release-downloads
@@ -308,6 +357,7 @@ jobs:
           dart run packages/ainet_cli/bin/ainet.dart manifest --tag "$RELEASE_TAG" $REQ_SIG
 
       - name: Publish GitHub Release
+        if: steps.mode.outputs.offline_signed != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
@@ -316,6 +366,7 @@ jobs:
           dart run packages/ainet_cli/bin/ainet.dart publish --platform github --tag "$RELEASE_TAG"
 
       - name: Mirror release to GitLab (when GITLAB_TOKEN is configured)
+        if: steps.mode.outputs.offline_signed != 'true'
         env:
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}

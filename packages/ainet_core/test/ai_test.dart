@@ -128,6 +128,24 @@ Done!
         for (int i = 0; i < 20; i++) {
           expect(mem.facts, contains('Fact #$i'));
         }
+
+        // Cached repeated reads succeed and detect external file modification
+        final HostAiMemory cachedMem = await store.getHostMemory('pc-1');
+        expect(cachedMem.facts.length, 20);
+
+        final File memFile =
+            File('${tmp.path}${Platform.pathSeparator}host_memory.json');
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        memFile.writeAsStringSync(
+          jsonEncode(<String, dynamic>{
+            'pc-1': <String, dynamic>{
+              'facts': <String>['Externally updated fact'],
+            },
+          }),
+          flush: true,
+        );
+        final HostAiMemory invalidated = await store.getHostMemory('pc-1');
+        expect(invalidated.facts, equals(<String>['Externally updated fact']));
       } finally {
         tmp.deleteSync(recursive: true);
       }

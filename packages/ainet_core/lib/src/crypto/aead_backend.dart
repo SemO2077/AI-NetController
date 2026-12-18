@@ -290,11 +290,48 @@ class PureDartChaCha20Poly1305Backend implements ScatterAeadBackend {
 
     int h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0;
 
-    void processBlock(ByteData blkBd, int off) {
-      final int b0 = blkBd.getUint32(off, Endian.little);
-      final int b1 = blkBd.getUint32(off + 4, Endian.little);
-      final int b2 = blkBd.getUint32(off + 8, Endian.little);
-      final int b3 = blkBd.getUint32(off + 12, Endian.little);
+    // 1. AAD full 16-byte blocks
+    final ByteData aadBd = ByteData.sublistView(aad);
+    final int aadLen = aad.length;
+    int pos = 0;
+    while (pos + 16 <= aadLen) {
+      final int b0 = aadBd.getUint32(pos, Endian.little);
+      final int b1 = aadBd.getUint32(pos + 4, Endian.little);
+      final int b2 = aadBd.getUint32(pos + 8, Endian.little);
+      final int b3 = aadBd.getUint32(pos + 12, Endian.little);
+
+      h0 += b0 & 0x03FFFFFF;
+      h1 += ((b0 >> 26) | (b1 << 6)) & 0x03FFFFFF;
+      h2 += ((b1 >> 20) | (b2 << 12)) & 0x03FFFFFF;
+      h3 += ((b2 >> 14) | (b3 << 18)) & 0x03FFFFFF;
+      h4 += (b3 >> 8) | (1 << 24);
+
+      final int d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+      int d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+      int d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+      int d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+      int d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+      int c = d0 >> 26; h0 = d0 & 0x03FFFFFF; d1 += c;
+      c = d1 >> 26; h1 = d1 & 0x03FFFFFF; d2 += c;
+      c = d2 >> 26; h2 = d2 & 0x03FFFFFF; d3 += c;
+      c = d3 >> 26; h3 = d3 & 0x03FFFFFF; d4 += c;
+      c = d4 >> 26; h4 = d4 & 0x03FFFFFF; h0 += c * 5;
+      c = h0 >> 26; h0 &= 0x03FFFFFF; h1 += c;
+      pos += 16;
+    }
+    final int aadRem = aadLen - pos;
+    if (aadRem > 0) {
+      for (int i = 0; i < aadRem; i++) {
+        _polyPad[i] = aad[pos + i];
+      }
+      for (int i = aadRem; i < 16; i++) {
+        _polyPad[i] = 0;
+      }
+      final int b0 = _polyPadBd.getUint32(0, Endian.little);
+      final int b1 = _polyPadBd.getUint32(4, Endian.little);
+      final int b2 = _polyPadBd.getUint32(8, Endian.little);
+      final int b3 = _polyPadBd.getUint32(12, Endian.little);
 
       h0 += b0 & 0x03FFFFFF;
       h1 += ((b0 >> 26) | (b1 << 6)) & 0x03FFFFFF;
@@ -316,33 +353,95 @@ class PureDartChaCha20Poly1305Backend implements ScatterAeadBackend {
       c = h0 >> 26; h0 &= 0x03FFFFFF; h1 += c;
     }
 
-    void feedPadded(Uint8List src, ByteData srcBd, int baseOff, int len) {
-      int pos = 0;
-      while (pos + 16 <= len) {
-        processBlock(srcBd, baseOff + pos);
-        pos += 16;
+    // 2. Ciphertext full 16-byte blocks
+    pos = 0;
+    while (pos + 16 <= ctLen) {
+      final int off = ctOffset + pos;
+      final int b0 = ctBd.getUint32(off, Endian.little);
+      final int b1 = ctBd.getUint32(off + 4, Endian.little);
+      final int b2 = ctBd.getUint32(off + 8, Endian.little);
+      final int b3 = ctBd.getUint32(off + 12, Endian.little);
+
+      h0 += b0 & 0x03FFFFFF;
+      h1 += ((b0 >> 26) | (b1 << 6)) & 0x03FFFFFF;
+      h2 += ((b1 >> 20) | (b2 << 12)) & 0x03FFFFFF;
+      h3 += ((b2 >> 14) | (b3 << 18)) & 0x03FFFFFF;
+      h4 += (b3 >> 8) | (1 << 24);
+
+      final int d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+      int d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+      int d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+      int d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+      int d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+      int c = d0 >> 26; h0 = d0 & 0x03FFFFFF; d1 += c;
+      c = d1 >> 26; h1 = d1 & 0x03FFFFFF; d2 += c;
+      c = d2 >> 26; h2 = d2 & 0x03FFFFFF; d3 += c;
+      c = d3 >> 26; h3 = d3 & 0x03FFFFFF; d4 += c;
+      c = d4 >> 26; h4 = d4 & 0x03FFFFFF; h0 += c * 5;
+      c = h0 >> 26; h0 &= 0x03FFFFFF; h1 += c;
+      pos += 16;
+    }
+    final int ctRem = ctLen - pos;
+    if (ctRem > 0) {
+      final int srcBase = ctOffset + pos;
+      for (int i = 0; i < ctRem; i++) {
+        _polyPad[i] = ctBuf[srcBase + i];
       }
-      final int rem = len - pos;
-      if (rem > 0) {
-        for (int i = 0; i < rem; i++) {
-          _polyPad[i] = src[baseOff + pos + i];
-        }
-        for (int i = rem; i < 16; i++) {
-          _polyPad[i] = 0;
-        }
-        processBlock(_polyPadBd, 0);
+      for (int i = ctRem; i < 16; i++) {
+        _polyPad[i] = 0;
       }
+      final int b0 = _polyPadBd.getUint32(0, Endian.little);
+      final int b1 = _polyPadBd.getUint32(4, Endian.little);
+      final int b2 = _polyPadBd.getUint32(8, Endian.little);
+      final int b3 = _polyPadBd.getUint32(12, Endian.little);
+
+      h0 += b0 & 0x03FFFFFF;
+      h1 += ((b0 >> 26) | (b1 << 6)) & 0x03FFFFFF;
+      h2 += ((b1 >> 20) | (b2 << 12)) & 0x03FFFFFF;
+      h3 += ((b2 >> 14) | (b3 << 18)) & 0x03FFFFFF;
+      h4 += (b3 >> 8) | (1 << 24);
+
+      final int d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+      int d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+      int d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+      int d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+      int d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+      int c = d0 >> 26; h0 = d0 & 0x03FFFFFF; d1 += c;
+      c = d1 >> 26; h1 = d1 & 0x03FFFFFF; d2 += c;
+      c = d2 >> 26; h2 = d2 & 0x03FFFFFF; d3 += c;
+      c = d3 >> 26; h3 = d3 & 0x03FFFFFF; d4 += c;
+      c = d4 >> 26; h4 = d4 & 0x03FFFFFF; h0 += c * 5;
+      c = h0 >> 26; h0 &= 0x03FFFFFF; h1 += c;
     }
 
-    final ByteData aadBd = ByteData.sublistView(aad);
-    feedPadded(aad, aadBd, 0, aad.length);
-    feedPadded(ctBuf, ctBd, ctOffset, ctLen);
+    // 3. Lengths block (aadLen || ctLen)
+    {
+      final int b0 = aadLen & 0xFFFFFFFF;
+      final int b1 = (aadLen >> 32) & 0xFFFFFFFF;
+      final int b2 = ctLen & 0xFFFFFFFF;
+      final int b3 = (ctLen >> 32) & 0xFFFFFFFF;
 
-    _polyPadBd.setUint32(0, aad.length & 0xFFFFFFFF, Endian.little);
-    _polyPadBd.setUint32(4, (aad.length >> 32) & 0xFFFFFFFF, Endian.little);
-    _polyPadBd.setUint32(8, ctLen & 0xFFFFFFFF, Endian.little);
-    _polyPadBd.setUint32(12, (ctLen >> 32) & 0xFFFFFFFF, Endian.little);
-    processBlock(_polyPadBd, 0);
+      h0 += b0 & 0x03FFFFFF;
+      h1 += ((b0 >> 26) | (b1 << 6)) & 0x03FFFFFF;
+      h2 += ((b1 >> 20) | (b2 << 12)) & 0x03FFFFFF;
+      h3 += ((b2 >> 14) | (b3 << 18)) & 0x03FFFFFF;
+      h4 += (b3 >> 8) | (1 << 24);
+
+      final int d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+      int d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+      int d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+      int d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+      int d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+      int c = d0 >> 26; h0 = d0 & 0x03FFFFFF; d1 += c;
+      c = d1 >> 26; h1 = d1 & 0x03FFFFFF; d2 += c;
+      c = d2 >> 26; h2 = d2 & 0x03FFFFFF; d3 += c;
+      c = d3 >> 26; h3 = d3 & 0x03FFFFFF; d4 += c;
+      c = d4 >> 26; h4 = d4 & 0x03FFFFFF; h0 += c * 5;
+      c = h0 >> 26; h0 &= 0x03FFFFFF; h1 += c;
+    }
 
     int c = h1 >> 26; h1 &= 0x03FFFFFF; h2 += c;
     c = h2 >> 26; h2 &= 0x03FFFFFF; h3 += c;

@@ -34,6 +34,9 @@ import {
   ChevronLeft,
   ChevronRight,
   EyeOff,
+  SlidersHorizontal,
+  ChevronDown,
+  MousePointerClick,
 } from 'lucide-react';
 import {
   HostDevice,
@@ -184,6 +187,8 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
   const { language } = useTranslation();
   const isBg = language === 'bg';
   const selectedModel = useUIStore((s) => s.selectedModel);
+  const handedness = useUIStore((s) => s.handedness);
+  const [opticsOpen, setOpticsOpen] = useState(false);
 
   const [quality, setQuality] = useState<StreamQualityPreset>('1080p');
   const [qualityMode, setQualityMode] = useState<StreamQualityMode>('balanced');
@@ -282,6 +287,18 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
   const holdIndicatorTimerRef = useRef<number | null>(null);
   const timersRef = useRef<Set<number>>(new Set());
   const lastClipboardSeenRef = useRef<number>(0);
+  const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const twoTouchRef = useRef<{
+    startDist: number;
+    startZoom: number;
+    prevMidY: number;
+    mode: 'undecided' | 'pinch' | 'scroll';
+  } | null>(null);
+  const threeTouchRef = useRef<{
+    startMidX: number;
+    startMidY: number;
+    fired: boolean;
+  } | null>(null);
   const pointerDownInfoRef = useRef<{
     startX: number;
     startY: number;
@@ -722,9 +739,44 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!device || !isDeviceOnline || !isWsReady || isPaused) return;
-    // Ignore clicks inside the floating context menu itself
-    if ((e.target as HTMLElement).closest('[data-context-menu="true"]')) {
+    // Ignore clicks inside the floating context menu or thumb quick controls
+    if (
+      (e.target as HTMLElement).closest('[data-context-menu="true"]') ||
+      (e.target as HTMLElement).closest('[data-thumb-controls="true"]')
+    ) {
       return;
+    }
+
+    if (e.pointerType === 'touch') {
+      activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const count = activeTouchesRef.current.size;
+      if (count === 2) {
+        clearHoldTimer();
+        setHoldIndicator(null);
+        pointerDownInfoRef.current = null;
+        const pts = Array.from(activeTouchesRef.current.values());
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        twoTouchRef.current = {
+          startDist: dist,
+          startZoom: zoomFactor,
+          prevMidY: (pts[0].y + pts[1].y) * 0.5,
+          mode: 'undecided',
+        };
+        return;
+      }
+      if (count >= 3) {
+        clearHoldTimer();
+        setHoldIndicator(null);
+        pointerDownInfoRef.current = null;
+        twoTouchRef.current = null;
+        if (count === 3) {
+          const pts = Array.from(activeTouchesRef.current.values());
+          const midX = (pts[0].x + pts[1].x + pts[2].x) / 3;
+          const midY = (pts[0].y + pts[1].y + pts[2].y) / 3;
+          threeTouchRef.current = { startMidX: midX, startMidY: midY, fired: false };
+        }
+        return;
+      }
     }
 
     const { xPct, yPct } = computePointerPercentages(e.clientX, e.clientY);
@@ -791,6 +843,66 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!device || !isDeviceOnline || !isWsReady || isPaused) return;
+
+    if (e.pointerType === 'touch' && activeTouchesRef.current.has(e.pointerId)) {
+      activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const touchCount = activeTouchesRef.current.size;
+      if (touchCount === 3 && threeTouchRef.current && !threeTouchRef.current.fired) {
+        const pts = Array.from(activeTouchesRef.current.values());
+        const midX = (pts[0].x + pts[1].x + pts[2].x) / 3;
+        const midY = (pts[0].y + pts[1].y + pts[2].y) / 3;
+        const dx = midX - threeTouchRef.current.startMidX;
+        const dy = midY - threeTouchRef.current.startMidY;
+        if (dy < -42 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+          threeTouchRef.current.fired = true;
+          dispatchPcAction(
+            { type: 'key_combo', keys: 'win,tab' },
+            isBg ? 'Преглед на задачите (Win+Tab)' : 'Task View (Win+Tab)'
+          );
+        } else if (dy > 42 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+          threeTouchRef.current.fired = true;
+          dispatchPcAction(
+            { type: 'key_combo', keys: 'win,d' },
+            isBg ? 'Покажи десктопа (Win+D)' : 'Show Desktop (Win+D)'
+          );
+        } else if (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          threeTouchRef.current.fired = true;
+          dispatchPcAction(
+            { type: 'key_combo', keys: 'alt,tab' },
+            isBg ? 'Смени прозорец (Alt+Tab)' : 'Switch Window (Alt+Tab)'
+          );
+        }
+        return;
+      }
+      if (touchCount === 2 && twoTouchRef.current) {
+        const pts = Array.from(activeTouchesRef.current.values());
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        const midY = (pts[0].y + pts[1].y) * 0.5;
+        const info = twoTouchRef.current;
+        if (info.startDist < 12 && dist >= 12) info.startDist = dist;
+        const ratio = info.startDist >= 12 ? dist / info.startDist : 1;
+        if (info.mode === 'undecided') {
+          if (Math.abs(ratio - 1) > 0.12) {
+            info.mode = 'pinch';
+          } else if (Math.abs(midY - info.prevMidY) > 8) {
+            info.mode = 'scroll';
+          }
+        }
+        if (info.mode === 'pinch') {
+          const nextZoom = Math.round(Math.min(3, Math.max(1, info.startZoom * ratio)) * 2) / 2;
+          if (nextZoom !== zoomFactor) setZoomFactor(nextZoom);
+        } else if (info.mode === 'scroll') {
+          const dy = Math.round(midY - info.prevMidY);
+          if (Math.abs(dy) >= 4) {
+            onSendInputOpcodeRef.current?.(0x08, { type: 'mouse_scroll', dx: 0, dy });
+            info.prevMidY = midY;
+          }
+        }
+        return;
+      }
+      if (touchCount > 1) return;
+    }
+
     const { xPct, yPct } = computePointerPercentages(e.clientX, e.clientY);
 
     const dispatchAbsMove = () => {
@@ -833,6 +945,11 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'touch') {
+      activeTouchesRef.current.delete(e.pointerId);
+      if (activeTouchesRef.current.size < 2) twoTouchRef.current = null;
+      if (activeTouchesRef.current.size < 3) threeTouchRef.current = null;
+    }
     if (!pointerDownInfoRef.current) return;
     const info = pointerDownInfoRef.current;
     pointerDownInfoRef.current = null;
@@ -858,6 +975,11 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
   };
 
   const handlePointerCancel = (e?: React.PointerEvent<HTMLDivElement>) => {
+    if (e && e.pointerType === 'touch') {
+      activeTouchesRef.current.delete(e.pointerId);
+      if (activeTouchesRef.current.size < 2) twoTouchRef.current = null;
+      if (activeTouchesRef.current.size < 3) threeTouchRef.current = null;
+    }
     const info = pointerDownInfoRef.current;
     pointerDownInfoRef.current = null;
     clearHoldTimer();
@@ -1978,146 +2100,201 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Compact Responsive Stream HUD Toolbar (Mobile & Desktop) */}
-          <div className="flex items-center gap-1.5 sm:gap-2 px-3.5 sm:px-4 py-1.5 glass-liquid-subtle border-b border-[var(--surface-border-subtle)] overflow-x-auto no-scrollbar shrink-0">
-            <div
-              className="flex items-center gap-0.5 liquid-terminal-entry border border-[var(--surface-border-subtle)] rounded-full p-0.5 shrink-0"
-              role="group"
-              aria-label={isBg ? 'Резолюция на потока' : 'Stream resolution'}
-            >
-              {(
-                [
-                  { id: '4k', label: '4K' },
-                  { id: '1440p', label: '1440p' },
-                  { id: '1080p', label: '1080p' },
-                  { id: '720p', label: '720p' },
-                  { id: '480p', label: '480p' },
-                ] as const
-              ).map((q) => (
-                <button
-                  key={q.id}
-                  type="button"
-                  onClick={() => {
-                    setQuality(q.id);
-                    if (isDeviceOnline) {
-                      showFeedback(
-                        isWsReady
-                          ? isBg
-                            ? `Качество: ${q.label}`
-                            : `Stream quality: ${q.label}`
-                          : isBg
-                          ? `Запазено качество: ${q.label}`
-                          : `Quality preset saved: ${q.label}`
-                      );
-                    }
-                  }}
-                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
-                    quality === q.id
-                      ? 'liquid-hero-btn preserve-white'
-                      : 'ink-secondary hover:ink-primary'
+          {/* Row 2: Streamlined Stream Optics Capsule + Multi-Monitor & Essential Pills */}
+          <div className="flex items-center gap-1.5 sm:gap-2 px-3.5 sm:px-4 py-1.5 glass-liquid-subtle border-b border-[var(--surface-border-subtle)] shrink-0 relative">
+            {/* Stream Optics Popover Trigger */}
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setOpticsOpen((prev) => !prev)}
+                aria-expanded={opticsOpen}
+                className={`h-8 px-3 rounded-full text-[11px] font-mono font-bold flex items-center gap-1.5 cursor-pointer transition ${
+                  opticsOpen
+                    ? 'liquid-hero-btn preserve-white'
+                    : 'liquid-control-pill ink-primary'
+                }`}
+                title={isBg ? 'Настройки на потока (Резолюция, FPS, Мащаб)' : 'Stream Optics (Resolution, FPS, Mode, Aspect, Zoom)'}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                <span>{QUALITY_PRESETS[quality].label}</span>
+                <span className="opacity-50">·</span>
+                <span>{targetFps}fps</span>
+                <span className="hidden sm:inline opacity-50">·</span>
+                <span className="hidden sm:inline">
+                  {qualityMode === 'sharp'
+                    ? isBg
+                      ? 'Остър'
+                      : 'Sharp'
+                    : qualityMode === 'smooth'
+                    ? isBg
+                      ? 'Плавен'
+                      : 'Smooth'
+                    : isBg
+                    ? 'Баланс'
+                    : 'Balanced'}
+                </span>
+                {zoomFactor > 1 && <span className="text-cyan-300">· {zoomFactor}x</span>}
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                    opticsOpen ? 'rotate-180' : ''
                   }`}
-                >
-                  {q.label}
-                </button>
-              ))}
-            </div>
+                />
+              </button>
 
-            <div
-              className="flex items-center gap-0.5 liquid-terminal-entry border border-[var(--surface-border-subtle)] rounded-full p-0.5 shrink-0"
-              role="group"
-              aria-label={isBg ? 'Режим на картината' : 'Picture mode'}
-            >
-              {(
-                [
-                  { id: 'sharp', label: isBg ? 'Остър 4:4:4' : 'Sharp Text' },
-                  { id: 'balanced', label: isBg ? 'Баланс' : 'Balanced' },
-                  { id: 'smooth', label: isBg ? 'Плавен' : 'Smooth' },
-                ] as const
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => {
-                    setQualityMode(m.id);
-                    if (isDeviceOnline) {
-                      showFeedback(
-                        isBg ? `Режим: ${m.label}` : `Picture mode: ${m.label}`
-                      );
-                    }
-                  }}
-                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
-                    qualityMode === m.id
-                      ? 'liquid-hero-btn preserve-white'
-                      : 'ink-secondary hover:ink-primary'
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
+              {opticsOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setOpticsOpen(false)} />
+                  <div className="absolute left-0 top-10 z-50 w-[min(340px,calc(100vw-2rem))] rounded-[24px] dropdown-menu-surface p-3.5 space-y-3 motion-popover-in">
+                    <div className="space-y-1.5">
+                      <span className="text-[10px] font-mono uppercase tracking-wider ink-muted">
+                        {isBg ? 'Резолюция' : 'Resolution'}
+                      </span>
+                      <div className="grid grid-cols-5 gap-1">
+                        {(
+                          [
+                            { id: '4k', label: '4K' },
+                            { id: '1440p', label: '1440p' },
+                            { id: '1080p', label: '1080p' },
+                            { id: '720p', label: '720p' },
+                            { id: '480p', label: '480p' },
+                          ] as const
+                        ).map((q) => (
+                          <button
+                            key={q.id}
+                            type="button"
+                            onClick={() => {
+                              setQuality(q.id);
+                              if (isDeviceOnline) {
+                                showFeedback(
+                                  isBg ? `Качество: ${q.label}` : `Stream quality: ${q.label}`
+                                );
+                              }
+                            }}
+                            className={`h-7 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
+                              quality === q.id
+                                ? 'liquid-hero-btn preserve-white'
+                                : 'liquid-control-pill ink-secondary hover:ink-primary'
+                            }`}
+                          >
+                            {q.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
 
-            <div
-              className="flex items-center gap-0.5 liquid-terminal-entry border border-[var(--surface-border-subtle)] rounded-full p-0.5 shrink-0"
-              role="group"
-              aria-label={isBg ? 'Целева честота (FPS)' : 'Target frame rate'}
-            >
-              {([120, 60, 30, 15] as const).map((fpsOpt) => (
-                <button
-                  key={fpsOpt}
-                  type="button"
-                  onClick={() => {
-                    setTargetFps(fpsOpt);
-                    if (isDeviceOnline) {
-                      showFeedback(
-                        isBg ? `Целева честота: ${fpsOpt} FPS` : `Target frame rate: ${fpsOpt} FPS`
-                      );
-                    }
-                  }}
-                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
-                    targetFps === fpsOpt
-                      ? 'liquid-hero-btn preserve-white'
-                      : 'ink-secondary hover:ink-primary'
-                  }`}
-                >
-                  {fpsOpt}fps
-                </button>
-              ))}
-            </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="space-y-1.5">
+                        <span className="text-[10px] font-mono uppercase tracking-wider ink-muted">
+                          {isBg ? 'Картина' : 'Picture'}
+                        </span>
+                        <div className="flex flex-col gap-1">
+                          {(
+                            [
+                              { id: 'sharp', label: isBg ? 'Остър 4:4:4' : 'Sharp Text' },
+                              { id: 'balanced', label: isBg ? 'Баланс' : 'Balanced' },
+                              { id: 'smooth', label: isBg ? 'Плавен' : 'Smooth' },
+                            ] as const
+                          ).map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => {
+                                setQualityMode(m.id);
+                                if (isDeviceOnline) {
+                                  showFeedback(
+                                    isBg ? `Режим: ${m.label}` : `Picture mode: ${m.label}`
+                                  );
+                                }
+                              }}
+                              className={`h-7 px-2.5 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
+                                qualityMode === m.id
+                                  ? 'liquid-hero-btn preserve-white'
+                                  : 'liquid-control-pill ink-secondary hover:ink-primary'
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
 
-            <select
-              value={aspectPreset}
-              onChange={(e) => setAspectPreset(e.target.value as ScreenAspectPreset)}
-              aria-label={isBg ? 'Съотношение на екрана' : 'Aspect Ratio Preset'}
-              className="liquid-control-pill ink-primary text-[11px] font-medium rounded-full px-2.5 py-1 outline-none focus:border-[var(--theme-accent)] cursor-pointer shrink-0"
-              title={isBg ? 'Съотношение на екрана' : 'Aspect Ratio Preset'}
-            >
-              <option value="fit">{isBg ? 'Адаптивно (Fit)' : 'Auto Fit'}</option>
-              <option value="16:9">16:9</option>
-              <option value="16:10">16:10</option>
-              <option value="21:9">21:9</option>
-              <option value="4:3">4:3</option>
-              <option value="fill">{isBg ? 'Запълване (Fill)' : 'Stretch Fill'}</option>
-            </select>
+                      <div className="space-y-1.5">
+                        <span className="text-[10px] font-mono uppercase tracking-wider ink-muted">
+                          {isBg ? 'Честота (FPS)' : 'Frame Rate'}
+                        </span>
+                        <div className="grid grid-cols-2 gap-1">
+                          {([120, 60, 30, 15] as const).map((fpsOpt) => (
+                            <button
+                              key={fpsOpt}
+                              type="button"
+                              onClick={() => {
+                                setTargetFps(fpsOpt);
+                                if (isDeviceOnline) {
+                                  showFeedback(
+                                    isBg
+                                      ? `Целева честота: ${fpsOpt} FPS`
+                                      : `Target frame rate: ${fpsOpt} FPS`
+                                  );
+                                }
+                              }}
+                              className={`h-7 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
+                                targetFps === fpsOpt
+                                  ? 'liquid-hero-btn preserve-white'
+                                  : 'liquid-control-pill ink-secondary hover:ink-primary'
+                              }`}
+                            >
+                              {fpsOpt}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
 
-            <div
-              className="flex items-center gap-0.5 liquid-terminal-entry border border-[var(--surface-border-subtle)] rounded-full p-0.5 shrink-0"
-              role="group"
-              aria-label={isBg ? 'Мащаб' : 'Zoom level'}
-            >
-              {[1, 1.5, 2].map((z) => (
-                <button
-                  key={z}
-                  type="button"
-                  onClick={() => setZoomFactor(z)}
-                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
-                    zoomFactor === z
-                      ? 'liquid-hero-btn preserve-white'
-                      : 'ink-secondary hover:ink-primary'
-                  }`}
-                >
-                  {z}x
-                </button>
-              ))}
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="space-y-1">
+                        <span className="text-[10px] font-mono uppercase tracking-wider ink-muted">
+                          {isBg ? 'Съотношение' : 'Aspect'}
+                        </span>
+                        <select
+                          value={aspectPreset}
+                          onChange={(e) => setAspectPreset(e.target.value as ScreenAspectPreset)}
+                          aria-label={isBg ? 'Съотношение на екрана' : 'Aspect Ratio Preset'}
+                          className="w-full h-7 liquid-control-pill ink-primary text-[11px] font-medium rounded-full px-2.5 outline-none cursor-pointer"
+                        >
+                          <option value="fit">{isBg ? 'Адаптивно (Fit)' : 'Auto Fit'}</option>
+                          <option value="16:9">16:9</option>
+                          <option value="16:10">16:10</option>
+                          <option value="21:9">21:9</option>
+                          <option value="4:3">4:3</option>
+                          <option value="fill">{isBg ? 'Запълване (Fill)' : 'Stretch Fill'}</option>
+                        </select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <span className="text-[10px] font-mono uppercase tracking-wider ink-muted">
+                          {isBg ? 'Мащаб' : 'Zoom'}
+                        </span>
+                        <div className="grid grid-cols-3 gap-1">
+                          {[1, 1.5, 2].map((z) => (
+                            <button
+                              key={z}
+                              type="button"
+                              onClick={() => setZoomFactor(z)}
+                              className={`h-7 rounded-full text-[10.5px] font-mono font-bold transition cursor-pointer ${
+                                zoomFactor === z
+                                  ? 'liquid-hero-btn preserve-white'
+                                  : 'liquid-control-pill ink-secondary hover:ink-primary'
+                              }`}
+                            >
+                              {z}x
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
 
             {availableDisplays.length > 1 && onSendInputOpcode && isWsReady && (
@@ -2627,6 +2804,50 @@ export const ScreenViewerModal: React.FC<ScreenViewerModalProps> = ({
                         {isBg ? 'Продължи (P)' : 'Resume (P)'}
                       </button>
                     </div>
+                  </div>
+                )}
+
+                {/* Floating Thumb-Zone Liquid Glass Quick Pill */}
+                {isWsReady && hasFrame && !isPaused && (
+                  <div
+                    data-thumb-controls="true"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className={`absolute bottom-3 ${
+                      handedness === 'left' ? 'left-3' : 'right-3'
+                    } z-20 px-1.5 py-1 rounded-full bg-[#090d1e]/75 backdrop-blur-md border border-white/20 shadow-xl flex items-center gap-1`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => triggerRightClickAt(cursorPosRef.current.x, cursorPosRef.current.y)}
+                      className="h-7 px-2.5 rounded-full bg-white/10 hover:bg-white/20 text-[#f8fafc] text-[10.5px] font-mono font-bold flex items-center gap-1 cursor-pointer"
+                      title={isBg ? 'Десен клик при курсора' : 'Right-Click at cursor'}
+                    >
+                      <MousePointerClick className="w-3 h-3 text-[#22d3ee]" />
+                      <span>R-Click</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInputMode('keyboard');
+                        window.setTimeout(() => keyboardInputRef.current?.focus(), 40);
+                      }}
+                      className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 text-[#f8fafc] flex items-center justify-center cursor-pointer"
+                      title={isBg ? 'Клавиатура' : 'Keyboard input'}
+                    >
+                      <Keyboard className="w-3.5 h-3.5 text-[#a78bfa]" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowQuickActions((prev) => !prev)}
+                      className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
+                        showQuickActions
+                          ? 'bg-[#8b5cf6] text-white'
+                          : 'bg-white/10 hover:bg-white/20 text-[#f8fafc]'
+                      }`}
+                      title={isBg ? 'Бързи действия' : 'Quick Actions'}
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 )}
               </>

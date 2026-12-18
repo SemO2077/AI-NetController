@@ -23,6 +23,7 @@ class PendingHitlRequest {
     required this.createdAtSec,
     required this.expiresAtSec,
     required this.completer,
+    this.timer,
   });
 
   final String approvalId;
@@ -33,6 +34,12 @@ class PendingHitlRequest {
   final int createdAtSec;
   final int expiresAtSec;
   final Completer<bool> completer;
+  Timer? timer;
+
+  void cancelTimer() {
+    timer?.cancel();
+    timer = null;
+  }
 
   Map<String, dynamic> toPublicJson() => <String, dynamic>{
         'approvalId': approvalId,
@@ -44,6 +51,8 @@ class PendingHitlRequest {
 }
 
 class HitlManager {
+  static const int maxPending = 64;
+
   HitlManager({
     required this.hitlSecret,
     this.defaultTimeout = const Duration(seconds: 30),
@@ -55,6 +64,27 @@ class HitlManager {
   final Random _rng;
   final Map<String, PendingHitlRequest> _pending =
       <String, PendingHitlRequest>{};
+
+  void _evictExpiredOrOldest() {
+    final int nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final List<String> expired = _pending.entries
+        .where((MapEntry<String, PendingHitlRequest> e) =>
+            e.value.completer.isCompleted || nowSec > e.value.expiresAtSec)
+        .map((MapEntry<String, PendingHitlRequest> e) => e.key)
+        .toList();
+    for (final String id in expired) {
+      final PendingHitlRequest? r = _pending.remove(id);
+      r?.cancelTimer();
+      if (r != null && !r.completer.isCompleted) r.completer.complete(false);
+    }
+    while (_pending.length >= maxPending) {
+      final PendingHitlRequest? oldest = _pending.remove(_pending.keys.first);
+      oldest?.cancelTimer();
+      if (oldest != null && !oldest.completer.isCompleted) {
+        oldest.completer.complete(false);
+      }
+    }
+  }
 
   String _randomHex(int bytes) {
     final StringBuffer sb = StringBuffer();
@@ -71,6 +101,7 @@ class HitlManager {
     String? sessionId,
     Duration? timeout,
   }) {
+    _evictExpiredOrOldest();
     final Duration ttl = timeout ?? defaultTimeout;
     final int nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final String approvalId = _randomHex(12);
@@ -88,8 +119,9 @@ class HitlManager {
     );
     _pending[approvalId] = req;
 
-    Timer(ttl, () {
+    req.timer = Timer(ttl, () {
       final PendingHitlRequest? existing = _pending.remove(approvalId);
+      existing?.cancelTimer();
       if (existing != null && !existing.completer.isCompleted) {
         existing.completer.complete(false);
       }
@@ -112,6 +144,7 @@ class HitlManager {
     }
     for (final String id in expired) {
       final PendingHitlRequest? r = _pending.remove(id);
+      r?.cancelTimer();
       if (r != null && !r.completer.isCompleted) r.completer.complete(false);
     }
     return out;
@@ -121,7 +154,9 @@ class HitlManager {
   /// Returns `true` if found and resolved, `false` if unknown/expired.
   bool resolveLocal(String approvalId, {required bool approved}) {
     final PendingHitlRequest? req = _pending.remove(approvalId);
-    if (req == null || req.completer.isCompleted) return false;
+    if (req == null) return false;
+    req.cancelTimer();
+    if (req.completer.isCompleted) return false;
     req.completer.complete(approved);
     return true;
   }
@@ -144,6 +179,7 @@ class HitlManager {
     }
     if (!approved) {
       _pending.remove(approvalId);
+      req.cancelTimer();
       req.completer.complete(false);
       return null;
     }
@@ -166,6 +202,7 @@ class HitlManager {
     }
 
     _pending.remove(approvalId);
+    req.cancelTimer();
     req.completer.complete(true);
     return null;
   }
@@ -179,12 +216,14 @@ class HitlManager {
         .toList();
     for (final String id in toCancel) {
       final PendingHitlRequest? r = _pending.remove(id);
+      r?.cancelTimer();
       if (r != null && !r.completer.isCompleted) r.completer.complete(false);
     }
   }
 
   void cancelAll() {
     for (final PendingHitlRequest r in List<PendingHitlRequest>.from(_pending.values)) {
+      r.cancelTimer();
       if (!r.completer.isCompleted) r.completer.complete(false);
     }
     _pending.clear();

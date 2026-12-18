@@ -1,6 +1,6 @@
 name: ainet_core
 description: Pure-Dart authoritative core library shared across AI NetController Host Daemon, Desktop GUI, Mobile Companion, and CLI.
-version: 0.130.0
+version: 0.140.0
 publish_to: none
 
 environment:

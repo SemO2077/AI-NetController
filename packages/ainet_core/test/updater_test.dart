@@ -170,7 +170,7 @@ void main() {
         final Map<String, dynamic> loaded = store.loadOrInitialize();
 
         expect(loaded['config_schema_version'], 2);
-        expect(loaded['version'], '0.130.0');
+        expect(loaded['version'], HostConfigStore.defaultAppVersion);
         expect(loaded['port'], 8779);
         expect(loaded['require_hmac_auth'], isTrue);
         expect(loaded['require_aead'], isTrue);

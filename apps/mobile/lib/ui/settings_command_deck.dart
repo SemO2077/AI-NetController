@@ -13,6 +13,7 @@ import '../theme/fluid_theme.dart';
 import 'activity_history_panel.dart';
 import 'onboarding_sheet.dart';
 import 'settings/settings_dialogs.dart';
+import 'widgets/liquid_glass_surface.dart';
 import 'wol_hub_panel.dart';
 
 export 'wol_hub_panel.dart'
@@ -1388,7 +1389,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
     return Container(
       decoration: BoxDecoration(
         gradient: palette.cardBevelGradient(isSelected: false),
-        borderRadius: BorderRadius.circular(26),
+        borderRadius: BorderRadius.circular(palette.cardRadius),
         border: Border.all(color: palette.glassBorderIdle, width: 1.2),
         boxShadow: palette.elevationShadows(isSelected: false),
       ),
@@ -1413,7 +1414,42 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
               dur,
             ),
             const SizedBox(height: 16),
+            _buildStudioPreviewAndCodeBar(
+              context,
+              prefs,
+              prefsNotifier,
+              palette,
+            ),
+            const SizedBox(height: 16),
+            _buildAtmospherePresetsControls(
+              context,
+              prefs,
+              prefsNotifier,
+              palette,
+            ),
+            const SizedBox(height: 16),
             _buildGlassIntensityControls(
+              context,
+              prefs,
+              prefsNotifier,
+              palette,
+            ),
+            const SizedBox(height: 14),
+            _buildGlassGeometryControls(
+              context,
+              prefs,
+              prefsNotifier,
+              palette,
+            ),
+            const SizedBox(height: 16),
+            _buildBackdropEngineControls(
+              context,
+              prefs,
+              prefsNotifier,
+              palette,
+            ),
+            const SizedBox(height: 16),
+            _buildErgonomicsAndGestureControls(
               context,
               prefs,
               prefsNotifier,
@@ -1439,7 +1475,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
                   unawaited(
                     prefsNotifier.resetSection(SettingsSection.appearance),
                   );
-                  _notify('Appearance Studio reset to defaults.');
+                  _notify('Appearance Studio reset to Cyber-Glass defaults.');
                 },
                 icon: const Icon(Icons.restart_alt_rounded, size: 15),
                 label: const Text(
@@ -1451,6 +1487,488 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildStudioPreviewAndCodeBar(
+    BuildContext context,
+    AppPreferencesState prefs,
+    AppPreferencesNotifier prefsNotifier,
+    CyberPalette palette,
+  ) {
+    return LiquidGlassSurface(
+      borderRadius: palette.cardRadius,
+      isSelected: true,
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  gradient: palette.heroGradient,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  Icons.auto_awesome_rounded,
+                  size: 18,
+                  color: palette.onHeroGradient,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Live Optical Glass Preview',
+                      style: TextStyle(
+                        color: palette.textPrimary,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                    Text(
+                      '${prefs.themeMode.shortLabel} • ${prefs.accent.label} • ${prefs.ambientMode.label}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: palette.textSecondary,
+                        fontSize: 10.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              FilledButton.tonalIcon(
+                key: const ValueKey('appearance-surprise-btn'),
+                onPressed: () {
+                  _hapticTap();
+                  unawaited(prefsNotifier.randomizeAppearance());
+                },
+                icon: const Icon(Icons.casino_rounded, size: 15),
+                label: const Text('Surprise', style: TextStyle(fontSize: 11.5)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                key: const ValueKey('appearance-copy-code-btn'),
+                onPressed: () {
+                  _hapticTap();
+                  final code = prefsNotifier.exportThemeCode();
+                  unawaited(
+                    Clipboard.setData(ClipboardData(text: code)).catchError((_) {}),
+                  );
+                  _notify('Copied AINET1 Theme Code to clipboard.');
+                },
+                icon: const Icon(Icons.copy_rounded, size: 14),
+                label: const Text(
+                  'Copy Theme Code',
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                ),
+              ),
+              OutlinedButton.icon(
+                key: const ValueKey('appearance-import-code-btn'),
+                onPressed: () => _showThemeCodeImportDialog(prefsNotifier),
+                icon: const Icon(Icons.download_rounded, size: 14),
+                label: const Text(
+                  'Apply AINET1 Code',
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showThemeCodeImportDialog(
+    AppPreferencesNotifier prefsNotifier,
+  ) async {
+    final ctrl = TextEditingController();
+    final applied = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Apply AINET1 Theme Code'),
+        content: TextField(
+          key: const ValueKey('appearance-code-input'),
+          controller: ctrl,
+          maxLines: 3,
+          decoration: const InputDecoration(
+            hintText: 'Paste AINET1:... code',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const ValueKey('appearance-code-apply-confirm-btn'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Apply'),
+          ),
+        ],
+      ),
+    );
+    if (applied == true && mounted) {
+      final ok = await prefsNotifier.importThemeCode(ctrl.text);
+      _notify(
+        ok
+            ? 'Applied AINET1 Theme Code!'
+            : 'Invalid or corrupted AINET1 code.',
+      );
+    }
+    ctrl.dispose();
+  }
+
+  Widget _buildAtmospherePresetsControls(
+    BuildContext context,
+    AppPreferencesState prefs,
+    AppPreferencesNotifier prefsNotifier,
+    CyberPalette palette,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Atmosphere Themes (One-Tap Complete Worlds)',
+          style: TextStyle(
+            color: palette.textPrimary,
+            fontWeight: FontWeight.w800,
+            fontSize: 13.5,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: kAtmosphereThemes.map((atmo) {
+            final selected = prefs.activeAtmosphereId == atmo.id;
+            final pColor = atmo.accent.resolvedPrimary(atmo.themeMode);
+            final sColor = atmo.accent.resolvedSecondary(atmo.themeMode);
+            return InkWell(
+              key: ValueKey('atmosphere-${atmo.id}'),
+              borderRadius: BorderRadius.circular(14),
+              onTap: () {
+                _hapticTap();
+                unawaited(prefsNotifier.applyAtmosphereTheme(atmo.id));
+              },
+              child: Container(
+                width: 152,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(14),
+                  gradient: LinearGradient(
+                    colors: [
+                      pColor.withValues(alpha: selected ? 0.30 : 0.14),
+                      sColor.withValues(alpha: selected ? 0.22 : 0.08),
+                    ],
+                  ),
+                  border: Border.all(
+                    color: selected ? pColor : palette.glassBorderIdle,
+                    width: selected ? 1.5 : 1.0,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      atmo.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: palette.textPrimary,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${atmo.themeMode.shortLabel} • ${atmo.ambientMode.label}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: palette.textSecondary,
+                        fontSize: 10,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }).toList(growable: false),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildGlassGeometryControls(
+    BuildContext context,
+    AppPreferencesState prefs,
+    AppPreferencesNotifier prefsNotifier,
+    CyberPalette palette,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Optical Blur Scale (${prefs.glassBlurScale.toStringAsFixed(1)}x)',
+          style: TextStyle(
+            color: palette.textSecondary,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        Slider(
+          key: const ValueKey('appearance-blur-slider'),
+          value: prefs.glassBlurScale.clamp(0.4, 1.6),
+          min: 0.4,
+          max: 1.6,
+          divisions: 6,
+          activeColor: palette.primary,
+          onChanged: (v) => unawaited(prefsNotifier.setGlassBlurScale(v)),
+        ),
+        Text(
+          'Edge Rim Specular Style',
+          style: TextStyle(
+            color: palette.textSecondary,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: GlassRimStyle.values.map((rim) {
+            return ChoiceChip(
+              key: ValueKey('rim-style-${rim.name}'),
+              label: Text(rim.label, style: const TextStyle(fontSize: 11.5)),
+              selected: prefs.rimStyle == rim,
+              onSelected: (_) {
+                _hapticTap();
+                unawaited(prefsNotifier.setRimStyle(rim));
+              },
+            );
+          }).toList(growable: false),
+        ),
+        const SizedBox(height: 10),
+        Text(
+          'Corner Geometry & Card Density',
+          style: TextStyle(
+            color: palette.textSecondary,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            ...CornerStyle.values.map(
+              (c) => ChoiceChip(
+                key: ValueKey('corner-style-${c.name}'),
+                label: Text(c.label, style: const TextStyle(fontSize: 11.5)),
+                selected: prefs.cornerStyle == c,
+                onSelected: (_) {
+                  _hapticTap();
+                  unawaited(prefsNotifier.setCornerStyle(c));
+                },
+              ),
+            ),
+            ...CardDensity.values.map(
+              (d) => ChoiceChip(
+                key: ValueKey('card-density-${d.name}'),
+                label: Text(d.label, style: const TextStyle(fontSize: 11.5)),
+                selected: prefs.cardDensity == d,
+                onSelected: (_) {
+                  _hapticTap();
+                  unawaited(prefsNotifier.setCardDensity(d));
+                },
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBackdropEngineControls(
+    BuildContext context,
+    AppPreferencesState prefs,
+    AppPreferencesNotifier prefsNotifier,
+    CyberPalette palette,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Live Background Animation Engine',
+          style: TextStyle(
+            color: palette.textPrimary,
+            fontWeight: FontWeight.w800,
+            fontSize: 13.5,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: AmbientBackdropMode.values.map((mode) {
+            return ChoiceChip(
+              key: ValueKey('backdrop-mode-${mode.name}'),
+              label: Text(mode.label, style: const TextStyle(fontSize: 11.5)),
+              selected: prefs.ambientMode == mode,
+              onSelected: (_) {
+                _hapticTap();
+                unawaited(prefsNotifier.setAmbientMode(mode));
+              },
+            );
+          }).toList(growable: false),
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            ...BackdropSpeed.values.map(
+              (s) => ChoiceChip(
+                key: ValueKey('backdrop-speed-${s.name}'),
+                label: Text('Speed: ${s.label}',
+                    style: const TextStyle(fontSize: 11)),
+                selected: prefs.backdropSpeed == s,
+                onSelected: (_) {
+                  _hapticTap();
+                  unawaited(prefsNotifier.setBackdropSpeed(s));
+                },
+              ),
+            ),
+            ...BackdropIntensity.values.map(
+              (i) => ChoiceChip(
+                key: ValueKey('backdrop-intensity-${i.name}'),
+                label: Text('Glow: ${i.label}',
+                    style: const TextStyle(fontSize: 11)),
+                selected: prefs.backdropIntensity == i,
+                onSelected: (_) {
+                  _hapticTap();
+                  unawaited(prefsNotifier.setBackdropIntensity(i));
+                },
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildErgonomicsAndGestureControls(
+    BuildContext context,
+    AppPreferencesState prefs,
+    AppPreferencesNotifier prefsNotifier,
+    CyberPalette palette,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Gestures & One-Handed Ergonomics',
+          style: TextStyle(
+            color: palette.textPrimary,
+            fontWeight: FontWeight.w800,
+            fontSize: 13.5,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: UiHandedness.values.map((h) {
+            return ChoiceChip(
+              key: ValueKey('handedness-${h.name}'),
+              label: Text(h.label, style: const TextStyle(fontSize: 11.5)),
+              selected: prefs.handedness == h,
+              onSelected: (_) {
+                _hapticTap();
+                unawaited(prefsNotifier.setHandedness(h));
+              },
+            );
+          }).toList(growable: false),
+        ),
+        const SizedBox(height: 6),
+        SwitchListTile.adaptive(
+          key: const ValueKey('swipe-nav-switch'),
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          title: Text(
+            'Horizontal Tab Swipe & Pill Scrubbing',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontWeight: FontWeight.w700,
+              fontSize: 12.5,
+            ),
+          ),
+          value: prefs.enableSwipeNav,
+          onChanged: (v) {
+            _hapticTap();
+            unawaited(prefsNotifier.setEnableSwipeNav(v));
+          },
+        ),
+        SwitchListTile.adaptive(
+          key: const ValueKey('card-gestures-switch'),
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          title: Text(
+            'Host Card Swipe & Double-Tap Gestures',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontWeight: FontWeight.w700,
+              fontSize: 12.5,
+            ),
+          ),
+          value: prefs.enableCardGestures,
+          onChanged: (v) {
+            _hapticTap();
+            unawaited(prefsNotifier.setEnableCardGestures(v));
+          },
+        ),
+        const SizedBox(height: 6),
+        Text(
+          'Card Double-Tap Shortcut',
+          style: TextStyle(
+            color: palette.textSecondary,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: CardDoubleTapAction.values.map((act) {
+            return ChoiceChip(
+              key: ValueKey('card-doubletap-${act.name}'),
+              label: Text(act.label, style: const TextStyle(fontSize: 11.5)),
+              selected: prefs.cardDoubleTapAction == act,
+              onSelected: (_) {
+                _hapticTap();
+                unawaited(prefsNotifier.setCardDoubleTapAction(act));
+              },
+            );
+          }).toList(growable: false),
+        ),
+      ],
     );
   }
 
@@ -1469,7 +1987,9 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
             Icon(
               prefs.themeMode == AppThemeMode.daylight
                   ? Icons.wb_sunny_rounded
-                  : Icons.nightlight_round,
+                  : (prefs.themeMode == AppThemeMode.amoled
+                      ? Icons.contrast_rounded
+                      : Icons.nightlight_round),
               color: prefs.themeMode == AppThemeMode.daylight
                   ? const Color(0xFFF59E0B)
                   : palette.primary,
@@ -1492,9 +2012,16 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
         LayoutBuilder(
           builder: (context, constraints) {
             final bool stackVertical = constraints.maxWidth < 250;
-            final children = AppThemeMode.values.map((mode) {
+            final children = AppThemeMode.values.asMap().entries.map((entry) {
+              final idx = entry.key;
+              final mode = entry.value;
               final selected = prefs.themeMode == mode;
               final isSun = mode == AppThemeMode.daylight;
+              final icon = isSun
+                  ? Icons.wb_sunny_rounded
+                  : (mode == AppThemeMode.amoled
+                      ? Icons.contrast_rounded
+                      : Icons.nightlight_round);
               final button = FluidPressScale(
                 pressedScale: 0.94,
                 onTap: () {
@@ -1506,7 +2033,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
                   duration: dur,
                   curve: Curves.easeOutCubic,
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
+                    horizontal: 10,
                     vertical: 10,
                   ),
                   decoration: BoxDecoration(
@@ -1525,7 +2052,7 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       Icon(
-                        isSun ? Icons.wb_sunny_rounded : Icons.nightlight_round,
+                        icon,
                         size: 16,
                         color: selected
                             ? palette.onHeroGradient
@@ -1533,10 +2060,10 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
                                   ? const Color(0xFFF59E0B)
                                   : palette.primary),
                       ),
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 5),
                       Flexible(
                         child: Text(
-                          mode.label,
+                          mode.shortLabel,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -1552,14 +2079,15 @@ class _SettingsCommandDeckState extends ConsumerState<SettingsCommandDeck> {
                   ),
                 ),
               );
+              final hasNext = idx < AppThemeMode.values.length - 1;
               return stackVertical
                   ? Padding(
-                      padding: EdgeInsets.only(bottom: isSun ? 8 : 0),
+                      padding: EdgeInsets.only(bottom: hasNext ? 8 : 0),
                       child: button,
                     )
                   : Expanded(
                       child: Padding(
-                        padding: EdgeInsets.only(right: isSun ? 8 : 0),
+                        padding: EdgeInsets.only(right: hasNext ? 6 : 0),
                         child: button,
                       ),
                     );

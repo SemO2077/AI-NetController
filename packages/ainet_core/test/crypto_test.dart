@@ -287,6 +287,92 @@ void main() {
         isFalse,
       );
     });
+
+    test('RFC 8032 vectors 2 & 3 + Shamir edge cases (tampered sig/pubkey/lengths)', () {
+      // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
+      final Uint8List pk2 = _hexToBytes(
+        '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c',
+      );
+      final Uint8List msg2 = _hexToBytes('72');
+      final Uint8List sig2 = _hexToBytes(
+        '92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da'
+        '085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00',
+      );
+      expect(
+        Ed25519Verifier.verify(publicKey: pk2, message: msg2, signature: sig2),
+        isTrue,
+      );
+
+      // RFC 8032 Section 7.1 TEST 3 (2-byte message 0xaf82)
+      final Uint8List pk3 = _hexToBytes(
+        'fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025',
+      );
+      final Uint8List msg3 = _hexToBytes('af82');
+      final Uint8List sig3 = _hexToBytes(
+        '6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac'
+        '18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a',
+      );
+      expect(
+        Ed25519Verifier.verify(publicKey: pk3, message: msg3, signature: sig3),
+        isTrue,
+      );
+
+      // Mutated signature R and S components fail
+      final Uint8List badSigR = Uint8List.fromList(sig3)..[0] ^= 0x01;
+      expect(
+        Ed25519Verifier.verify(publicKey: pk3, message: msg3, signature: badSigR),
+        isFalse,
+      );
+      final Uint8List badSigS = Uint8List.fromList(sig3)..[32] ^= 0x01;
+      expect(
+        Ed25519Verifier.verify(publicKey: pk3, message: msg3, signature: badSigS),
+        isFalse,
+      );
+      // Malformed key/sig lengths fail cleanly
+      expect(
+        Ed25519Verifier.verify(
+          publicKey: Uint8List(31),
+          message: msg3,
+          signature: sig3,
+        ),
+        isFalse,
+      );
+      expect(
+        Ed25519Verifier.verify(
+          publicKey: pk3,
+          message: msg3,
+          signature: Uint8List(63),
+        ),
+        isFalse,
+      );
+      // Off-curve y coordinate fails decode
+      final Uint8List offCurvePk = Uint8List(32)..[0] = 2;
+      expect(
+        Ed25519Verifier.verify(
+          publicKey: offCurvePk,
+          message: msg3,
+          signature: sig3,
+        ),
+        isFalse,
+      );
+    });
+
+    test('PureDartChaCha20Poly1305 handles unaligned multi-block AAD + ciphertext', () {
+      final Uint8List key = Uint8List.fromList(List<int>.generate(32, (int i) => i + 3));
+      final Uint8List nonce = Uint8List.fromList(List<int>.generate(12, (int i) => i + 7));
+      for (final int aadLen in <int>[0, 1, 15, 16, 17, 37]) {
+        for (final int ptLen in <int>[0, 1, 15, 16, 19, 63, 64, 65, 259]) {
+          final Uint8List aad =
+              Uint8List.fromList(List<int>.generate(aadLen, (int i) => (i * 11) & 0xFF));
+          final Uint8List pt =
+              Uint8List.fromList(List<int>.generate(ptLen, (int i) => (i * 19 + 5) & 0xFF));
+          final Uint8List sealed = ChaCha20Poly1305.encrypt(key, nonce, pt, aad: aad);
+          final Uint8List? opened =
+              ChaCha20Poly1305.decrypt(key, nonce, sealed, aad: aad);
+          expect(opened, orderedEquals(pt), reason: 'aad=$aadLen pt=$ptLen');
+        }
+      }
+    });
   });
 }
 

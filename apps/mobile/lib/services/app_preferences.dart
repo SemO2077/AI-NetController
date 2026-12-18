@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,7 +13,7 @@ import 'thermal_governor.dart';
 
 const String kAppPrefsBoxName = 'app_preferences';
 const String kVaultSecretsBoxName = 'vault_secrets';
-const int kAppPrefsSchemaVersion = 2;
+const int kAppPrefsSchemaVersion = 3;
 
 /// Default remote cursor input mode for live desktop streaming.
 enum RemoteInputMode { touchscreen, trackpad }
@@ -52,6 +53,20 @@ class AppPreferencesState {
   final AppThemeMode themeMode;
   final CyberAccentPreset accent;
   final GlassIntensity glassIntensity;
+  final AmbientBackdropMode ambientMode;
+  final GlassRimStyle rimStyle;
+  final CornerStyle cornerStyle;
+  final CardDensity cardDensity;
+  final BackdropSpeed backdropSpeed;
+  final BackdropIntensity backdropIntensity;
+  final double glassBlurScale;
+  final UiHandedness handedness;
+  final bool enableSwipeNav;
+  final bool enableCardGestures;
+  final CardDoubleTapAction cardDoubleTapAction;
+  final String customPrimaryHex;
+  final String customSecondaryHex;
+  final String activeAtmosphereId;
   final bool reducedMotion;
   final int targetFps;
   final int cardSnapshotIntervalSec;
@@ -80,9 +95,23 @@ class AppPreferencesState {
   final FleetSortMode fleetSortMode;
 
   const AppPreferencesState({
-    this.themeMode = AppThemeMode.daylight,
+    this.themeMode = AppThemeMode.dark,
     this.accent = CyberAccentPreset.violet,
     this.glassIntensity = GlassIntensity.balanced,
+    this.ambientMode = AmbientBackdropMode.caustics,
+    this.rimStyle = GlassRimStyle.chromatic,
+    this.cornerStyle = CornerStyle.squircle,
+    this.cardDensity = CardDensity.balanced,
+    this.backdropSpeed = BackdropSpeed.live,
+    this.backdropIntensity = BackdropIntensity.vivid,
+    this.glassBlurScale = 1.0,
+    this.handedness = UiHandedness.right,
+    this.enableSwipeNav = true,
+    this.enableCardGestures = true,
+    this.cardDoubleTapAction = CardDoubleTapAction.stream,
+    this.customPrimaryHex = '',
+    this.customSecondaryHex = '',
+    this.activeAtmosphereId = 'neon_cyber',
     this.reducedMotion = false,
     this.targetFps = 60,
     this.cardSnapshotIntervalSec = 3,
@@ -115,6 +144,20 @@ class AppPreferencesState {
     AppThemeMode? themeMode,
     CyberAccentPreset? accent,
     GlassIntensity? glassIntensity,
+    AmbientBackdropMode? ambientMode,
+    GlassRimStyle? rimStyle,
+    CornerStyle? cornerStyle,
+    CardDensity? cardDensity,
+    BackdropSpeed? backdropSpeed,
+    BackdropIntensity? backdropIntensity,
+    double? glassBlurScale,
+    UiHandedness? handedness,
+    bool? enableSwipeNav,
+    bool? enableCardGestures,
+    CardDoubleTapAction? cardDoubleTapAction,
+    String? customPrimaryHex,
+    String? customSecondaryHex,
+    String? activeAtmosphereId,
     bool? reducedMotion,
     int? targetFps,
     int? cardSnapshotIntervalSec,
@@ -146,6 +189,20 @@ class AppPreferencesState {
       themeMode: themeMode ?? this.themeMode,
       accent: accent ?? this.accent,
       glassIntensity: glassIntensity ?? this.glassIntensity,
+      ambientMode: ambientMode ?? this.ambientMode,
+      rimStyle: rimStyle ?? this.rimStyle,
+      cornerStyle: cornerStyle ?? this.cornerStyle,
+      cardDensity: cardDensity ?? this.cardDensity,
+      backdropSpeed: backdropSpeed ?? this.backdropSpeed,
+      backdropIntensity: backdropIntensity ?? this.backdropIntensity,
+      glassBlurScale: glassBlurScale ?? this.glassBlurScale,
+      handedness: handedness ?? this.handedness,
+      enableSwipeNav: enableSwipeNav ?? this.enableSwipeNav,
+      enableCardGestures: enableCardGestures ?? this.enableCardGestures,
+      cardDoubleTapAction: cardDoubleTapAction ?? this.cardDoubleTapAction,
+      customPrimaryHex: customPrimaryHex ?? this.customPrimaryHex,
+      customSecondaryHex: customSecondaryHex ?? this.customSecondaryHex,
+      activeAtmosphereId: activeAtmosphereId ?? this.activeAtmosphereId,
       reducedMotion: reducedMotion ?? this.reducedMotion,
       targetFps: targetFps ?? this.targetFps,
       cardSnapshotIntervalSec:
@@ -222,6 +279,19 @@ class AppPreferencesState {
         if (themeMode != d.themeMode) count++;
         if (accent != d.accent) count++;
         if (glassIntensity != d.glassIntensity) count++;
+        if (ambientMode != d.ambientMode) count++;
+        if (rimStyle != d.rimStyle) count++;
+        if (cornerStyle != d.cornerStyle) count++;
+        if (cardDensity != d.cardDensity) count++;
+        if (backdropSpeed != d.backdropSpeed) count++;
+        if (backdropIntensity != d.backdropIntensity) count++;
+        if ((glassBlurScale - d.glassBlurScale).abs() > 1e-6) count++;
+        if (handedness != d.handedness) count++;
+        if (enableSwipeNav != d.enableSwipeNav) count++;
+        if (enableCardGestures != d.enableCardGestures) count++;
+        if (cardDoubleTapAction != d.cardDoubleTapAction) count++;
+        if (customPrimaryHex != d.customPrimaryHex) count++;
+        if (customSecondaryHex != d.customSecondaryHex) count++;
         if (reducedMotion != d.reducedMotion) count++;
         return count;
     }
@@ -237,6 +307,20 @@ class AppPreferencesState {
         other.themeMode == themeMode &&
         other.accent == accent &&
         other.glassIntensity == glassIntensity &&
+        other.ambientMode == ambientMode &&
+        other.rimStyle == rimStyle &&
+        other.cornerStyle == cornerStyle &&
+        other.cardDensity == cardDensity &&
+        other.backdropSpeed == backdropSpeed &&
+        other.backdropIntensity == backdropIntensity &&
+        (other.glassBlurScale - glassBlurScale).abs() < 1e-6 &&
+        other.handedness == handedness &&
+        other.enableSwipeNav == enableSwipeNav &&
+        other.enableCardGestures == enableCardGestures &&
+        other.cardDoubleTapAction == cardDoubleTapAction &&
+        other.customPrimaryHex == customPrimaryHex &&
+        other.customSecondaryHex == customSecondaryHex &&
+        other.activeAtmosphereId == activeAtmosphereId &&
         other.reducedMotion == reducedMotion &&
         other.targetFps == targetFps &&
         other.cardSnapshotIntervalSec == cardSnapshotIntervalSec &&
@@ -270,6 +354,20 @@ class AppPreferencesState {
     themeMode,
     accent,
     glassIntensity,
+    ambientMode,
+    rimStyle,
+    cornerStyle,
+    cardDensity,
+    backdropSpeed,
+    backdropIntensity,
+    glassBlurScale,
+    handedness,
+    enableSwipeNav,
+    enableCardGestures,
+    cardDoubleTapAction,
+    customPrimaryHex,
+    customSecondaryHex,
+    activeAtmosphereId,
     reducedMotion,
     targetFps,
     cardSnapshotIntervalSec,
@@ -419,6 +517,74 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
       baseState.glassIntensity,
       defaults.glassIntensity,
     );
+    final ambientMode = readEnum(
+      'ambientMode',
+      AmbientBackdropMode.values,
+      baseState.ambientMode,
+      defaults.ambientMode,
+    );
+    final rimStyle = readEnum(
+      'rimStyle',
+      GlassRimStyle.values,
+      baseState.rimStyle,
+      defaults.rimStyle,
+    );
+    final cornerStyle = readEnum(
+      'cornerStyle',
+      CornerStyle.values,
+      baseState.cornerStyle,
+      defaults.cornerStyle,
+    );
+    final cardDensity = readEnum(
+      'cardDensity',
+      CardDensity.values,
+      baseState.cardDensity,
+      defaults.cardDensity,
+    );
+    final backdropSpeed = readEnum(
+      'backdropSpeed',
+      BackdropSpeed.values,
+      baseState.backdropSpeed,
+      defaults.backdropSpeed,
+    );
+    final backdropIntensity = readEnum(
+      'backdropIntensity',
+      BackdropIntensity.values,
+      baseState.backdropIntensity,
+      defaults.backdropIntensity,
+    );
+    final handedness = readEnum(
+      'handedness',
+      UiHandedness.values,
+      baseState.handedness,
+      defaults.handedness,
+    );
+    final cardDoubleTapAction = readEnum(
+      'cardDoubleTapAction',
+      CardDoubleTapAction.values,
+      baseState.cardDoubleTapAction,
+      defaults.cardDoubleTapAction,
+    );
+    final glassBlurScale = readDouble(
+      'glassBlurScale',
+      baseState.glassBlurScale,
+      defaults.glassBlurScale,
+    ).clamp(0.4, 1.6).toDouble();
+    final customPrimaryHex =
+        parseHexColorOrNull(readString('customPrimaryHex')) != null
+            ? readString('customPrimaryHex')!.trim().toUpperCase()
+            : (hasKey('customPrimaryHex') ? '' : baseState.customPrimaryHex);
+    final customSecondaryHex =
+        parseHexColorOrNull(readString('customSecondaryHex')) != null
+            ? readString('customSecondaryHex')!.trim().toUpperCase()
+            : (hasKey('customSecondaryHex') ? '' : baseState.customSecondaryHex);
+    final activeAtmosphereIdRaw = readString('activeAtmosphereId') ?? '';
+    final activeAtmosphereId =
+        kAtmosphereThemes.any((t) => t.id == activeAtmosphereIdRaw)
+            ? activeAtmosphereIdRaw
+            : (hasKey('activeAtmosphereId')
+                ? ''
+                : baseState.activeAtmosphereId);
     final defaultInputMode = readEnum(
       'defaultInputMode',
       RemoteInputMode.values,
@@ -531,6 +697,28 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
       themeMode: themeMode,
       accent: accent,
       glassIntensity: glass,
+      ambientMode: ambientMode,
+      rimStyle: rimStyle,
+      cornerStyle: cornerStyle,
+      cardDensity: cardDensity,
+      backdropSpeed: backdropSpeed,
+      backdropIntensity: backdropIntensity,
+      glassBlurScale: glassBlurScale,
+      handedness: handedness,
+      enableSwipeNav: readBool(
+        'enableSwipeNav',
+        baseState.enableSwipeNav,
+        defaults.enableSwipeNav,
+      ),
+      enableCardGestures: readBool(
+        'enableCardGestures',
+        baseState.enableCardGestures,
+        defaults.enableCardGestures,
+      ),
+      cardDoubleTapAction: cardDoubleTapAction,
+      customPrimaryHex: customPrimaryHex,
+      customSecondaryHex: customSecondaryHex,
+      activeAtmosphereId: activeAtmosphereId,
       reducedMotion: readBool(
         'reducedMotion',
         baseState.reducedMotion,
@@ -636,6 +824,20 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
       'themeMode': source.themeMode.name,
       'accent': source.accent.name,
       'glassIntensity': source.glassIntensity.name,
+      'ambientMode': source.ambientMode.name,
+      'rimStyle': source.rimStyle.name,
+      'cornerStyle': source.cornerStyle.name,
+      'cardDensity': source.cardDensity.name,
+      'backdropSpeed': source.backdropSpeed.name,
+      'backdropIntensity': source.backdropIntensity.name,
+      'glassBlurScale': source.glassBlurScale,
+      'handedness': source.handedness.name,
+      'enableSwipeNav': source.enableSwipeNav,
+      'enableCardGestures': source.enableCardGestures,
+      'cardDoubleTapAction': source.cardDoubleTapAction.name,
+      'customPrimaryHex': source.customPrimaryHex,
+      'customSecondaryHex': source.customSecondaryHex,
+      'activeAtmosphereId': source.activeAtmosphereId,
       'reducedMotion': source.reducedMotion,
       'targetFps': source.targetFps,
       'cardSnapshotIntervalSec': source.cardSnapshotIntervalSec,
@@ -674,21 +876,38 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
 
   Future<void> setThemeMode(AppThemeMode mode) async {
     if (_isPersistedUnchanged('themeMode', state.themeMode == mode)) return;
-    state = state.copyWith(themeMode: mode);
-    await _write('themeMode', mode.name);
+    state = state.copyWith(themeMode: mode, activeAtmosphereId: '');
+    await _writeMany(<String, Object?>{
+      'themeMode': mode.name,
+      'activeAtmosphereId': '',
+    });
   }
 
-  Future<void> toggleThemeMode() async {
-    final next = state.themeMode == AppThemeMode.daylight
-        ? AppThemeMode.dark
-        : AppThemeMode.daylight;
+  Future<void> cycleThemeMode() async {
+    final next = switch (state.themeMode) {
+      AppThemeMode.dark => AppThemeMode.amoled,
+      AppThemeMode.amoled => AppThemeMode.daylight,
+      AppThemeMode.daylight => AppThemeMode.dark,
+    };
     await setThemeMode(next);
   }
 
+  Future<void> toggleThemeMode() async => cycleThemeMode();
+
   Future<void> setAccent(CyberAccentPreset accent) async {
     if (_isPersistedUnchanged('accent', state.accent == accent)) return;
-    state = state.copyWith(accent: accent);
-    await _write('accent', accent.name);
+    state = state.copyWith(
+      accent: accent,
+      customPrimaryHex: '',
+      customSecondaryHex: '',
+      activeAtmosphereId: '',
+    );
+    await _writeMany(<String, Object?>{
+      'accent': accent.name,
+      'customPrimaryHex': '',
+      'customSecondaryHex': '',
+      'activeAtmosphereId': '',
+    });
   }
 
   Future<void> setGlassIntensity(GlassIntensity intensity) async {
@@ -698,8 +917,249 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
     )) {
       return;
     }
-    state = state.copyWith(glassIntensity: intensity);
-    await _write('glassIntensity', intensity.name);
+    state = state.copyWith(glassIntensity: intensity, activeAtmosphereId: '');
+    await _writeMany(<String, Object?>{
+      'glassIntensity': intensity.name,
+      'activeAtmosphereId': '',
+    });
+  }
+
+  Future<void> _writeMany(Map<String, Object?> updates) async {
+    final box = _box;
+    if (box != null) {
+      await box.putAll(<String, Object?>{
+        'schemaVersion': kAppPrefsSchemaVersion,
+        ...updates,
+      });
+    }
+  }
+
+  Future<void> setAmbientMode(AmbientBackdropMode mode) async {
+    if (_isPersistedUnchanged('ambientMode', state.ambientMode == mode)) return;
+    state = state.copyWith(ambientMode: mode, activeAtmosphereId: '');
+    await _writeMany(<String, Object?>{
+      'ambientMode': mode.name,
+      'activeAtmosphereId': '',
+    });
+  }
+
+  Future<void> setRimStyle(GlassRimStyle style) async {
+    if (_isPersistedUnchanged('rimStyle', state.rimStyle == style)) return;
+    state = state.copyWith(rimStyle: style, activeAtmosphereId: '');
+    await _writeMany(<String, Object?>{
+      'rimStyle': style.name,
+      'activeAtmosphereId': '',
+    });
+  }
+
+  Future<void> setCornerStyle(CornerStyle style) async {
+    if (_isPersistedUnchanged('cornerStyle', state.cornerStyle == style)) return;
+    state = state.copyWith(cornerStyle: style, activeAtmosphereId: '');
+    await _writeMany(<String, Object?>{
+      'cornerStyle': style.name,
+      'activeAtmosphereId': '',
+    });
+  }
+
+  Future<void> setCardDensity(CardDensity density) async {
+    if (_isPersistedUnchanged('cardDensity', state.cardDensity == density)) return;
+    state = state.copyWith(cardDensity: density);
+    await _write('cardDensity', density.name);
+  }
+
+  Future<void> setBackdropSpeed(BackdropSpeed speed) async {
+    if (_isPersistedUnchanged('backdropSpeed', state.backdropSpeed == speed)) return;
+    state = state.copyWith(backdropSpeed: speed, activeAtmosphereId: '');
+    await _writeMany(<String, Object?>{
+      'backdropSpeed': speed.name,
+      'activeAtmosphereId': '',
+    });
+  }
+
+  Future<void> setBackdropIntensity(BackdropIntensity intensity) async {
+    if (_isPersistedUnchanged(
+      'backdropIntensity',
+      state.backdropIntensity == intensity,
+    )) {
+      return;
+    }
+    state = state.copyWith(backdropIntensity: intensity, activeAtmosphereId: '');
+    await _writeMany(<String, Object?>{
+      'backdropIntensity': intensity.name,
+      'activeAtmosphereId': '',
+    });
+  }
+
+  Future<void> setGlassBlurScale(double scale) async {
+    final safeScale = scale.isNaN ? 1.0 : scale.clamp(0.4, 1.6).toDouble();
+    if (_isPersistedUnchanged(
+      'glassBlurScale',
+      (state.glassBlurScale - safeScale).abs() < 1e-6,
+    )) {
+      return;
+    }
+    state = state.copyWith(glassBlurScale: safeScale);
+    await _write('glassBlurScale', safeScale);
+  }
+
+  Future<void> setHandedness(UiHandedness handedness) async {
+    if (_isPersistedUnchanged('handedness', state.handedness == handedness)) return;
+    state = state.copyWith(handedness: handedness);
+    await _write('handedness', handedness.name);
+  }
+
+  Future<void> setEnableSwipeNav(bool enabled) async {
+    if (_isPersistedUnchanged('enableSwipeNav', state.enableSwipeNav == enabled)) return;
+    state = state.copyWith(enableSwipeNav: enabled);
+    await _write('enableSwipeNav', enabled);
+  }
+
+  Future<void> setEnableCardGestures(bool enabled) async {
+    if (_isPersistedUnchanged(
+      'enableCardGestures',
+      state.enableCardGestures == enabled,
+    )) {
+      return;
+    }
+    state = state.copyWith(enableCardGestures: enabled);
+    await _write('enableCardGestures', enabled);
+  }
+
+  Future<void> setCardDoubleTapAction(CardDoubleTapAction action) async {
+    if (_isPersistedUnchanged(
+      'cardDoubleTapAction',
+      state.cardDoubleTapAction == action,
+    )) {
+      return;
+    }
+    state = state.copyWith(cardDoubleTapAction: action);
+    await _write('cardDoubleTapAction', action.name);
+  }
+
+  Future<void> setCustomHexColors(String primaryHex, String secondaryHex) async {
+    final cleanPrimary = parseHexColorOrNull(primaryHex) != null
+        ? primaryHex.trim().toUpperCase()
+        : '';
+    final cleanSecondary = parseHexColorOrNull(secondaryHex) != null
+        ? secondaryHex.trim().toUpperCase()
+        : '';
+    state = state.copyWith(
+      customPrimaryHex: cleanPrimary,
+      customSecondaryHex: cleanSecondary,
+      activeAtmosphereId: '',
+    );
+    await _writeMany(<String, Object?>{
+      'customPrimaryHex': cleanPrimary,
+      'customSecondaryHex': cleanSecondary,
+      'activeAtmosphereId': '',
+    });
+  }
+
+  Future<void> applyAtmosphereTheme(String id) async {
+    AtmosphereTheme? matched;
+    for (final preset in kAtmosphereThemes) {
+      if (preset.id == id) {
+        matched = preset;
+        break;
+      }
+    }
+    if (matched == null) return;
+    state = state.copyWith(
+      themeMode: matched.themeMode,
+      accent: matched.accent,
+      glassIntensity: matched.glassIntensity,
+      ambientMode: matched.ambientMode,
+      rimStyle: matched.rimStyle,
+      cornerStyle: matched.cornerStyle,
+      backdropSpeed: matched.backdropSpeed,
+      backdropIntensity: matched.backdropIntensity,
+      customPrimaryHex: '',
+      customSecondaryHex: '',
+      activeAtmosphereId: matched.id,
+    );
+    await _writeMany(<String, Object?>{
+      'themeMode': matched.themeMode.name,
+      'accent': matched.accent.name,
+      'glassIntensity': matched.glassIntensity.name,
+      'ambientMode': matched.ambientMode.name,
+      'rimStyle': matched.rimStyle.name,
+      'cornerStyle': matched.cornerStyle.name,
+      'backdropSpeed': matched.backdropSpeed.name,
+      'backdropIntensity': matched.backdropIntensity.name,
+      'customPrimaryHex': '',
+      'customSecondaryHex': '',
+      'activeAtmosphereId': matched.id,
+    });
+  }
+
+  Future<void> randomizeAppearance() async {
+    final rng = Random();
+    final mode = AppThemeMode.values[rng.nextInt(AppThemeMode.values.length)];
+    final accent =
+        CyberAccentPreset.values[rng.nextInt(CyberAccentPreset.values.length)];
+    final glass =
+        GlassIntensity.values[rng.nextInt(GlassIntensity.values.length)];
+    final activeBackdrops = AmbientBackdropMode.values
+        .where((b) => b != AmbientBackdropMode.minimal)
+        .toList(growable: false);
+    final ambient = activeBackdrops[rng.nextInt(activeBackdrops.length)];
+    final rim = GlassRimStyle.values[rng.nextInt(GlassRimStyle.values.length)];
+    final corner = CornerStyle.values[rng.nextInt(CornerStyle.values.length)];
+    state = state.copyWith(
+      themeMode: mode,
+      accent: accent,
+      glassIntensity: glass,
+      ambientMode: ambient,
+      rimStyle: rim,
+      cornerStyle: corner,
+      customPrimaryHex: '',
+      customSecondaryHex: '',
+      activeAtmosphereId: '',
+    );
+    await _writeMany(<String, Object?>{
+      'themeMode': mode.name,
+      'accent': accent.name,
+      'glassIntensity': glass.name,
+      'ambientMode': ambient.name,
+      'rimStyle': rim.name,
+      'cornerStyle': corner.name,
+      'customPrimaryHex': '',
+      'customSecondaryHex': '',
+      'activeAtmosphereId': '',
+    });
+  }
+
+  String exportThemeCode() {
+    return ThemeCodeCodec.encode(<String, Object?>{
+      'themeMode': state.themeMode.name,
+      'accent': state.accent.name,
+      'glassIntensity': state.glassIntensity.name,
+      'ambientMode': state.ambientMode.name,
+      'rimStyle': state.rimStyle.name,
+      'cornerStyle': state.cornerStyle.name,
+      'cardDensity': state.cardDensity.name,
+      'backdropSpeed': state.backdropSpeed.name,
+      'backdropIntensity': state.backdropIntensity.name,
+      'glassBlurScale': state.glassBlurScale,
+      if (state.customPrimaryHex.isNotEmpty)
+        'customPrimaryHex': state.customPrimaryHex,
+      if (state.customSecondaryHex.isNotEmpty)
+        'customSecondaryHex': state.customSecondaryHex,
+    });
+  }
+
+  Future<bool> importThemeCode(String rawCode) async {
+    final decoded = ThemeCodeCodec.decode(rawCode);
+    if (decoded == null) return false;
+    final parsed = _parsePreferences(
+      hasKey: decoded.containsKey,
+      readRaw: (key) => decoded[key],
+      baseState: state,
+      includeRuntimeMeta: false,
+    );
+    state = parsed.copyWith(activeAtmosphereId: '');
+    await _writeMany(_preferencesPayloadMap(state, includeRuntimeMeta: false));
+    return true;
   }
 
   Future<void> setReducedMotion(bool enabled) async {
@@ -1058,12 +1518,40 @@ class AppPreferencesNotifier extends StateNotifier<AppPreferencesState> {
           themeMode: d.themeMode,
           accent: d.accent,
           glassIntensity: d.glassIntensity,
+          ambientMode: d.ambientMode,
+          rimStyle: d.rimStyle,
+          cornerStyle: d.cornerStyle,
+          cardDensity: d.cardDensity,
+          backdropSpeed: d.backdropSpeed,
+          backdropIntensity: d.backdropIntensity,
+          glassBlurScale: d.glassBlurScale,
+          handedness: d.handedness,
+          enableSwipeNav: d.enableSwipeNav,
+          enableCardGestures: d.enableCardGestures,
+          cardDoubleTapAction: d.cardDoubleTapAction,
+          customPrimaryHex: d.customPrimaryHex,
+          customSecondaryHex: d.customSecondaryHex,
+          activeAtmosphereId: d.activeAtmosphereId,
           reducedMotion: d.reducedMotion,
         );
         updates = <String, Object?>{
           'themeMode': d.themeMode.name,
           'accent': d.accent.name,
           'glassIntensity': d.glassIntensity.name,
+          'ambientMode': d.ambientMode.name,
+          'rimStyle': d.rimStyle.name,
+          'cornerStyle': d.cornerStyle.name,
+          'cardDensity': d.cardDensity.name,
+          'backdropSpeed': d.backdropSpeed.name,
+          'backdropIntensity': d.backdropIntensity.name,
+          'glassBlurScale': d.glassBlurScale,
+          'handedness': d.handedness.name,
+          'enableSwipeNav': d.enableSwipeNav,
+          'enableCardGestures': d.enableCardGestures,
+          'cardDoubleTapAction': d.cardDoubleTapAction.name,
+          'customPrimaryHex': d.customPrimaryHex,
+          'customSecondaryHex': d.customSecondaryHex,
+          'activeAtmosphereId': d.activeAtmosphereId,
           'reducedMotion': d.reducedMotion,
         };
     }
@@ -1306,9 +1794,29 @@ class _ThermalConfigNotifier extends StateNotifier<ThermalConfig> {
 }
 
 final cyberPaletteProvider = Provider<CyberPalette>((ref) {
-  final (accent, glass, themeMode) = ref.watch(
+  final (
+    accent,
+    glass,
+    themeMode,
+    rimStyle,
+    cornerStyle,
+    cardDensity,
+    glassBlurScale,
+    customPrimaryHex,
+    customSecondaryHex,
+  ) = ref.watch(
     appPreferencesProvider.select(
-      (p) => (p.accent, p.glassIntensity, p.themeMode),
+      (p) => (
+        p.accent,
+        p.glassIntensity,
+        p.themeMode,
+        p.rimStyle,
+        p.cornerStyle,
+        p.cardDensity,
+        p.glassBlurScale,
+        p.customPrimaryHex,
+        p.customSecondaryHex,
+      ),
     ),
   );
   final thermalConfig = ref.watch(thermalConfigProvider);
@@ -1316,5 +1824,11 @@ final cyberPaletteProvider = Provider<CyberPalette>((ref) {
     accent,
     glass: glass,
     themeMode: themeMode,
+    rimStyle: rimStyle,
+    cornerStyle: cornerStyle,
+    cardDensity: cardDensity,
+    glassBlurScale: glassBlurScale,
+    customPrimaryHex: customPrimaryHex,
+    customSecondaryHex: customSecondaryHex,
   ).withThermalConfig(thermalConfig);
 });

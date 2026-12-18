@@ -541,14 +541,16 @@ class NetworkFramer {
 
       final int payloadStart = _readIndex + kHeaderSize;
       final int payloadEnd = payloadStart + header.payloadLength;
-      final Uint8List rawPayload = _accumulator.sublist(payloadStart, payloadEnd);
+      final Uint8List rawView =
+          Uint8List.sublistView(_accumulator, payloadStart, payloadEnd);
       _readIndex += totalFrameSize;
 
       final ProtocolPacket? pkt = _reassembler.ingestPacket(
         header.opcode,
         header.flags,
         header.seq,
-        rawPayload,
+        rawView,
+        copyUnfragmented: true,
       );
       if (pkt != null && !_packetStreamController.isClosed) {
         _packetStreamController.add(pkt);

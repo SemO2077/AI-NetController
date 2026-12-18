@@ -37,8 +37,10 @@ const GlassContainerComponent: React.FC<GlassContainerProps> = ({
         rafRef.current = requestAnimationFrame(() => {
           rafRef.current = null;
           const rect = el.getBoundingClientRect();
-          el.style.setProperty('--glint-x', `${clientX - rect.left}px`);
-          el.style.setProperty('--glint-y', `${clientY - rect.top}px`);
+          const localX = clientX - rect.left;
+          const localY = clientY - rect.top;
+          el.style.setProperty('--glint-x', `${localX}px`);
+          el.style.setProperty('--glint-y', `${localY}px`);
         });
       }
       onMouseMove?.(e);
@@ -51,10 +53,9 @@ const GlassContainerComponent: React.FC<GlassContainerProps> = ({
       onMouseMove={handleMouseMove}
       className={`
         ${elevated ? 'glass-liquid-elevated' : 'glass-liquid'}
-        liquid-glint
+        liquid-glint liquid-card-radius
         ${iridescent ? 'iridescent-active-rim' : ''}
         relative overflow-hidden flex flex-col
-        rounded-[28px] sm:rounded-[32px]
         transform-gpu
         ${
           interactive
@@ -66,7 +67,7 @@ const GlassContainerComponent: React.FC<GlassContainerProps> = ({
       {...props}
     >
       {/* Top Specular Edge Reflection */}
-      <div className="absolute inset-x-8 top-0 h-[1.5px] bg-gradient-to-r from-transparent via-white/80 to-transparent pointer-events-none z-10 opacity-85" />
+      <div className="absolute inset-x-8 top-0 h-[1.5px] bg-gradient-to-r from-transparent via-white/85 to-transparent pointer-events-none z-10 opacity-90" />
       <div className="relative z-[1] flex-1 min-h-0 flex flex-col">{children}</div>
     </div>
   );

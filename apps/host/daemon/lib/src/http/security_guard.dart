@@ -17,6 +17,33 @@ const int kSessionTtlMs = 12 * 60 * 60 * 1000;
 const int kApiRateWindowMs = 60 * 1000;
 const int kApiRateMaxRequests = 180;
 
+final RegExp _invalidHostCharsRe = RegExp(r'[\s@/\\?#\x00-\x1f]');
+final RegExp _bracketedPortRe = RegExp(r'^:\d{1,5}$');
+final RegExp _portDigitsRe = RegExp(r'^\d{1,5}$');
+final RegExp _trailingPortRe = RegExp(r':\d+$');
+final RegExp _outerBracketsRe = RegExp(r'^\[|\]$');
+
+List<String> _parseEnvHosts(String? raw) {
+  if (raw == null || raw.isEmpty) return const <String>[];
+  final List<String> out = <String>[];
+  for (final String entry in raw.split(',')) {
+    final String clean = entry.trim().toLowerCase();
+    if (clean.isEmpty) continue;
+    final Uri? u = Uri.tryParse(clean);
+    if (u != null && u.hasScheme && u.host.isNotEmpty) {
+      out.add(u.host.toLowerCase());
+    } else {
+      out.add(clean.replaceFirst(_trailingPortRe, ''));
+    }
+  }
+  return out;
+}
+
+final List<String> _cachedEnvHosts = <String>[
+  ..._parseEnvHosts(Platform.environment['ALLOWED_HOSTS']),
+  ..._parseEnvHosts(Platform.environment['ALLOWED_ORIGINS']),
+];
+
 bool isLoopbackAddress(String? addr) {
   if (addr == null) return false;
   final String n = addr.trim().toLowerCase();
@@ -34,7 +61,7 @@ bool isTrustedControlHostHeader(
 }) {
   if (hostHeader == null) return false;
   final String raw = hostHeader.trim();
-  if (raw.isEmpty || RegExp(r'[\s@/\\?#\x00-\x1f]').hasMatch(raw)) {
+  if (raw.isEmpty || _invalidHostCharsRe.hasMatch(raw)) {
     return false;
   }
 
@@ -45,7 +72,7 @@ bool isTrustedControlHostHeader(
     hostname = raw.substring(0, closeIdx + 1).toLowerCase();
     final String rest = raw.substring(closeIdx + 1);
     if (rest.isNotEmpty) {
-      if (!RegExp(r'^:\d{1,5}$').hasMatch(rest)) return false;
+      if (!_bracketedPortRe.hasMatch(rest)) return false;
       final int port = int.parse(rest.substring(1));
       if (port < 1 || port > 65535) return false;
     }
@@ -54,7 +81,7 @@ bool isTrustedControlHostHeader(
     if (colonIdx >= 0) {
       if (raw.indexOf(':', colonIdx + 1) >= 0) return false;
       final String portStr = raw.substring(colonIdx + 1);
-      if (!RegExp(r'^\d{1,5}$').hasMatch(portStr)) return false;
+      if (!_portDigitsRe.hasMatch(portStr)) return false;
       final int port = int.parse(portStr);
       if (port < 1 || port > 65535) return false;
       hostname = raw.substring(0, colonIdx).toLowerCase();
@@ -81,23 +108,19 @@ bool isTrustedControlHostHeader(
     trusted.addAll(allowedLanHosts);
   }
 
-  for (final String rawEntry in <String>[
-    ...(Platform.environment['ALLOWED_HOSTS'] ?? '').split(','),
-    ...(Platform.environment['ALLOWED_ORIGINS'] ?? '').split(','),
-    ...extraAllowed,
-  ]) {
+  trusted.addAll(_cachedEnvHosts);
+  for (final String rawEntry in extraAllowed) {
     final String clean = rawEntry.trim().toLowerCase();
     if (clean.isEmpty) continue;
     final Uri? u = Uri.tryParse(clean);
     if (u != null && u.hasScheme && u.host.isNotEmpty) {
       trusted.add(u.host.toLowerCase());
     } else {
-      trusted.add(clean.replaceFirst(RegExp(r':\d+$'), ''));
+      trusted.add(clean.replaceFirst(_trailingPortRe, ''));
     }
   }
 
-  final String unbracketed =
-      hostname.replaceFirst(RegExp(r'^\[|\]$'), '');
+  final String unbracketed = hostname.replaceFirst(_outerBracketsRe, '');
   return trusted.contains(hostname) || trusted.contains(unbracketed);
 }
 
@@ -252,12 +275,18 @@ class HttpSecurityState {
   }
 
   String issueSessionCookie(HttpRequest req, HttpResponse res, String clientIp) {
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
     if (_sessions.length >= 500) {
-      _sessions.remove(_sessions.keys.first);
+      _sessions.removeWhere(
+        (String _, ({int expiresAtMs, String ip}) s) => nowMs >= s.expiresAtMs,
+      );
+      while (_sessions.length >= 500) {
+        _sessions.remove(_sessions.keys.first);
+      }
     }
     final String sid = _randHex(_rng, 24);
     _sessions[sid] = (
-      expiresAtMs: DateTime.now().millisecondsSinceEpoch + kSessionTtlMs,
+      expiresAtMs: nowMs + kSessionTtlMs,
       ip: clientIp,
     );
     final bool isHttps =
@@ -297,6 +326,17 @@ class HttpSecurityState {
 
   void recordSignInFailure(String clientIp) {
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_authFailBuckets.length >= 1000) {
+      _authFailBuckets.removeWhere((
+        String _,
+        ({int count, int lockedUntilMs, int windowStartMs}) b,
+      ) =>
+          (nowMs - b.windowStartMs) >= 15 * 60000 &&
+          nowMs >= b.lockedUntilMs);
+      while (_authFailBuckets.length >= 1000) {
+        _authFailBuckets.remove(_authFailBuckets.keys.first);
+      }
+    }
     final ({int count, int lockedUntilMs, int windowStartMs})? rec =
         _authFailBuckets[clientIp];
     final bool inWin = rec != null && (nowMs - rec.windowStartMs) < 15 * 60000;

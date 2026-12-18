@@ -65,6 +65,14 @@ class DiscoveryService {
   bool _mdnsActive = false;
 
   final Map<String, List<int>> _replyHistoryMs = <String, List<int>>{};
+  final Map<String, int> _mdnsLastReplyMs = <String, int>{};
+  String? _cachedUdpKey;
+  Uint8List? _cachedUdpPayload;
+  String? _cachedMdnsKey;
+  Uint8List? _cachedMdnsPayload;
+
+  static final RegExp _mdnsSafeHostRe = RegExp(r'[^A-Za-z0-9-]');
+  static final RegExp _mdnsTrimDashRe = RegExp(r'^-+|-+$');
 
   int? get boundUdpPort => _boundUdpPort;
   bool get mdnsActive => _mdnsActive;
@@ -129,10 +137,22 @@ class DiscoveryService {
       _replyHistoryMs.remove(_replyHistoryMs.keys.first);
     }
 
-    final Uint8List respBytes = buildUdpDiscoveryPayload(meta);
+    final Uint8List respBytes = _getOrBuildUdpPayload(meta);
     try {
       sock.send(respBytes, dg.address, dg.port);
     } catch (_) {}
+  }
+
+  Uint8List _getOrBuildUdpPayload(DiscoveryMetadata meta) {
+    final String key =
+        '${meta.hostname}|${meta.wsPort}|${meta.tlsEnabled}|${meta.tlsFingerprint.isNotEmpty}|${meta.osName}|${meta.version}';
+    if (_cachedUdpKey == key && _cachedUdpPayload != null) {
+      return _cachedUdpPayload!;
+    }
+    final Uint8List built = buildUdpDiscoveryPayload(meta);
+    _cachedUdpKey = key;
+    _cachedUdpPayload = built;
+    return built;
   }
 
   /// Zero-secret JSON payload matching `agent/agent.py`'s `_build_discovery_response`.
@@ -190,6 +210,9 @@ class DiscoveryService {
 
   void _handleMdnsPacket(RawDatagramSocket sock, Datagram dg) {
     if (dg.data.length < 12) return;
+    final String senderIp = dg.address.address;
+    if (isIpBlacklisted(senderIp)) return;
+
     final int flags = (dg.data[2] << 8) | dg.data[3];
     final bool isQuery = (flags & 0x8000) == 0;
     if (!isQuery) return;
@@ -201,6 +224,13 @@ class DiscoveryService {
         String.fromCharCodes(dg.data.where((int b) => b >= 0x20 && b <= 0x7E))
             .toLowerCase();
     if (asciiScan.contains('_cst-agent') || asciiScan.contains('_services')) {
+      final int nowMs = DateTime.now().millisecondsSinceEpoch;
+      final int? lastMs = _mdnsLastReplyMs[senderIp];
+      if (lastMs != null && (nowMs - lastMs) < 200) return;
+      if (_mdnsLastReplyMs.length >= 256) {
+        _mdnsLastReplyMs.remove(_mdnsLastReplyMs.keys.first);
+      }
+      _mdnsLastReplyMs[senderIp] = nowMs;
       _sendMdnsAnnouncement(ttl: 120);
     }
   }
@@ -210,10 +240,25 @@ class DiscoveryService {
     if (sock == null) return;
     final DiscoveryMetadata meta = metadataProvider();
     if (meta.isPaused && ttl > 0) return;
-    final Uint8List packet = buildMdnsResponsePacket(meta, ttl: ttl);
+    final Uint8List packet = _getOrBuildMdnsPayload(meta, ttl: ttl);
     try {
       sock.send(packet, _mdnsMulticast, _mdnsPort);
     } catch (_) {}
+  }
+
+  Uint8List _getOrBuildMdnsPayload(DiscoveryMetadata meta, {required int ttl}) {
+    if (ttl != 120) {
+      return buildMdnsResponsePacket(meta, ttl: ttl);
+    }
+    final String key =
+        '${meta.hostname}|${meta.osName}|${meta.version}|${meta.wsPort}|${meta.localIp}|${meta.tlsEnabled}|${meta.tlsFingerprint}';
+    if (_cachedMdnsKey == key && _cachedMdnsPayload != null) {
+      return _cachedMdnsPayload!;
+    }
+    final Uint8List built = buildMdnsResponsePacket(meta, ttl: 120);
+    _cachedMdnsKey = key;
+    _cachedMdnsPayload = built;
+    return built;
   }
 
   /// Builds an RFC 6762 DNS-SD mDNS response packet containing PTR, SRV, TXT, and A records.
@@ -222,8 +267,8 @@ class DiscoveryService {
     int ttl = 120,
   }) {
     final String safeHost = meta.hostname
-        .replaceAll(RegExp(r'[^A-Za-z0-9-]'), '-')
-        .replaceAll(RegExp(r'^-+|-+$'), '');
+        .replaceAll(_mdnsSafeHostRe, '-')
+        .replaceAll(_mdnsTrimDashRe, '');
     final String hostLabel = safeHost.isEmpty ? 'ainet-host' : safeHost;
     final String instanceName = '$hostLabel.$kMdnsServiceType';
     final String targetHost = '$hostLabel.local';

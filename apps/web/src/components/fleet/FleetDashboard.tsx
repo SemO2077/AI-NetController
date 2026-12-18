@@ -246,6 +246,8 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   const setActiveTab = useUIStore((s) => s.setActiveTab);
   const hasCompletedOnboarding = useUIStore((s) => s.hasCompletedOnboarding);
   const setCompletedOnboarding = useUIStore((s) => s.setCompletedOnboarding);
+  const pullStartYRef = useRef<number | null>(null);
+  const [pullDist, setPullDist] = useState(0);
 
   const onSelectHostSafe = onSelectHost ?? selectHostAndSync;
   const onSelectForCommandSafe = onSelectHostForCommand ?? selectHostForTerminalAndSync;
@@ -675,9 +677,58 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
   }, []);
 
   return (
-    <div id="fleet-dashboard-container" className="w-full flex flex-col select-none pb-2 relative">
+    <div
+      id="fleet-dashboard-container"
+      onTouchStart={(e) => {
+        if (e.touches.length !== 1 || isScanning) return;
+        const scrollParent = (e.currentTarget.closest('main') as HTMLElement | null) || null;
+        if (scrollParent && scrollParent.scrollTop > 4) return;
+        pullStartYRef.current = e.touches[0].clientY;
+      }}
+      onTouchMove={(e) => {
+        if (pullStartYRef.current === null || e.touches.length !== 1) return;
+        const dy = e.touches[0].clientY - pullStartYRef.current;
+        if (dy > 8) {
+          setPullDist(Math.min(92, Math.round(dy * 0.55)));
+        } else {
+          setPullDist(0);
+        }
+      }}
+      onTouchEnd={() => {
+        if (pullStartYRef.current !== null && pullDist >= 64 && !isScanning) {
+          rescanHandler();
+          onToast?.(
+            language === 'bg' ? 'Сканиране на локалната мрежа...' : 'Pull-to-Scan: Scanning LAN...'
+          );
+        }
+        pullStartYRef.current = null;
+        setPullDist(0);
+      }}
+      onTouchCancel={() => {
+        pullStartYRef.current = null;
+        setPullDist(0);
+      }}
+      className="w-full flex flex-col select-none pb-2 relative"
+    >
+      {pullDist > 12 && (
+        <div
+          className="mx-auto mb-2 px-4 py-1.5 rounded-full glass-liquid-elevated border border-cyan-400/45 flex items-center gap-2 text-xs font-mono font-bold text-cyan-400 transition-all"
+          style={{ transform: `translate3d(0, ${Math.min(18, pullDist * 0.2)}px, 0)` }}
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${pullDist >= 64 ? 'animate-spin' : ''}`} />
+          <span>
+            {pullDist >= 64
+              ? language === 'bg'
+                ? 'Пусни за LAN сканиране'
+                : 'Release to Scan LAN'
+              : language === 'bg'
+              ? 'Издърпай за сканиране'
+              : 'Pull down to Scan LAN'}
+          </span>
+        </div>
+      )}
       {/* Detached Floating Apple Liquid Glass Header & Airy Filter Toolbar */}
-      <div className="pt-0.5 pb-4 flex flex-col gap-3 relative z-30">
+      <div className="pt-0.5 pb-3.5 flex flex-col gap-2.5 relative z-30">
         {/* Network Disconnection Banner */}
         {isNetworkDisconnected && (
           <div className="glass-liquid-subtle w-full px-4 py-2.5 border border-amber-500/40 rounded-full flex items-center justify-between text-xs text-amber-200">
@@ -698,7 +749,7 @@ const FleetDashboardComponent: React.FC<FleetDashboardProps> = ({
         )}
 
         {/* 1. DETACHED FLOATING LIQUID GLASS HEADER CAPSULE */}
-        <header className="glass-liquid-elevated liquid-capsule-refract rounded-[24px] sm:rounded-[28px] px-3.5 sm:px-4 py-2.5 sm:py-3 flex items-center justify-between gap-2.5 sm:gap-3 flex-wrap">
+        <header className="glass-liquid-elevated liquid-capsule-refract liquid-card-radius px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2.5 flex-wrap">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 squircle-badge squircle-hero flex items-center justify-center shrink-0">
               <Monitor className="w-5 h-5" />

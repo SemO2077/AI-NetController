@@ -115,16 +115,55 @@ abstract final class Ed25519Verifier {
     );
   }
 
-  static _ExtPoint _scalarMult(_ExtPoint point, BigInt scalar) {
+  static _ExtPoint _neg(_ExtPoint p) {
+    return _ExtPoint(
+      p.x == BigInt.zero ? BigInt.zero : _p - p.x,
+      p.y,
+      p.z,
+      p.t == BigInt.zero ? BigInt.zero : _p - p.t,
+    );
+  }
+
+  static Uint8List _encodeLittleEndian32(BigInt v) {
+    final Uint8List out = Uint8List(32);
+    BigInt rem = v;
+    for (int i = 0; i < 32 && rem > BigInt.zero; i++) {
+      out[i] = (rem & BigInt.from(0xFF)).toInt();
+      rem >>= 8;
+    }
+    return out;
+  }
+
+  /// Evaluates `[s]B + [k]A` simultaneously using Shamir's trick.
+  static _ExtPoint _doubleScalarMult(
+    Uint8List sBytes,
+    _ExtPoint b,
+    Uint8List kBytes,
+    _ExtPoint a,
+  ) {
+    final _ExtPoint bPlusA = _add(b, a);
     _ExtPoint acc = _ExtPoint.identity;
-    _ExtPoint cur = point;
-    BigInt k = scalar;
-    while (k > BigInt.zero) {
-      if (k.isOdd) {
-        acc = _add(acc, cur);
+    bool hasValue = false;
+
+    for (int bit = 255; bit >= 0; bit--) {
+      final int byteIdx = bit >> 3;
+      final int bitShift = bit & 7;
+      final int mask =
+          (((sBytes[byteIdx] >> bitShift) & 1) << 1) |
+              ((kBytes[byteIdx] >> bitShift) & 1);
+      if (hasValue) {
+        acc = _double(acc);
+        if (mask == 1) {
+          acc = _add(acc, a);
+        } else if (mask == 2) {
+          acc = _add(acc, b);
+        } else if (mask == 3) {
+          acc = _add(acc, bPlusA);
+        }
+      } else if (mask != 0) {
+        hasValue = true;
+        acc = mask == 1 ? a : (mask == 2 ? b : bPlusA);
       }
-      cur = _double(cur);
-      k >>= 1;
     }
     return acc;
   }
@@ -162,12 +201,17 @@ abstract final class Ed25519Verifier {
     digestInput.setRange(64, digestInput.length, message);
     final List<int> digest = crypto_pkg.sha512.convert(digestInput).bytes;
     final BigInt k = _mod(_decodeLittleEndian(digest), _l);
+    final Uint8List kBytes = _encodeLittleEndian32(k);
 
-    final _ExtPoint sb = _scalarMult(_basePoint, s);
-    final _ExtPoint rPlusKa = _add(rPoint, _scalarMult(aPoint, k));
-    // Cofactor-cleared RFC 8032 check: [8][S]B == [8](R + [k]A)
-    final _ExtPoint lhs = _double(_double(_double(sb)));
-    final _ExtPoint rhs = _double(_double(_double(rPlusKa)));
+    // Cofactor-cleared RFC 8032 check: [8]([S]B - [k]A) == [8]R
+    final _ExtPoint diff = _doubleScalarMult(
+      sBytes,
+      _basePoint,
+      kBytes,
+      _neg(aPoint),
+    );
+    final _ExtPoint lhs = _double(_double(_double(diff)));
+    final _ExtPoint rhs = _double(_double(_double(rPoint)));
     return _pointsEqual(lhs, rhs);
   }
 

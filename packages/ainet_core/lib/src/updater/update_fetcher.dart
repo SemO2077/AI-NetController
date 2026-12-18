@@ -103,9 +103,11 @@ class DefaultHttpUpdateTransport implements UpdateTransport {
     } else if (resp.statusCode == HttpStatus.requestedRangeNotSatisfiable &&
         expectedTotalBytes != null &&
         existingBytes == expectedTotalBytes) {
+      await resp.stream.drain<void>().catchError((_) {});
       onProgress?.call(existingBytes, expectedTotalBytes);
       return;
     } else {
+      await resp.stream.drain<void>().catchError((_) {});
       throw HttpException(
         'HTTP ${resp.statusCode} while downloading update artifact',
         uri: uri,
@@ -153,6 +155,13 @@ class MultiMirrorReleaseFetcher {
     required this.transport,
     this.publicKeyB64 = kDefaultReleaseManifestEd25519PubkeyB64,
   });
+
+  /// Closes the underlying HTTP transport if owned by [DefaultHttpUpdateTransport].
+  void close() {
+    if (transport case final DefaultHttpUpdateTransport httpTransport) {
+      httpTransport.close();
+    }
+  }
 
   /// Fetches and Ed25519-verifies a manifest across [mirrors] in order.
   ///

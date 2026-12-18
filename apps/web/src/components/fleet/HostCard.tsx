@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Monitor,
   Laptop,
@@ -25,6 +26,7 @@ import {
   Link2,
   Info,
   WifiOff,
+  Activity,
 } from 'lucide-react';
 import { HostDevice } from '../../types';
 import { copyToClipboard } from '../../utils/clipboard';
@@ -32,6 +34,7 @@ import { buildHostWsUri } from '../../services/securityService';
 import { getLatencyConfig, FleetSortMode } from './FleetDashboard';
 import { useTranslation, Language } from '../../i18n/useTranslation';
 import { clampPercentage } from '../../utils/viewportScale';
+import { useUIStore } from '../../store/uiStore';
 
 export interface HostCardProps {
   host: HostDevice;
@@ -201,6 +204,15 @@ const HostCardComponent: React.FC<HostCardProps> = ({
   const [copiedUri, setCopiedUri] = useState(false);
   const [dispatchedAction, setDispatchedAction] = useState<string | null>(null);
   const [confirmRestart, setConfirmRestart] = useState(false);
+  const [cardContextMenu, setCardContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [swipeOffset, setSwipeOffset] = useState(0);
+  const touchSwipeRef = useRef<{
+    startX: number;
+    startY: number;
+    locked: 'h' | 'v' | null;
+  } | null>(null);
+  const enableCardGestures = useUIStore((s) => s.enableCardGestures);
+  const cardDoubleTapAction = useUIStore((s) => s.cardDoubleTapAction);
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const glintRafRef = useRef<number | null>(null);
 
@@ -402,12 +414,143 @@ const HostCardComponent: React.FC<HostCardProps> = ({
       ? Math.min(100, Math.max(4, Math.round(((45 - remainingWakeSeconds) / 45) * 100)))
       : 0;
 
+  useEffect(() => {
+    if (!cardContextMenu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCardContextMenu(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cardContextMenu]);
+
+  const handleCardDoubleAction = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.stopPropagation();
+    if (cardDoubleTapAction === 'expand') {
+      onToggleExpand(host.id);
+      return;
+    }
+    if (cardDoubleTapAction === 'terminal') {
+      onSelectForCommand?.(host.id);
+      return;
+    }
+    if (cardDoubleTapAction === 'ai') {
+      onAskAiHost?.(host);
+      return;
+    }
+    if (host.isOnline) {
+      onViewScreen(host);
+    } else {
+      onWakeClick(e, host);
+    }
+  };
+
   return (
-    <div className="contain-paint-layout">
+    <div className="contain-paint-layout relative">
+      {enableCardGestures && swipeOffset !== 0 && (
+        <div
+          aria-hidden="true"
+          className={`absolute inset-0 liquid-card-radius flex items-center px-5 pointer-events-none ${
+            swipeOffset > 0
+              ? host.isOnline
+                ? 'justify-start bg-sky-500/20 border border-sky-400/45 text-sky-300'
+                : 'justify-start bg-amber-500/20 border border-amber-400/45 text-amber-300'
+              : 'justify-end bg-violet-500/20 border border-violet-400/45 text-violet-300'
+          }`}
+        >
+          {swipeOffset > 0 ? (
+            <div className="flex items-center gap-2 text-xs font-bold">
+              {host.isOnline ? <ScanEye className="w-4 h-4" /> : <Power className="w-4 h-4" />}
+              <span>
+                {host.isOnline
+                  ? currentLang === 'bg'
+                    ? 'Екран'
+                    : 'Stream Screen'
+                  : currentLang === 'bg'
+                  ? 'Събуди'
+                  : 'Wake PC'}
+              </span>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 text-xs font-bold">
+              <span>{onTogglePin ? (isPinned ? t('host_unpin') : t('host_pin')) : 'Terminal'}</span>
+              {onTogglePin ? <Star className="w-4 h-4" /> : <TerminalSquare className="w-4 h-4" />}
+            </div>
+          )}
+        </div>
+      )}
       <div
+        data-swipe-card="true"
         onMouseMove={handleCardMouseMove}
+        onDoubleClick={handleCardDoubleAction}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onSelect(host.id);
+          const x = Math.min(window.innerWidth - 224, Math.max(12, e.clientX));
+          const y = Math.min(window.innerHeight - 280, Math.max(12, e.clientY));
+          setCardContextMenu({ x, y });
+        }}
+        onTouchStart={(e) => {
+          if (!enableCardGestures || e.touches.length !== 1) return;
+          if ((e.target as HTMLElement).closest('button')) return;
+          touchSwipeRef.current = {
+            startX: e.touches[0].clientX,
+            startY: e.touches[0].clientY,
+            locked: null,
+          };
+        }}
+        onTouchMove={(e) => {
+          const st = touchSwipeRef.current;
+          if (!st || e.touches.length !== 1) return;
+          const dx = e.touches[0].clientX - st.startX;
+          const dy = e.touches[0].clientY - st.startY;
+          if (!st.locked) {
+            if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+              st.locked = 'h';
+            } else if (Math.abs(dy) > 12) {
+              st.locked = 'v';
+              return;
+            } else {
+              return;
+            }
+          }
+          if (st.locked === 'h') {
+            setSwipeOffset(Math.max(-110, Math.min(110, dx)));
+          }
+        }}
+        onTouchEnd={(e) => {
+          const st = touchSwipeRef.current;
+          touchSwipeRef.current = null;
+          if (!st || st.locked !== 'h') {
+            setSwipeOffset(0);
+            return;
+          }
+          if (swipeOffset > 68) {
+            if (host.isOnline) {
+              onViewScreen(host);
+            } else {
+              onWakeClick(e as unknown as React.MouseEvent, host);
+            }
+          } else if (swipeOffset < -68) {
+            if (onTogglePin) {
+              onTogglePin(host.id);
+            } else {
+              onSelectForCommand?.(host.id);
+            }
+          }
+          setSwipeOffset(0);
+        }}
+        onTouchCancel={() => {
+          touchSwipeRef.current = null;
+          setSwipeOffset(0);
+        }}
+        style={
+          swipeOffset !== 0
+            ? { transform: `translate3d(${swipeOffset}px, 0, 0)`, transition: 'none' }
+            : undefined
+        }
         className={`
-          glass-liquid liquid-glint w-full max-w-full rounded-[26px] p-4 text-left select-none relative overflow-hidden
+          glass-liquid liquid-glint liquid-card-radius liquid-card-pad w-full max-w-full text-left select-none relative overflow-hidden
           ${isSelected ? 'iridescent-active-rim' : isPinned ? 'ring-1 ring-amber-400/35' : ''}
           ${isOffline ? 'opacity-95' : ''}
         `}
@@ -994,6 +1137,116 @@ const HostCardComponent: React.FC<HostCardProps> = ({
             </div>
         )}
       </div>
+
+      {cardContextMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div key="host-card-ctx-portal">
+            <div
+              className="fixed inset-0 z-[998]"
+              onClick={() => setCardContextMenu(null)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setCardContextMenu(null);
+              }}
+            />
+            <div
+              style={{ left: cardContextMenu.x, top: cardContextMenu.y, zIndex: 999 }}
+              className="fixed w-52 rounded-[22px] dropdown-menu-surface p-1.5 space-y-0.5 motion-popover-in"
+            >
+              <div className="px-2.5 py-1.5 text-[10px] font-mono font-bold uppercase tracking-wider ink-muted border-b border-current/10 truncate">
+                {host.name} ({host.ip})
+              </div>
+              {host.isOnline ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCardContextMenu(null);
+                    onViewScreen(host);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-xl text-xs font-semibold ink-primary hover:bg-cyan-500/15 flex items-center gap-2 cursor-pointer"
+                >
+                  <ScanEye className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{currentLang === 'bg' ? 'Отвори Екран' : 'Stream Screen'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    setCardContextMenu(null);
+                    onWakeClick(e, host);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-xl text-xs font-semibold ink-primary hover:bg-amber-500/15 flex items-center gap-2 cursor-pointer"
+                >
+                  <Power className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{currentLang === 'bg' ? 'Събуди (WoL)' : 'Wake PC (WoL)'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setCardContextMenu(null);
+                  onSelectForCommand?.(host.id);
+                }}
+                className="w-full px-2.5 py-2 rounded-xl text-xs font-semibold ink-primary hover:bg-cyan-500/15 flex items-center gap-2 cursor-pointer"
+              >
+                <TerminalSquare className="w-3.5 h-3.5 text-cyan-400" />
+                <span>{currentLang === 'bg' ? 'Отвори Терминал' : 'Open Terminal'}</span>
+              </button>
+              {onAskAiHost && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCardContextMenu(null);
+                    onAskAiHost(host);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-xl text-xs font-semibold ink-primary hover:bg-violet-500/15 flex items-center gap-2 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-violet-400" />
+                  <span>{currentLang === 'bg' ? 'Попитай AI' : 'Ask AI'}</span>
+                </button>
+              )}
+              {host.isOnline && onDiagnoseHost && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCardContextMenu(null);
+                    onDiagnoseHost(host);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-xl text-xs font-semibold ink-primary hover:bg-emerald-500/15 flex items-center gap-2 cursor-pointer"
+                >
+                  <Activity className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>{currentLang === 'bg' ? 'AI Диагностика' : 'Run AI Diagnose'}</span>
+                </button>
+              )}
+              {onTogglePin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCardContextMenu(null);
+                    onTogglePin(host.id);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-xl text-xs font-semibold ink-primary hover:bg-amber-500/15 flex items-center gap-2 cursor-pointer"
+                >
+                  <Star className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{isPinned ? t('host_unpin') : t('host_pin')}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setCardContextMenu(null);
+                  onOpenDetailsModal(host);
+                }}
+                className="w-full px-2.5 py-2 rounded-xl text-xs font-semibold ink-primary hover:bg-cyan-500/15 flex items-center gap-2 cursor-pointer"
+              >
+                <Info className="w-3.5 h-3.5 ink-secondary" />
+                <span>{currentLang === 'bg' ? 'Детайли' : 'Host Details'}</span>
+              </button>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

@@ -127,7 +127,7 @@ class ClientCongestionController {
   int ackedSeqHwm = 0;
   int unackedCount = 0;
   final Map<int, double> _sentTsBySeq = <int, double>{};
-  double lastFrameSentTs = 0.0;
+  double lastFrameSentTs = -10.0;
 
   int _baseQuality;
   int _baseFps;
@@ -139,10 +139,14 @@ class ClientCongestionController {
   int _congestionStreak = 0;
   int _healthyStreak = 0;
   int _dropStreak = 0;
-  double _lastStepTs = 0.0;
+  double _lastStepTs = -10.0;
   int totalDrops = 0;
 
-  static double _nowSec() => DateTime.now().microsecondsSinceEpoch / 1e6;
+  static final Stopwatch _monoClock = Stopwatch()..start();
+  static double _nowSec() => _monoClock.elapsedMicroseconds / 1e6;
+
+  static bool _isSeqNewer(int a, int b) =>
+      a != b && (((a - b) & 0x7FFFFFFF) < 0x40000000);
 
   void setRequestedTargets(int quality, int fps) {
     _baseQuality = quality.clamp(kMinStreamQuality, kMaxStreamQuality);
@@ -199,7 +203,9 @@ class ClientCongestionController {
     double? nowSec,
   }) {
     final double now = nowSec ?? _nowSec();
-    if (seq > lastSentSeq) lastSentSeq = seq;
+    if (_isSeqNewer(seq, lastSentSeq) || lastSentSeq == 0) {
+      lastSentSeq = seq;
+    }
     _sentTsBySeq[seq] = now;
     if (_sentTsBySeq.length > 32) {
       _sentTsBySeq.remove(_sentTsBySeq.keys.first);
@@ -228,12 +234,13 @@ class ClientCongestionController {
   bool onFrameAck(FrameAckV2 ack, {double? nowSec}) {
     final double now = nowSec ?? _nowSec();
     final int prevUnacked = unackedCount;
-    if (ack.ackSeq > ackedSeqHwm) {
+    if (_isSeqNewer(ack.ackSeq, ackedSeqHwm)) {
       ackedSeqHwm = ack.ackSeq;
-      final int outstandingNewer =
-          _sentTsBySeq.keys.where((int s) => s > ack.ackSeq).length;
+      final int outstandingNewer = _sentTsBySeq.keys
+          .where((int s) => _isSeqNewer(s, ack.ackSeq))
+          .length;
       final double? sentTs = _sentTsBySeq[ack.ackSeq];
-      _sentTsBySeq.removeWhere((int k, double _) => k <= ack.ackSeq);
+      _sentTsBySeq.removeWhere((int k, double _) => !_isSeqNewer(k, ack.ackSeq));
       if (sentTs != null) {
         final double rttMs = ((now - sentTs) * 1000.0).clamp(0.2, 5000.0);
         ewmaAckRttMs = 0.70 * ewmaAckRttMs + 0.30 * rttMs;

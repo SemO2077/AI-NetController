@@ -1,6 +1,7 @@
 /// Typed `dart:ffi` bindings for every export in `native/win/ainet_native/include/ainet_native.h` (ABI v1).
 library;
 
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:typed_data';
 
@@ -260,7 +261,7 @@ String readFixedUtf8Array(Array<Uint8> arr, int maxLen) {
     bytes[len++] = b;
   }
   if (len == 0) return '';
-  return String.fromCharCodes(bytes.sublist(0, len));
+  return utf8.decode(Uint8List.sublistView(bytes, 0, len), allowMalformed: true);
 }
 
 /// Complete typed wrapper around `ainet_native.dll` exports.

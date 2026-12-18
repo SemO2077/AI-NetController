@@ -56,7 +56,7 @@ void main() {
       final box = await Hive.openBox(kAppPrefsBoxName);
       final notifier = AppPreferencesNotifier(boxOverride: box);
 
-      await notifier.setThemeMode(AppThemeMode.dark);
+      await notifier.setThemeMode(AppThemeMode.amoled);
       await notifier.setAccent(nonDefaultAccent);
       await notifier.setGlassIntensity(GlassIntensity.minimal);
       await notifier.setReducedMotion(true);
@@ -72,7 +72,7 @@ void main() {
       final reopenedBox = await Hive.openBox(kAppPrefsBoxName);
       final restored = AppPreferencesNotifier(boxOverride: reopenedBox).state;
 
-      expect(restored.themeMode, equals(AppThemeMode.dark));
+      expect(restored.themeMode, equals(AppThemeMode.amoled));
       expect(restored.accent, equals(nonDefaultAccent));
       expect(restored.glassIntensity, equals(GlassIntensity.minimal));
       expect(restored.reducedMotion, isTrue);
@@ -114,11 +114,11 @@ void main() {
       await notifier.clearTerminalHistory();
       expect(notifier.state.terminalHistory, isEmpty);
 
-      await notifier.setThemeMode(AppThemeMode.dark);
+      await notifier.setThemeMode(AppThemeMode.daylight);
       await notifier.setAccent(CyberAccentPreset.values.last);
       await notifier.pushTerminalCommand('kept-before-reset');
       await notifier.resetDefaults();
-      expect(notifier.state.themeMode, equals(AppThemeMode.daylight));
+      expect(notifier.state.themeMode, equals(AppThemeMode.dark));
       expect(notifier.state.accent, equals(CyberAccentPreset.violet));
       expect(notifier.state.hasCompletedOnboarding, isTrue);
       expect(notifier.state.terminalHistory, isEmpty);
@@ -135,7 +135,7 @@ void main() {
       await reopenedBox.put('targetFps', 'invalid_fps');
       await reopenedBox.put('reducedMotion', 'not_a_bool');
       final recovered = AppPreferencesNotifier(boxOverride: reopenedBox).state;
-      expect(recovered.themeMode, equals(AppThemeMode.daylight));
+      expect(recovered.themeMode, equals(AppThemeMode.dark));
       expect(recovered.targetFps, equals(60));
       expect(recovered.reducedMotion, isFalse);
     });

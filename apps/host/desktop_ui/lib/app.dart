@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'controller/host_controller.dart';
 import 'models/models.dart';
@@ -10,6 +11,7 @@ import 'screens/settings_screen.dart';
 import 'screens/telemetry_screen.dart';
 import 'screens/updates_screen.dart';
 import 'theme/cyber_glass_theme.dart';
+import 'widgets/desktop_ambient_backdrop.dart';
 import 'widgets/glass_card.dart';
 import 'widgets/hitl_approval_dialog.dart';
 
@@ -167,65 +169,99 @@ class _HostShellScreenState extends State<HostShellScreen> {
       RepaintBoundary(child: SettingsScreen(controller: controller)),
     ];
 
-    return Scaffold(
-      body: DecoratedBox(
-        decoration: BoxDecoration(gradient: palette.backgroundGradient),
-        child: Row(
-          children: <Widget>[
-            ListenableBuilder(
-              listenable: controller,
-              builder: (context, _) => RepaintBoundary(
-                child: _NavRailPanel(
-                  selectedIndex: _selectedIndex,
-                  pendingHitlCount: controller.pendingApprovals.length,
-                  hasUpdateBadge:
-                      (controller.updateStatus?.updateAvailable ?? false) ||
-                          controller.showRollbackBanner,
-                  connected: controller.connected,
-                  onSelect: (index) => setState(() => _selectedIndex = index),
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.digit1, control: true): () =>
+            setState(() => _selectedIndex = 0),
+        const SingleActivator(LogicalKeyboardKey.digit2, control: true): () =>
+            setState(() => _selectedIndex = 1),
+        const SingleActivator(LogicalKeyboardKey.digit3, control: true): () =>
+            setState(() => _selectedIndex = 2),
+        const SingleActivator(LogicalKeyboardKey.digit4, control: true): () =>
+            setState(() => _selectedIndex = 3),
+        const SingleActivator(LogicalKeyboardKey.digit5, control: true): () =>
+            setState(() => _selectedIndex = 4),
+        const SingleActivator(LogicalKeyboardKey.keyR, control: true): () =>
+            unawaited(controller.refreshAll()),
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          body: Stack(
+            children: <Widget>[
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: DesktopAmbientBackdrop(
+                    palette: palette,
+                    mode: controller.backdropMode,
+                  ),
                 ),
               ),
-            ),
-            VerticalDivider(width: 1, thickness: 1, color: palette.dividerColor),
-            Expanded(
-              child: Column(
+              Row(
                 children: <Widget>[
                   ListenableBuilder(
                     listenable: controller,
                     builder: (context, _) => RepaintBoundary(
-                      child: _TopControlBar(
-                        controller: controller,
-                        screenTitle: const <String>[
-                          'Live Telemetry',
-                          'QR Pairing',
-                          'Security & HITL',
-                          'Updates',
-                          'Settings',
-                        ][_selectedIndex],
+                      child: _NavRailPanel(
+                        selectedIndex: _selectedIndex,
+                        pendingHitlCount: controller.pendingApprovals.length,
+                        hasUpdateBadge:
+                            (controller.updateStatus?.updateAvailable ??
+                                    false) ||
+                                controller.showRollbackBanner,
+                        connected: controller.connected,
+                        onSelect: (index) =>
+                            setState(() => _selectedIndex = index),
                       ),
                     ),
                   ),
-                  ListenableBuilder(
-                    listenable: controller,
-                    builder: (context, _) {
-                      final err = controller.connectionError;
-                      if (err == null) return const SizedBox.shrink();
-                      return _ConnectionErrorStrip(
-                        message: err,
-                        onRetry: () => unawaited(controller.refreshAll()),
-                      );
-                    },
+                  VerticalDivider(
+                    width: 1,
+                    thickness: 1,
+                    color: palette.dividerColor,
                   ),
                   Expanded(
-                    child: IndexedStack(
-                      index: _selectedIndex,
-                      children: screens,
+                    child: Column(
+                      children: <Widget>[
+                        ListenableBuilder(
+                          listenable: controller,
+                          builder: (context, _) => RepaintBoundary(
+                            child: _TopControlBar(
+                              controller: controller,
+                              screenTitle: const <String>[
+                                'Live Telemetry',
+                                'QR Pairing',
+                                'Security & HITL',
+                                'Updates',
+                                'Settings',
+                              ][_selectedIndex],
+                            ),
+                          ),
+                        ),
+                        ListenableBuilder(
+                          listenable: controller,
+                          builder: (context, _) {
+                            final err = controller.connectionError;
+                            if (err == null) return const SizedBox.shrink();
+                            return _ConnectionErrorStrip(
+                              message: err,
+                              onRetry: () => unawaited(controller.refreshAll()),
+                            );
+                          },
+                        ),
+                        Expanded(
+                          child: IndexedStack(
+                            index: _selectedIndex,
+                            children: screens,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -394,9 +430,17 @@ class _NavItem extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(10),
+              gradient: selected
+                  ? LinearGradient(
+                      colors: <Color>[
+                        palette.primary.withValues(alpha: 0.22),
+                        palette.secondary.withValues(alpha: 0.12),
+                      ],
+                    )
+                  : null,
               border: Border.all(
                 color: selected
-                    ? palette.primary.withValues(alpha: 0.45)
+                    ? palette.primary.withValues(alpha: 0.55)
                     : Colors.transparent,
               ),
             ),
@@ -484,9 +528,53 @@ class _TopControlBar extends StatelessWidget {
             color: palette.primary,
             icon: Icons.security,
           ),
-          const SizedBox(width: 10),
+          const SizedBox(width: 8),
+          Tooltip(
+            message: 'Cycle Polarity (${controller.themeMode.shortLabel})',
+            child: IconButton(
+              key: const Key('topbar_theme_cycle'),
+              onPressed: controller.cycleThemeMode,
+              icon: Icon(
+                controller.themeMode == AppThemeMode.daylight
+                    ? Icons.wb_sunny_rounded
+                    : (controller.themeMode == AppThemeMode.amoled
+                        ? Icons.contrast_rounded
+                        : Icons.nightlight_round),
+                size: 19,
+                color: controller.themeMode == AppThemeMode.daylight
+                    ? const Color(0xFFF59E0B)
+                    : palette.primary,
+              ),
+            ),
+          ),
+          PopupMenuButton<CyberAccentPreset>(
+            key: const Key('topbar_accent_switcher'),
+            tooltip: 'Quick Accent Palette',
+            onSelected: controller.setAccentPreset,
+            icon: Icon(Icons.palette_rounded, size: 19, color: palette.primary),
+            itemBuilder: (_) => <PopupMenuEntry<CyberAccentPreset>>[
+              for (final preset in CyberAccentPreset.values)
+                PopupMenuItem<CyberAccentPreset>(
+                  value: preset,
+                  child: Row(
+                    children: <Widget>[
+                      Container(
+                        width: 12,
+                        height: 12,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: preset.resolvedPrimary(controller.themeMode),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(preset.label),
+                    ],
+                  ),
+                ),
+            ],
+          ),
           IconButton(
-            tooltip: 'Refresh from daemon API',
+            tooltip: 'Refresh from daemon API (Ctrl+R)',
             onPressed: () => unawaited(controller.refreshAll()),
             icon: Icon(Icons.refresh, size: 19, color: palette.textSecondary),
           ),

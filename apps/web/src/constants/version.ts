@@ -1,8 +1,8 @@
 // GENERATED FILE - DO NOT EDIT MANUALLY. Run `dart run packages/ainet_cli/bin/ainet.dart sync-version`.
-export const APP_VERSION = '0.130.0';
+export const APP_VERSION = '0.140.0';
 export const APP_VERSION_TAG = `v${APP_VERSION}`;
-export const APP_VERSION_LABEL = 'Beta 0.130.00';
-export const APP_VERSION_BETA_SHORT = '0.130.00-beta';
+export const APP_VERSION_LABEL = 'Beta 0.140.00';
+export const APP_VERSION_BETA_SHORT = '0.140.00-beta';
 export const PROTOCOL_VERSION = 3;
 export const MIN_COMPATIBLE_CLIENT = '0.120.0';
 export const MIN_COMPATIBLE_AGENT = '0.120.0';

@@ -37,6 +37,8 @@ import 'ui/responsive_device_card.dart';
 import 'ui/settings_command_deck.dart';
 import 'ui/terminal/terminal_console_tab.dart';
 import 'ui/viewport_stream_widget.dart';
+import 'ui/widgets/liquid_glass_surface.dart';
+import 'ui/widgets/quick_style_studio_sheet.dart';
 
 export 'state/fleet_state.dart';
 export 'ui/fullscreen_stream_page.dart';
@@ -2388,9 +2390,19 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       ),
     ];
 
-    final isDaylight = ref.watch(
-      appPreferencesProvider.select((p) => p.themeMode == AppThemeMode.daylight),
+    final appearancePrefs = ref.watch(
+      appPreferencesProvider.select(
+        (p) => (
+          themeMode: p.themeMode,
+          ambientMode: p.ambientMode,
+          backdropSpeed: p.backdropSpeed,
+          backdropIntensity: p.backdropIntensity,
+          reducedMotion: p.reducedMotion,
+          enableSwipeNav: p.enableSwipeNav,
+        ),
+      ),
     );
+    final activeThemeMode = appearancePrefs.themeMode;
 
     return AdaptiveScaffold(
       title: 'AI NetController',
@@ -2402,40 +2414,56 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
         }
         setState(() => _currentTabIndex = idx);
       },
+      ambientMode: appearancePrefs.ambientMode,
+      backdropSpeed: appearancePrefs.backdropSpeed,
+      backdropIntensity: appearancePrefs.backdropIntensity,
+      reducedMotion: appearancePrefs.reducedMotion,
+      enableSwipeNav: appearancePrefs.enableSwipeNav,
+      onPillLongPress: () => QuickStyleStudioSheet.show(
+        context,
+        onOpenFullStudio: () {
+          unawaited(_ensureHistoryBoxReady());
+          setState(() => _currentTabIndex = 3);
+        },
+      ),
       actions: [
         IconButton(
-          tooltip: isDaylight
-              ? 'Switch to Vibrant Dark Glass'
-              : 'Switch to Bright Daylight Glass',
+          key: const ValueKey('topbar-style-studio-btn'),
+          tooltip: 'Quick Style Studio',
+          icon: Icon(Icons.palette_rounded, color: primary, size: 21),
+          onPressed: () {
+            _hapticTap();
+            unawaited(
+              QuickStyleStudioSheet.show(
+                context,
+                onOpenFullStudio: () {
+                  unawaited(_ensureHistoryBoxReady());
+                  setState(() => _currentTabIndex = 3);
+                },
+              ),
+            );
+          },
+        ),
+        IconButton(
+          key: const ValueKey('topbar-polarity-cycle-btn'),
+          tooltip: 'Theme: ${activeThemeMode.label} (Tap to cycle)',
           icon: Icon(
-            isDaylight ? Icons.wb_sunny_rounded : Icons.nightlight_round,
-            color: isDaylight ? const Color(0xFFF59E0B) : primary,
+            activeThemeMode == AppThemeMode.daylight
+                ? Icons.wb_sunny_rounded
+                : (activeThemeMode == AppThemeMode.amoled
+                    ? Icons.contrast_rounded
+                    : Icons.nightlight_round),
+            color: activeThemeMode == AppThemeMode.daylight
+                ? const Color(0xFFF59E0B)
+                : primary,
             size: 21,
           ),
           onPressed: () {
             _hapticTap();
-            ref.read(appPreferencesProvider.notifier).toggleThemeMode();
+            unawaited(
+              ref.read(appPreferencesProvider.notifier).cycleThemeMode(),
+            );
           },
-        ),
-        IconButton(
-          tooltip: 'Scan for PC',
-          icon: _isScanning
-              ? SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: primary,
-                  ),
-                )
-              : Icon(Icons.radar_rounded, color: primary, size: 22),
-          onPressed: _isScanning ? null : _scanForPcs,
-        ),
-        IconButton(
-          tooltip: 'Add Workstation',
-          icon: Icon(Icons.add_circle_outline_rounded,
-              color: primary, size: 20),
-          onPressed: () => _showHostEditorDialog(),
         ),
         IconButton(
           tooltip: 'Quick Setup Guide',
@@ -2536,9 +2564,15 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
   Widget _buildBodyForIndex({required ScreenTier tier}) {
     switch (_currentTabIndex) {
       case 0:
-        return tier == ScreenTier.medium
+        final fleetView = tier == ScreenTier.medium
             ? _buildMediumGridFleet()
             : _buildCompactListFleet();
+        return Stack(
+          children: [
+            fleetView,
+            _buildFleetThumbActionCapsule(),
+          ],
+        );
       case 1:
         return Consumer(
           builder: (context, tabRef, _) {
@@ -3499,7 +3533,139 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       onOpenDiagnostics: () => _openHostDiagnostics(host),
       onLongPress: () => _showHostActionsSheet(host),
       onMoreActions: () => _showHostActionsSheet(host),
+      enableCardGestures:
+          ref.read(appPreferencesProvider).enableCardGestures,
+      onSwipeRightAction: () {
+        if (host.isOnline) {
+          _openStreamScreen(host);
+        } else {
+          _sendWakeOnLan(
+            host.mac,
+            targetIp: host.ip,
+            hostName: host.name,
+          );
+        }
+      },
+      onSwipeLeftAction: () => _togglePinHost(host),
+      onDoubleTapCard: () {
+        final action = ref.read(appPreferencesProvider).cardDoubleTapAction;
+        switch (action) {
+          case CardDoubleTapAction.stream:
+            ref.read(selectedHostIdProvider.notifier).state = host.id;
+            if (host.isOnline) {
+              _openStreamScreen(host);
+            } else {
+              _sendWakeOnLan(
+                host.mac,
+                targetIp: host.ip,
+                hostName: host.name,
+              );
+            }
+            break;
+          case CardDoubleTapAction.terminal:
+            _hapticTap();
+            ref.read(selectedHostIdProvider.notifier).state = host.id;
+            setState(() => _currentTabIndex = 1);
+            break;
+          case CardDoubleTapAction.expand:
+            _hapticTap();
+            setState(() {
+              _expandedHostId = _expandedHostId == host.id ? null : host.id;
+            });
+            break;
+          case CardDoubleTapAction.none:
+            break;
+        }
+      },
     );
+  }
+
+  Widget _buildFleetThumbActionCapsule() {
+    final palette = context.palette;
+    final handedness = ref.watch(
+      appPreferencesProvider.select((p) => p.handedness),
+    );
+    final sleepingCount = ref.watch(
+      fleetProvider.select(
+        (hosts) => hosts
+            .where(
+              (h) =>
+                  !h.isOnline &&
+                  h.mac.trim().isNotEmpty &&
+                  h.mac.trim() != '00:00:00:00:00:00',
+            )
+            .length,
+      ),
+    );
+
+    final Alignment align = switch (handedness) {
+      UiHandedness.left => Alignment.bottomLeft,
+      UiHandedness.center => Alignment.bottomCenter,
+      UiHandedness.right => Alignment.bottomRight,
+    };
+
+    return Positioned(
+      bottom: 10,
+      left: 16,
+      right: 16,
+      child: Align(
+        alignment: align,
+        child: LiquidGlassSurface(
+              borderRadius: 999,
+              isSelected: true,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _ThumbCapsuleActionButton(
+                      key: const ValueKey('fleet-thumb-scan-btn'),
+                      icon: _isScanning
+                          ? Icons.hourglass_top_rounded
+                          : Icons.radar_rounded,
+                      label: _isScanning ? 'Scanning' : 'Scan LAN',
+                      color: palette.primary,
+                      onTap: _isScanning ? null : _scanForPcs,
+                    ),
+                    const SizedBox(width: 4),
+                    _ThumbCapsuleActionButton(
+                      key: const ValueKey('fleet-thumb-add-btn'),
+                      icon: Icons.add_circle_outline_rounded,
+                      label: 'Add PC',
+                      color: palette.secondary,
+                      onTap: () => _showHostEditorDialog(),
+                    ),
+                    if (sleepingCount > 0) ...[
+                      const SizedBox(width: 4),
+                      _ThumbCapsuleActionButton(
+                        key: const ValueKey('fleet-thumb-wake-all-btn'),
+                        icon: Icons.bolt_rounded,
+                        label: 'Wake ($sleepingCount)',
+                        color: palette.warning,
+                        onTap: () {
+                          _hapticTap();
+                          final hosts = ref.read(fleetProvider);
+                          for (final h in hosts) {
+                            if (!h.isOnline &&
+                                h.mac.trim().isNotEmpty &&
+                                h.mac.trim() != '00:00:00:00:00:00') {
+                              _sendWakeOnLan(
+                                h.mac,
+                                targetIp: h.ip,
+                                hostName: h.name,
+                              );
+                            }
+                          }
+                        },
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
   }
 
   Widget _buildGranularHostCard(
@@ -3559,7 +3725,10 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
     final int tailCount = (hosts.isEmpty || filtered.isEmpty) ? 1 : filtered.length;
 
     return RefreshIndicator(
-      onRefresh: hosts.isEmpty ? _scanForPcs : _pingAllHosts,
+      onRefresh: () async {
+        unawaited(_pingAllHosts());
+        await _scanForPcs();
+      },
       child: NotificationListener<ScrollNotification>(
         onNotification: _handleFleetScrollNotification,
         child: ListView.builder(
@@ -3614,7 +3783,10 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
     final pad = FluidSize.pagePadding(context);
 
     return RefreshIndicator(
-      onRefresh: hosts.isEmpty ? _scanForPcs : _pingAllHosts,
+      onRefresh: () async {
+        unawaited(_pingAllHosts());
+        await _scanForPcs();
+      },
       child: LayoutBuilder(
         builder: (context, constraints) {
           final isTwoCol = constraints.maxWidth >= 460;
@@ -4168,6 +4340,52 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _ThumbCapsuleActionButton extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final Color color;
+  final VoidCallback? onTap;
+
+  const _ThumbCapsuleActionButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.color,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CyberPalette.of(context);
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(999),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: color.withValues(alpha: palette.isDaylight ? 0.14 : 0.18),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 15, color: color),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                color: palette.textPrimary,
+                fontWeight: FontWeight.w800,
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

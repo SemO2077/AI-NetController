@@ -34,6 +34,12 @@ import {
   Zap,
   LayoutGrid,
   X,
+  Dices,
+  Contrast,
+  Copy,
+  Download,
+  Hand,
+  Gauge,
 } from 'lucide-react';
 import { HostDevice, WolPacketPayload, WolPacketTriggerSource, WolSchedule } from '../../types';
 import { WolEnergyCalculator } from '../wol/WolEnergyCalculator';
@@ -50,7 +56,16 @@ import {
   FontFamilyPreset,
   GlassIntensityPreset,
   AmbientModePreset,
+  RimStylePreset,
+  CornerStylePreset,
+  CardDensityPreset,
+  BackdropSpeedPreset,
+  BackdropIntensityPreset,
+  HandednessPreset,
+  CardDoubleTapAction,
+  ATMOSPHERE_THEMES,
 } from '../../store/uiStore';
+import { copyToClipboard } from '../../utils/clipboard';
 import { useFleetStore } from '../../store/fleetStore';
 import { useWorkerStore } from '../../store/workerStore';
 import { APP_VERSION_TAG } from '../../constants/version';
@@ -179,9 +194,50 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
   const setGlassIntensity = useUIStore((s) => s.setGlassIntensity);
   const ambientMode = useUIStore((s) => s.ambientMode);
   const setAmbientMode = useUIStore((s) => s.setAmbientMode);
+  const rimStyle = useUIStore((s) => s.rimStyle);
+  const setRimStyle = useUIStore((s) => s.setRimStyle);
+  const cornerStyle = useUIStore((s) => s.cornerStyle);
+  const setCornerStyle = useUIStore((s) => s.setCornerStyle);
+  const cardDensity = useUIStore((s) => s.cardDensity);
+  const setCardDensity = useUIStore((s) => s.setCardDensity);
+  const backdropSpeed = useUIStore((s) => s.backdropSpeed);
+  const setBackdropSpeed = useUIStore((s) => s.setBackdropSpeed);
+  const backdropIntensity = useUIStore((s) => s.backdropIntensity);
+  const setBackdropIntensity = useUIStore((s) => s.setBackdropIntensity);
+  const glassBlurScale = useUIStore((s) => s.glassBlurScale);
+  const setGlassBlurScale = useUIStore((s) => s.setGlassBlurScale);
+  const customPrimaryHex = useUIStore((s) => s.customPrimaryHex);
+  const customSecondaryHex = useUIStore((s) => s.customSecondaryHex);
+  const setCustomAccentColors = useUIStore((s) => s.setCustomAccentColors);
+  const handedness = useUIStore((s) => s.handedness);
+  const setHandedness = useUIStore((s) => s.setHandedness);
+  const enableSwipeNav = useUIStore((s) => s.enableSwipeNav);
+  const setEnableSwipeNav = useUIStore((s) => s.setEnableSwipeNav);
+  const enableCardGestures = useUIStore((s) => s.enableCardGestures);
+  const setEnableCardGestures = useUIStore((s) => s.setEnableCardGestures);
+  const cardDoubleTapAction = useUIStore((s) => s.cardDoubleTapAction);
+  const setCardDoubleTapAction = useUIStore((s) => s.setCardDoubleTapAction);
+  const reducedMotionOverride = useUIStore((s) => s.reducedMotionOverride);
+  const setReducedMotionOverride = useUIStore((s) => s.setReducedMotionOverride);
+  const activeAtmosphereId = useUIStore((s) => s.activeAtmosphereId);
+  const applyAtmosphereTheme = useUIStore((s) => s.applyAtmosphereTheme);
+  const randomizeAppearance = useUIStore((s) => s.randomizeAppearance);
+  const exportThemeCode = useUIStore((s) => s.exportThemeCode);
+  const importThemeCode = useUIStore((s) => s.importThemeCode);
+  const requestedSettingsTab = useUIStore((s) => s.requestedSettingsTab);
+  const clearRequestedSettingsTab = useUIStore((s) => s.clearRequestedSettingsTab);
+  const [themeCodeInput, setThemeCodeInput] = useState('');
+  const [themeCodeNotice, setThemeCodeNotice] = useState<string | null>(null);
   const isCustomizationOpen = useUIStore((s) => s.isCustomizationOpen);
   const toggleCustomizationOpen = useUIStore((s) => s.toggleCustomizationOpen);
   const resetAppearance = useUIStore((s) => s.resetAppearance);
+
+  React.useEffect(() => {
+    if (requestedSettingsTab) {
+      setActiveSettingsTab(requestedSettingsTab);
+      clearRequestedSettingsTab();
+    }
+  }, [requestedSettingsTab, clearRequestedSettingsTab]);
   const isAutoDiscovery = useUIStore((s) => s.isAutoDiscovery);
   const setAutoDiscovery = useUIStore((s) => s.setAutoDiscovery);
   const isHitlEnabled = useUIStore((s) => s.isHitlEnabled);
@@ -806,11 +862,148 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
       )}
 
       {/* =====================================================================
-          TAB: APPEARANCE — APPLE LIQUID GLASS STUDIO
+          TAB: BOLD CYBER-GLASS APPEARANCE & GESTURE STUDIO
          ===================================================================== */}
       {activeSettingsTab === 'appearance' && (
-      <div className="space-y-2 relative z-20">
-        <div className="glass-liquid w-full rounded-[28px] overflow-hidden">
+      <div className="space-y-4 relative z-20">
+        {/* Live Interactive Liquid Glass Preview Stage */}
+        <div className="glass-liquid-elevated liquid-card-radius p-4 sm:p-5 relative overflow-hidden">
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 opacity-45 pointer-events-none"
+            style={{
+              background:
+                'radial-gradient(circle at 18% 20%, var(--aurora-orb-1) 0%, transparent 55%), radial-gradient(circle at 82% 80%, var(--aurora-orb-2) 0%, transparent 55%)',
+            }}
+          />
+          <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-2 min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[11px] font-mono uppercase tracking-wider text-cyan-400 font-bold">
+                  {isBg ? 'Жив Оптичен Преглед' : 'Live Optical Preview Stage'}
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/35 text-[10px] font-mono font-bold text-cyan-400 uppercase">
+                  {themeMode === 'amoled'
+                    ? 'Obsidian OLED'
+                    : themeMode === 'light'
+                    ? isBg
+                      ? 'Светъл Daylight'
+                      : 'Bright Daylight'
+                    : isBg
+                    ? 'Тъмен Cyber-Glass'
+                    : 'Vibrant Dark'}
+                </span>
+                <span className="px-2 py-0.5 rounded-full liquid-control-pill text-[10px] font-mono font-semibold ink-secondary uppercase">
+                  {glassIntensity} · {rimStyle} · {ambientMode}
+                </span>
+              </div>
+              <h2 className="font-display text-base sm:text-lg font-extrabold ink-primary tracking-tight">
+                {isBg ? 'Болдиран Кибер-Стъкло Облик & Жестове' : 'Bold Cyber-Glass Studio & Ergonomics'}
+              </h2>
+              <p className="text-xs ink-muted max-w-xl">
+                {isBg
+                  ? 'Персонализирайте всяко оптично стъкло, 8 живи фона, хроматични ръбове, ъгли, плътност и жестове в реално време.'
+                  : 'Customize optical Fresnel materials, 8 live GPU backdrops, chromatic rims, geometry, density, and touch/pointer gestures in real time.'}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => randomizeAppearance()}
+                  className="motion-btn h-9 px-3.5 rounded-full liquid-hero-btn text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Dices className="w-3.5 h-3.5" />
+                  <span>{isBg ? 'Изненадай ме' : 'Surprise Me'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const code = exportThemeCode();
+                    await copyToClipboard(code);
+                    setThemeCodeInput(code);
+                    setThemeCodeNotice(isBg ? 'Кодът на темата е копиран!' : 'Theme code copied!');
+                    window.setTimeout(() => setThemeCodeNotice(null), 2400);
+                  }}
+                  className="motion-btn h-9 px-3.5 rounded-full liquid-control-pill text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>{isBg ? 'Копирай код' : 'Share Theme Code'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => resetAppearance()}
+                  className="motion-btn h-9 px-3.5 rounded-full liquid-control-pill text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>{isBg ? 'Нулирай' : 'Reset'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Mini Interactive Workstation Preview Card */}
+            <div className="glass-liquid liquid-card-radius p-3.5 w-full lg:w-72 shrink-0 iridescent-active-rim space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-8 h-8 squircle-badge squircle-hero flex items-center justify-center shrink-0">
+                    <Monitor className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-display font-extrabold ink-primary truncate">WORKSTATION-01</div>
+                    <div className="text-[10px] font-mono text-emerald-400 font-bold">ONLINE · 4ms</div>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-full liquid-hero-btn text-[10px] font-bold shrink-0">
+                  {isBg ? 'Екран' : 'Stream'}
+                </span>
+              </div>
+              <div className="space-y-1">
+                <div className="flex justify-between text-[10px] font-mono ink-secondary">
+                  <span>CPU / GPU</span>
+                  <span>38%</span>
+                </div>
+                <div className="h-1.5 rounded-full telemetry-track overflow-hidden">
+                  <div
+                    className="h-full w-[38%] rounded-full"
+                    style={{ background: 'var(--theme-hero-gradient)' }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Theme Code Import / Notice Bar */}
+          <div className="relative z-10 mt-3 pt-3 border-t border-white/[0.08] flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <input
+              type="text"
+              value={themeCodeInput}
+              onChange={(e) => setThemeCodeInput(e.target.value)}
+              placeholder={isBg ? 'Поставете AINET1:... код за импорт' : 'Paste AINET1:... theme code to import'}
+              className="flex-1 h-9 px-3.5 rounded-full glass-liquid-subtle text-xs font-mono ink-primary focus:outline-none focus:border-cyan-400/60"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                const res = importThemeCode(themeCodeInput);
+                setThemeCodeNotice(
+                  res.ok
+                    ? isBg
+                      ? 'Темата е импортирана!'
+                      : 'Theme imported!'
+                    : res.error || 'Invalid theme code'
+                );
+                window.setTimeout(() => setThemeCodeNotice(null), 2600);
+              }}
+              className="h-9 px-4 rounded-full liquid-control-pill text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Download className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{isBg ? 'Приложи код' : 'Apply Code'}</span>
+            </button>
+            {themeCodeNotice && (
+              <span className="text-[11px] font-mono font-bold text-cyan-400 px-1">{themeCodeNotice}</span>
+            )}
+          </div>
+        </div>
+
+        <div className="glass-liquid liquid-card-radius w-full overflow-hidden">
           <div className="p-4 sm:px-5 flex items-center justify-between gap-3 flex-wrap">
             <button
               type="button"
@@ -821,446 +1014,609 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                 <Sparkles className="w-5 h-5 icon-sparkle-live" />
               </div>
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-display text-sm font-extrabold ink-primary tracking-tight">
-                    {language === 'bg'
-                      ? 'Apple Liquid Glass Студио'
-                      : 'Apple Liquid Glass Studio'}
-                  </span>
-                  <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/14 border border-cyan-400/35 text-[10px] font-mono font-bold text-cyan-400 uppercase">
-                    {themeMode === 'light'
-                      ? language === 'bg'
-                        ? 'Светъл Daylight'
-                        : 'Bright Daylight'
-                      : language === 'bg'
-                      ? 'Тъмен Prism'
-                      : 'Vibrant Dark'}
-                  </span>
-                  <span className="px-2.5 py-0.5 rounded-full liquid-control-pill text-[10px] font-mono font-semibold ink-secondary uppercase">
-                    {glassIntensity === 'clear'
-                      ? language === 'bg'
-                        ? 'Кристал'
-                        : 'Crystal'
-                      : glassIntensity === 'frosted'
-                      ? language === 'bg'
-                        ? 'Мат'
-                        : 'Frosted'
-                      : language === 'bg'
-                      ? 'Течно Стъкло'
-                      : 'Liquid Glass'}
-                  </span>
-                </div>
+                <span className="font-display text-sm font-extrabold ink-primary tracking-tight">
+                  {isBg ? 'Всички Опции за Персонализация' : 'Full Customization Controls'}
+                </span>
                 <p className="text-fluid-meta ink-muted truncate mt-0.5">
-                  {language === 'bg'
-                    ? 'Светъл/Тъмен режим, водещ акцент, оптично стъкло, аврора фон и шрифт'
-                    : 'Daylight/Dark polarity, hero accent, optical glass finish, moving aurora & typography'}
+                  {isBg
+                    ? 'Атмосфери, полярност, 10 акцента + потребителски цвят, оптично стъкло, 8 фона и жестове'
+                    : 'Atmospheres, polarity, 10 accents + custom picker, optical finish, 8 animated backdrops & gestures'}
                 </p>
               </div>
             </button>
 
-            <div className="flex items-center gap-2 shrink-0 ml-auto">
-              {isCustomizationOpen && (
-                <button
-                  type="button"
-                  onClick={resetAppearance}
-                  className="motion-btn-sm h-8.5 px-3 rounded-full liquid-control-pill text-[11px] font-mono font-semibold flex items-center gap-1.5 cursor-pointer"
-                  title={
-                    language === 'bg'
-                      ? 'Възстанови стандартния Daylight + Iridescent Violet облик'
-                      : 'Reset to Daylight + Iridescent Violet defaults'
-                  }
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>{language === 'bg' ? 'Нулирай' : 'Reset'}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={toggleCustomizationOpen}
-                className="motion-btn-sm h-8.5 px-3.5 rounded-full liquid-hero-btn text-[11px] font-mono font-bold flex items-center gap-1.5 cursor-pointer"
-              >
-                {isCustomizationOpen ? (
-                  <>
-                    <EyeOff className="w-3.5 h-3.5" />
-                    <span>{language === 'bg' ? 'Скрий' : 'Hide'}</span>
-                  </>
-                ) : (
-                  <>
-                    <Eye className="w-3.5 h-3.5" />
-                    <span>{language === 'bg' ? 'Отвори' : 'Open'}</span>
-                  </>
-                )}
-                <ChevronDown
-                  className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                    isCustomizationOpen ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={toggleCustomizationOpen}
+              className="motion-btn-sm h-8.5 px-3.5 rounded-full liquid-hero-btn text-[11px] font-mono font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              {isCustomizationOpen ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              <span>{isCustomizationOpen ? (isBg ? 'Скрий' : 'Hide') : (isBg ? 'Отвори' : 'Open')}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                  isCustomizationOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
           </div>
 
           {isCustomizationOpen && (
             <div className="motion-fade-in border-t border-white/[0.08] divide-y divide-white/[0.08] overflow-hidden">
-                {/* 0. Theme Polarity: Bright Daylight Glass vs Vibrant Dark */}
-                <div className="p-4 sm:px-5 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
-                      {themeMode === 'light' ? (
-                        <Sun className="w-4 h-4 text-amber-500" />
-                      ) : (
-                        <Moon className="w-4 h-4 text-violet-400" />
-                      )}
-                      <span>
-                        {language === 'bg'
-                          ? '1. Тема и Осветеност (Daylight / Vibrant Dark)'
-                          : '1. Theme Polarity (Daylight Glass vs. Vibrant Dark)'}
-                      </span>
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {(
-                      [
-                        {
-                          id: 'light' as ThemeMode,
-                          label: language === 'bg' ? 'Светло Течно Стъкло (Daylight)' : 'Bright Daylight Glass',
-                          desc:
-                            language === 'bg'
-                              ? 'Слънчева iOS 26 пастелна призма и кристален терминал'
-                              : 'Sunlit iOS 26 pastel-prism canvas & bright frosted terminal',
-                          icon: Sun,
-                          previewClass:
-                            'from-[#f5f3ff] via-[#e0f2fe] to-[#fce7f3] text-amber-500 border-white/90',
-                        },
-                        {
-                          id: 'dark' as ThemeMode,
-                          label: language === 'bg' ? 'Тъмен Неон (Vibrant Dark)' : 'Vibrant Dark Glass',
-                          desc:
-                            language === 'bg'
-                              ? 'Дълбок индиго здрач с ярки светещи аврора акценти'
-                              : 'Luminous twilight indigo mesh with glowing jewel refraction',
-                          icon: Moon,
-                          previewClass:
-                            'from-[#0f102e] via-[#1f1247] to-[#2e1042] text-violet-300 border-violet-400/40',
-                        },
-                      ] as const
-                    ).map((mode) => {
-                      const active = themeMode === mode.id;
-                      const ModeIcon = mode.icon;
-                      return (
-                        <button
-                          key={mode.id}
-                          type="button"
-                          onClick={() => setThemeMode(mode.id)}
-                          className={`motion-btn-sm p-3 rounded-2xl border flex items-center gap-3 text-left transition cursor-pointer ${
-                            active
-                              ? 'glass-liquid-elevated iridescent-active-rim'
-                              : 'glass-liquid-subtle hover:border-cyan-400/40'
-                          }`}
-                        >
-                          <div
-                            className={`w-11 h-11 rounded-2xl bg-gradient-to-br ${mode.previewClass} border flex items-center justify-center shrink-0 shadow-md`}
-                          >
-                            <ModeIcon className="w-5 h-5" />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="text-xs sm:text-sm font-display font-bold ink-primary flex items-center justify-between gap-2">
-                              <span className="truncate">{mode.label}</span>
-                              {active && (
-                                <span className="w-5 h-5 rounded-full liquid-hero-btn flex items-center justify-center shrink-0">
-                                  <Check className="w-3 h-3 stroke-[3]" />
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[11px] ink-muted truncate mt-0.5">{mode.desc}</p>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* 2. Hero Accent Color Palette Picker (Iridescent Violet Default) */}
-                <div className="p-4 sm:px-5 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
-                      <Palette className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>
-                        {language === 'bg'
-                          ? '2. Водещ Цветов Акцент (Hero Accent)'
-                          : '2. Unified Hero Accent Palette'}
-                      </span>
-                    </span>
-                    <span className="text-[11px] font-mono text-cyan-400 font-bold uppercase">
-                      {accentColor}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-                    {(
-                      [
-                        {
-                          id: 'violet' as AccentColorPreset,
-                          label: language === 'bg' ? 'Иридесцентно Виолетово' : 'Iridescent Violet',
-                          desc: language === 'bg' ? 'По подразбиране' : 'VisionOS Default',
-                          swatch: 'from-[#7c3aed] via-[#a855f7] to-[#ec4899]',
-                        },
-                        {
-                          id: 'cobalt' as AccentColorPreset,
-                          label: language === 'bg' ? 'Електриково Синьо' : 'Electric Azure',
-                          desc: language === 'bg' ? 'Apple сапфир' : 'Apple Sky & Cobalt',
-                          swatch: 'from-[#2563eb] via-[#0ea5e9] to-[#6366f1]',
-                        },
-                        {
-                          id: 'cyan' as AccentColorPreset,
-                          label: language === 'bg' ? 'Аква Циан' : 'Aqua Cyan',
-                          desc: language === 'bg' ? 'Кристално аква' : 'Ocean Aqua & Indigo',
-                          swatch: 'from-[#06b6d4] via-[#22d3ee] to-[#6366f1]',
-                        },
-                        {
-                          id: 'emerald' as AccentColorPreset,
-                          label: language === 'bg' ? 'Био Мента' : 'Bio Mint',
-                          desc: language === 'bg' ? 'Изумрудена мента' : 'Vibrant Emerald',
-                          swatch: 'from-[#059669] via-[#10b981] to-[#2dd4bf]',
-                        },
-                        {
-                          id: 'rose' as AccentColorPreset,
-                          label: language === 'bg' ? 'Коралова Роза' : 'Coral Rose',
-                          desc: language === 'bg' ? 'Залез и корал' : 'Poppy Rose & Coral',
-                          swatch: 'from-[#e11d48] via-[#f43f5e] to-[#fb923c]',
-                        },
-                        {
-                          id: 'amber' as AccentColorPreset,
-                          label: language === 'bg' ? 'Соларно Злато' : 'Solar Amber',
-                          desc: language === 'bg' ? 'Топъл кехлибар' : 'Sunlit Gold & Flame',
-                          swatch: 'from-[#d97706] via-[#f59e0b] to-[#f97316]',
-                        },
-                      ] as const
-                    ).map((item) => {
-                      const isSelected = accentColor === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => setAccentColor(item.id)}
-                          className={`motion-btn-sm p-2.5 rounded-2xl border flex items-center gap-2.5 text-left transition cursor-pointer ${
-                            isSelected
-                              ? 'glass-liquid-elevated iridescent-active-rim'
-                              : 'glass-liquid-subtle hover:border-cyan-400/40'
-                          }`}
-                        >
-                          <span
-                            className={`w-7 h-7 rounded-full bg-gradient-to-br ${item.swatch} flex items-center justify-center shadow-md border border-white/60 shrink-0 preserve-white`}
-                          >
-                            {isSelected && <Check className="w-3.5 h-3.5 text-white stroke-[3]" />}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="text-xs truncate ink-primary font-bold">
-                              {item.label}
-                            </div>
-                            <div className="text-[10px] ink-muted truncate">{item.desc}</div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* 3. Surface Material & Moving Fluid Background */}
-                <div className="p-4 sm:px-5 grid grid-cols-1 lg:grid-cols-2 gap-4">
-                  <div className="space-y-2.5">
-                    <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
-                      <Layers className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>
-                        {language === 'bg'
-                          ? '3. Повърхност на Стъклото'
-                          : '3. Optical Glass Finish'}
-                      </span>
-                    </span>
-
-                    <div className="grid grid-cols-3 gap-2">
-                      {(
-                        [
-                          {
-                            id: 'clear' as GlassIntensityPreset,
-                            label: language === 'bg' ? 'Кристал' : 'Crystal',
-                            desc:
-                              language === 'bg'
-                                ? 'Ултра прозрачна призма'
-                                : 'Ultra-clear prism glass',
-                          },
-                          {
-                            id: 'balanced' as GlassIntensityPreset,
-                            label: language === 'bg' ? 'Течно' : 'Liquid',
-                            desc:
-                              language === 'bg'
-                                ? 'Балансирано iOS 26 стъкло'
-                                : 'Signature iOS 26 glass',
-                          },
-                          {
-                            id: 'frosted' as GlassIntensityPreset,
-                            label: language === 'bg' ? 'Мат' : 'Frosted',
-                            desc:
-                              language === 'bg'
-                                ? 'Плътен матов контраст'
-                                : 'Soft high-contrast matte',
-                          },
-                        ] as const
-                      ).map((g) => {
-                        const active = glassIntensity === g.id;
-                        return (
-                          <button
-                            key={g.id}
-                            type="button"
-                            onClick={() => setGlassIntensity(g.id)}
-                            className={`motion-btn-sm p-2.5 rounded-2xl border text-left transition flex flex-col justify-between cursor-pointer ${
-                              active
-                                ? 'liquid-hero-btn preserve-white'
-                                : 'glass-liquid-subtle ink-primary'
-                            }`}
-                          >
-                            <div className="text-xs font-bold flex items-center justify-between gap-1">
-                              <span className="truncate">{g.label}</span>
-                              {active && <Check className="w-3 h-3 shrink-0" />}
-                            </div>
-                            <div className={`text-[10px] leading-snug mt-1 ${active ? 'opacity-90' : 'ink-muted'}`}>
-                              {g.desc}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="space-y-2.5">
-                    <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
-                      <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>
-                        {language === 'bg'
-                          ? '4. Енергичен Аврора Фон'
-                          : '4. Animated Backdrop'}
-                      </span>
-                    </span>
-
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      {(
-                        [
-                          {
-                            id: 'aurora' as AmbientModePreset,
-                            label: language === 'bg' ? 'Аврора' : 'Aurora',
-                            desc: language === 'bg' ? 'Живи светлинни вълни' : 'Shifting aurora ribbons',
-                          },
-                          {
-                            id: 'fluid' as AmbientModePreset,
-                            label: language === 'bg' ? 'Плазма' : 'Plasma',
-                            desc: language === 'bg' ? 'Орбитална течност' : 'Orbital fluid mesh',
-                          },
-                          {
-                            id: 'cyber' as AmbientModePreset,
-                            label: language === 'bg' ? 'Призма' : 'Prism Grid',
-                            desc: language === 'bg' ? 'Мрежа и ядро' : 'Grid & breathing core',
-                          },
-                          {
-                            id: 'minimal' as AmbientModePreset,
-                            label: language === 'bg' ? 'Статичен' : 'Static',
-                            desc: language === 'bg' ? 'Изчистен (0% GPU)' : 'Clean static (0% GPU)',
-                          },
-                        ] as const
-                      ).map((m) => {
-                        const active = ambientMode === m.id;
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => setAmbientMode(m.id)}
-                            className={`motion-btn-sm p-2.5 rounded-2xl border text-left transition flex flex-col justify-between cursor-pointer ${
-                              active
-                                ? 'liquid-hero-btn preserve-white'
-                                : 'glass-liquid-subtle ink-primary'
-                            }`}
-                          >
-                            <div className="text-xs font-bold flex items-center justify-between gap-1">
-                              <span className="truncate">{m.label}</span>
-                              {active && <Check className="w-3 h-3 shrink-0" />}
-                            </div>
-                            <div className={`text-[10px] leading-snug mt-1 ${active ? 'opacity-90' : 'ink-muted'}`}>
-                              {m.desc}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-
-                {/* 5. Typography / Font Family Selector */}
-                <div className="p-4 sm:px-5 space-y-2.5">
+              {/* 1. Curated 1-Tap Atmosphere Themes */}
+              <div className="p-4 sm:px-5 space-y-3">
+                <div className="flex items-center justify-between">
                   <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
-                    <Type className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>
-                      {language === 'bg'
-                        ? '5. Типография и Шрифт (Latin + Кирилица)'
-                        : '5. Interface Typography (Latin + Cyrillic)'}
-                    </span>
+                    <Sparkles className="w-4 h-4 text-cyan-400" />
+                    <span>{isBg ? '1. Готови Атмосфери (1-Клик)' : '1. Signature Atmosphere Themes'}</span>
                   </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  {ATMOSPHERE_THEMES.map((atmo) => {
+                    const active = activeAtmosphereId === atmo.id;
+                    return (
+                      <button
+                        key={atmo.id}
+                        type="button"
+                        onClick={() => applyAtmosphereTheme(atmo.id)}
+                        className={`motion-btn-sm p-3 rounded-2xl border text-left transition flex items-start gap-2.5 cursor-pointer ${
+                          active
+                            ? 'glass-liquid-elevated iridescent-active-rim'
+                            : 'glass-liquid-subtle hover:border-cyan-400/40'
+                        }`}
+                      >
+                        <span
+                          className={`w-8 h-8 rounded-xl bg-gradient-to-br ${atmo.previewGradient} border border-white/60 shadow-md shrink-0`}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-display font-bold ink-primary truncate">
+                            {isBg ? atmo.nameBg : atmo.name}
+                          </div>
+                          <div className="text-[10px] ink-muted line-clamp-2 mt-0.5 leading-snug">
+                            {isBg ? atmo.taglineBg : atmo.tagline}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
+              {/* 2. 3-Way Polarity: Vibrant Dark, Obsidian OLED, Bright Daylight */}
+              <div className="p-4 sm:px-5 space-y-3">
+                <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
+                  <Contrast className="w-4 h-4 text-violet-400" />
+                  <span>{isBg ? '2. Тема и Осветеност (Dark / OLED / Daylight)' : '2. Surface Polarity (Dark / Obsidian OLED / Daylight)'}</span>
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  {(
+                    [
+                      {
+                        id: 'dark' as ThemeMode,
+                        label: isBg ? 'Ярък Тъмен Неон' : 'Vibrant Dark Glass',
+                        desc: isBg ? 'Дълбок индиго с неонова призма' : 'Twilight indigo with luminous neon glow',
+                        icon: Moon,
+                        previewClass: 'from-[#0f102e] via-[#1f1247] to-[#2e1042] text-violet-300 border-violet-400/40',
+                      },
+                      {
+                        id: 'amoled' as ThemeMode,
+                        label: 'Obsidian OLED',
+                        desc: isBg ? 'Истинско #000 черно и хром отблясъци' : 'Pitch-black canvas & sharp chromatic rims',
+                        icon: Contrast,
+                        previewClass: 'from-[#000000] via-[#0b0e1c] to-[#111827] text-cyan-300 border-white/40',
+                      },
+                      {
+                        id: 'light' as ThemeMode,
+                        label: isBg ? 'Светло Течно Стъкло' : 'Bright Daylight Glass',
+                        desc: isBg ? 'Слънчева iOS пастелна призма' : 'Sunlit pastel-prism canvas & bright glass',
+                        icon: Sun,
+                        previewClass: 'from-[#f5f3ff] via-[#e0f2fe] to-[#fce7f3] text-amber-500 border-white/90',
+                      },
+                    ] as const
+                  ).map((mode) => {
+                    const active = themeMode === mode.id;
+                    const ModeIcon = mode.icon;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => setThemeMode(mode.id)}
+                        className={`motion-btn-sm p-3 rounded-2xl border flex items-center gap-3 text-left transition cursor-pointer ${
+                          active
+                            ? 'glass-liquid-elevated iridescent-active-rim'
+                            : 'glass-liquid-subtle hover:border-cyan-400/40'
+                        }`}
+                      >
+                        <div
+                          className={`w-10 h-10 rounded-2xl bg-gradient-to-br ${mode.previewClass} border flex items-center justify-center shrink-0 shadow-md`}
+                        >
+                          <ModeIcon className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-display font-bold ink-primary flex items-center justify-between gap-2">
+                            <span className="truncate">{mode.label}</span>
+                            {active && (
+                              <span className="w-4.5 h-4.5 rounded-full liquid-hero-btn flex items-center justify-center shrink-0">
+                                <Check className="w-3 h-3 stroke-[3]" />
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[10.5px] ink-muted truncate mt-0.5">{mode.desc}</p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 3. 10 Bold Hero Accents + Custom Dual-Color Picker */}
+              <div className="p-4 sm:px-5 space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
+                    <Palette className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>{isBg ? '3. Водещ Цветов Акцент & Персонален Микс' : '3. Bold Accent Palette & Custom Dual-Hue Studio'}</span>
+                  </span>
+                  <span className="text-[11px] font-mono text-cyan-400 font-bold uppercase">{accentColor}</span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                  {(
+                    [
+                      { id: 'violet' as AccentColorPreset, label: isBg ? 'Виолетов Неон' : 'Iridescent Violet', desc: 'VisionOS Prism', swatch: 'from-[#7c3aed] via-[#a855f7] to-[#ec4899]' },
+                      { id: 'cobalt' as AccentColorPreset, label: isBg ? 'Електрик Синьо' : 'Electric Azure', desc: 'Sapphire Sky', swatch: 'from-[#2563eb] via-[#0ea5e9] to-[#6366f1]' },
+                      { id: 'cyan' as AccentColorPreset, label: isBg ? 'Аква Циан' : 'Aqua Cyan', desc: 'Ocean Indigo', swatch: 'from-[#06b6d4] via-[#22d3ee] to-[#6366f1]' },
+                      { id: 'emerald' as AccentColorPreset, label: isBg ? 'Био Мента' : 'Bio Mint', desc: 'Emerald Matrix', swatch: 'from-[#059669] via-[#10b981] to-[#2dd4bf]' },
+                      { id: 'rose' as AccentColorPreset, label: isBg ? 'Коралова Роза' : 'Coral Rose', desc: 'Poppy Sunset', swatch: 'from-[#e11d48] via-[#f43f5e] to-[#fb923c]' },
+                      { id: 'amber' as AccentColorPreset, label: isBg ? 'Соларен Кехлибар' : 'Solar Amber', desc: 'Gold Flame', swatch: 'from-[#d97706] via-[#f59e0b] to-[#f97316]' },
+                      { id: 'acid' as AccentColorPreset, label: isBg ? 'Киселинен Лайм' : 'Acid Hyperlime', desc: 'Lime & UV', swatch: 'from-[#84cc16] via-[#a3ff12] to-[#a855f7]' },
+                      { id: 'crimson' as AccentColorPreset, label: isBg ? 'Пурпурна Магма' : 'Crimson Plasma', desc: 'Magma Red', swatch: 'from-[#e11d48] via-[#ff2e63] to-[#ff7a00]' },
+                      { id: 'chrome' as AccentColorPreset, label: isBg ? 'Течен Хром' : 'Liquid Chrome', desc: 'Silver Ice', swatch: 'from-[#94a3b8] via-[#e2e8f0] to-[#38bdf8]' },
+                      { id: 'ultraviolet' as AccentColorPreset, label: isBg ? 'Синтуейв UV' : 'Synthwave UV', desc: 'Fuchsia & Laser', swatch: 'from-[#ff2e93] via-[#a855f7] to-[#00f0ff]' },
+                    ] as const
+                  ).map((item) => {
+                    const isSelected = accentColor === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setAccentColor(item.id)}
+                        className={`motion-btn-sm p-2.5 rounded-2xl border flex items-center gap-2.5 text-left transition cursor-pointer ${
+                          isSelected
+                            ? 'glass-liquid-elevated iridescent-active-rim'
+                            : 'glass-liquid-subtle hover:border-cyan-400/40'
+                        }`}
+                      >
+                        <span
+                          className={`w-7 h-7 rounded-full bg-gradient-to-br ${item.swatch} flex items-center justify-center shadow-md border border-white/60 shrink-0 preserve-white`}
+                        >
+                          {isSelected && <Check className="w-3.5 h-3.5 text-white stroke-[3]" />}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs truncate ink-primary font-bold">{item.label}</div>
+                          <div className="text-[10px] ink-muted truncate">{item.desc}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Custom Dual-Hue Studio */}
+                <div className="p-3 rounded-2xl glass-liquid-subtle flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => setCustomAccentColors(customPrimaryHex, customSecondaryHex)}
+                      className={`h-8 px-3 rounded-full text-xs font-bold cursor-pointer ${
+                        accentColor === 'custom' ? 'liquid-hero-btn preserve-white' : 'liquid-control-pill ink-primary'
+                      }`}
+                    >
+                      {isBg ? 'Персонален Дуо-Цвят' : 'Custom Dual-Hue'}
+                    </button>
+                    <span className="text-[11px] font-mono ink-muted truncate">
+                      {customPrimaryHex} → {customSecondaryHex}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <label className="flex items-center gap-1.5 text-[11px] font-semibold ink-secondary cursor-pointer">
+                      <span>{isBg ? 'Основен' : 'Primary'}</span>
+                      <input
+                        type="color"
+                        value={customPrimaryHex}
+                        onChange={(e) => setCustomAccentColors(e.target.value, customSecondaryHex)}
+                        className="w-7 h-7 rounded-full border border-white/50 bg-transparent cursor-pointer"
+                      />
+                    </label>
+                    <label className="flex items-center gap-1.5 text-[11px] font-semibold ink-secondary cursor-pointer">
+                      <span>{isBg ? 'Вторичен' : 'Secondary'}</span>
+                      <input
+                        type="color"
+                        value={customSecondaryHex}
+                        onChange={(e) => setCustomAccentColors(customPrimaryHex, e.target.value)}
+                        className="w-7 h-7 rounded-full border border-white/50 bg-transparent cursor-pointer"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              {/* 4. Optical Glass Finish, Rim Specular Style & Blur Scale */}
+              <div className="p-4 sm:px-5 grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="space-y-2.5">
+                  <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
+                    <Layers className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>{isBg ? '4. Оптичен Материал на Стъклото' : '4. Optical Glass Finish'}</span>
+                  </span>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {(
                       [
-                        {
-                          id: 'geometric' as FontFamilyPreset,
-                          name: 'Apple Geometric',
-                          desc: language === 'bg' ? 'Модерен заоблен sans' : 'Sleek Onest geometric',
-                          sampleStyle: { fontFamily: '"Onest", sans-serif' },
-                        },
-                        {
-                          id: 'jakarta' as FontFamilyPreset,
-                          name: 'Jakarta Display',
-                          desc: language === 'bg' ? 'Изразителен дисплеен' : 'Bold display contrast',
-                          sampleStyle: { fontFamily: '"Plus Jakarta Sans", sans-serif' },
-                        },
-                        {
-                          id: 'system' as FontFamilyPreset,
-                          name: 'Native OS UI',
-                          desc: language === 'bg' ? 'Системен шрифт' : 'SF Pro / System UI',
-                          sampleStyle: {
-                            fontFamily: '-apple-system, BlinkMacSystemFont, system-ui, sans-serif',
-                          },
-                        },
-                        {
-                          id: 'mono' as FontFamilyPreset,
-                          name: 'JetBrains Mono',
-                          desc: language === 'bg' ? 'Пълен моноспейс' : 'Full terminal monospace',
-                          sampleStyle: { fontFamily: '"JetBrains Mono", monospace' },
-                        },
+                        { id: 'clear' as GlassIntensityPreset, label: isBg ? 'Кристал' : 'Crystal', desc: isBg ? 'Висока призма' : 'Clear prism' },
+                        { id: 'balanced' as GlassIntensityPreset, label: isBg ? 'Течно' : 'Liquid', desc: isBg ? 'iOS 26 стъкло' : 'Signature glass' },
+                        { id: 'mercury' as GlassIntensityPreset, label: isBg ? 'Живачен Хром' : 'Mercury', desc: isBg ? 'Течен хром' : 'Wet chrome' },
+                        { id: 'frosted' as GlassIntensityPreset, label: isBg ? 'Мат' : 'Frosted', desc: isBg ? 'Плътен контраст' : 'Matte depth' },
                       ] as const
-                    ).map((f) => {
-                      const isSelected = fontFamily === f.id;
+                    ).map((g) => {
+                      const active = glassIntensity === g.id;
                       return (
                         <button
-                          key={f.id}
+                          key={g.id}
                           type="button"
-                          onClick={() => setFontFamily(f.id)}
-                          style={f.sampleStyle}
-                          className={`motion-btn-sm px-3 py-2.5 rounded-2xl border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
-                            isSelected
-                              ? 'liquid-hero-btn preserve-white'
-                              : 'glass-liquid-subtle ink-primary'
+                          onClick={() => setGlassIntensity(g.id)}
+                          className={`motion-btn-sm p-2.5 rounded-2xl border text-left transition cursor-pointer ${
+                            active ? 'liquid-hero-btn preserve-white' : 'glass-liquid-subtle ink-primary'
                           }`}
                         >
-                          <div className="min-w-0">
-                            <div className="text-xs font-bold truncate">{f.name}</div>
-                            <div className={`text-[10px] truncate mt-0.5 ${isSelected ? 'opacity-90' : 'ink-muted'}`}>
-                              {f.desc}
-                            </div>
+                          <div className="text-xs font-bold flex items-center justify-between gap-1">
+                            <span className="truncate">{g.label}</span>
+                            {active && <Check className="w-3 h-3 shrink-0" />}
                           </div>
-                          <span className="text-sm font-extrabold shrink-0">Aa</span>
+                          <div className={`text-[10px] mt-1 ${active ? 'opacity-90' : 'ink-muted'}`}>{g.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Blur Intensity Slider */}
+                  <div className="pt-1 space-y-1">
+                    <div className="flex justify-between text-[11px] font-mono ink-secondary">
+                      <span>{isBg ? 'Дълбочина на размазване (Blur)' : 'Optical Blur Scale'}</span>
+                      <span className="font-bold text-cyan-400">{Math.round(glassBlurScale * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.5"
+                      max="1.4"
+                      step="0.05"
+                      value={glassBlurScale}
+                      onChange={(e) => setGlassBlurScale(parseFloat(e.target.value))}
+                      className="w-full accent-[var(--theme-accent)] cursor-pointer"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
+                    <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>{isBg ? '5. Стил на Оптичния Ръб (Specular Rim)' : '5. Optical Rim Glow Style'}</span>
+                  </span>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {(
+                      [
+                        { id: 'chromatic' as RimStylePreset, label: isBg ? 'Хроматичен' : 'Chromatic', desc: isBg ? 'Призма и дъга' : 'Prism Fresnel' },
+                        { id: 'accent' as RimStylePreset, label: isBg ? 'Неонов' : 'Neon Rim', desc: isBg ? 'Ярък контур' : 'Accent glow' },
+                        { id: 'frosted' as RimStylePreset, label: isBg ? 'Леден' : 'Frosted Edge', desc: isBg ? 'Бял кристал' : 'Crisp white' },
+                        { id: 'minimal' as RimStylePreset, label: isBg ? 'Минимал' : 'Hairline', desc: isBg ? 'Тънък ръб' : 'Subtle seam' },
+                      ] as const
+                    ).map((r) => {
+                      const active = rimStyle === r.id;
+                      return (
+                        <button
+                          key={r.id}
+                          type="button"
+                          onClick={() => setRimStyle(r.id)}
+                          className={`motion-btn-sm p-2.5 rounded-2xl border text-left transition cursor-pointer ${
+                            active ? 'liquid-hero-btn preserve-white' : 'glass-liquid-subtle ink-primary'
+                          }`}
+                        >
+                          <div className="text-xs font-bold flex items-center justify-between gap-1">
+                            <span className="truncate">{r.label}</span>
+                            {active && <Check className="w-3 h-3 shrink-0" />}
+                          </div>
+                          <div className={`text-[10px] mt-1 ${active ? 'opacity-90' : 'ink-muted'}`}>{r.desc}</div>
                         </button>
                       );
                     })}
                   </div>
                 </div>
+              </div>
+
+              {/* 6. 8 Live Animated Backdrops + Speed & Intensity */}
+              <div className="p-4 sm:px-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
+                    <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>{isBg ? '6. Живи Фонови Анимации (8 Двигателя)' : '6. Live Animated Backdrops (8 GPU Engines)'}</span>
+                  </span>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1 p-0.5 rounded-full glass-liquid-subtle">
+                      {(
+                        [
+                          { id: 'calm' as BackdropSpeedPreset, label: isBg ? 'Бавен' : 'Calm' },
+                          { id: 'live' as BackdropSpeedPreset, label: isBg ? 'Жив' : 'Live' },
+                          { id: 'energetic' as BackdropSpeedPreset, label: isBg ? 'Бърз' : 'Energetic' },
+                        ] as const
+                      ).map((sp) => (
+                        <button
+                          key={sp.id}
+                          type="button"
+                          onClick={() => setBackdropSpeed(sp.id)}
+                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold cursor-pointer ${
+                            backdropSpeed === sp.id ? 'liquid-hero-btn preserve-white' : 'ink-secondary'
+                          }`}
+                        >
+                          {sp.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1 p-0.5 rounded-full glass-liquid-subtle">
+                      {(
+                        [
+                          { id: 'subtle' as BackdropIntensityPreset, label: isBg ? 'Мек' : 'Subtle' },
+                          { id: 'vivid' as BackdropIntensityPreset, label: isBg ? 'Наситен' : 'Vivid' },
+                          { id: 'bold' as BackdropIntensityPreset, label: isBg ? 'Мощен' : 'Bold' },
+                        ] as const
+                      ).map((inten) => (
+                        <button
+                          key={inten.id}
+                          type="button"
+                          onClick={() => setBackdropIntensity(inten.id)}
+                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold cursor-pointer ${
+                            backdropIntensity === inten.id ? 'liquid-hero-btn preserve-white' : 'ink-secondary'
+                          }`}
+                        >
+                          {inten.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(
+                    [
+                      { id: 'caustics' as AmbientModePreset, label: isBg ? 'Течна Каустика' : 'Liquid Caustics', desc: isBg ? 'Оптични водни отблясъци' : 'Refracted optical light pools' },
+                      { id: 'aurora' as AmbientModePreset, label: isBg ? 'Аврора' : 'Aurora Ribbons', desc: isBg ? 'Полярни светлинни вълни' : 'Sweeping twilight ribbons' },
+                      { id: 'fluid' as AmbientModePreset, label: isBg ? 'Орбитална Плазма' : 'Orbital Plasma', desc: isBg ? 'Въртяща се течна призма' : 'Vortex orbital fluid mesh' },
+                      { id: 'cyber' as AmbientModePreset, label: isBg ? 'Неон Хоризонт' : 'Neon Horizon', desc: isBg ? '3D кибер мрежа и лъч' : '3D horizon grid & scan beam' },
+                      { id: 'starfield' as AmbientModePreset, label: isBg ? 'Мъглявина & Звезди' : 'Nebula Starfield', desc: isBg ? '3-слоен звезден паралакс' : 'Parallax cosmic star drift' },
+                      { id: 'bokeh' as AmbientModePreset, label: isBg ? 'Призматично Боке' : 'Prismatic Bokeh', desc: isBg ? 'Меки светещи орби' : 'Luminous floating glass orbs' },
+                      { id: 'waves' as AmbientModePreset, label: isBg ? 'Копринени Вълни' : 'Kinetic Waves', desc: isBg ? 'Плавни светлинни ленти' : 'Sweeping translucent silk' },
+                      { id: 'minimal' as AmbientModePreset, label: isBg ? 'Статичен (0% GPU)' : 'Clean Static', desc: isBg ? 'Максимална батерия' : '0% idle GPU overhead' },
+                    ] as const
+                  ).map((m) => {
+                    const active = ambientMode === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setAmbientMode(m.id)}
+                        className={`motion-btn-sm p-2.5 rounded-2xl border text-left transition flex flex-col justify-between cursor-pointer ${
+                          active ? 'liquid-hero-btn preserve-white' : 'glass-liquid-subtle ink-primary'
+                        }`}
+                      >
+                        <div className="text-xs font-bold flex items-center justify-between gap-1">
+                          <span className="truncate">{m.label}</span>
+                          {active && <Check className="w-3 h-3 shrink-0" />}
+                        </div>
+                        <div className={`text-[10px] leading-snug mt-1 ${active ? 'opacity-90' : 'ink-muted'}`}>
+                          {m.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 7. Geometry, Density, Ergonomics & Gestures */}
+              <div className="p-4 sm:px-5 grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="space-y-3">
+                  <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
+                    <Gauge className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>{isBg ? '7. Геометрия, Плътност & Удобство' : '7. Geometry, Card Density & Handedness'}</span>
+                  </span>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'pill' as CornerStylePreset, label: isBg ? 'Капсула (Pill)' : 'Pill Soft' },
+                        { id: 'squircle' as CornerStylePreset, label: 'Apple Squircle' },
+                        { id: 'sharp' as CornerStylePreset, label: isBg ? 'Остър Кибер' : 'Sharp Cyber' },
+                      ] as const
+                    ).map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setCornerStyle(c.id)}
+                        className={`h-9 px-2.5 rounded-2xl border text-xs font-bold cursor-pointer ${
+                          cornerStyle === c.id ? 'liquid-hero-btn preserve-white' : 'glass-liquid-subtle ink-primary'
+                        }`}
+                      >
+                        {c.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'spacious' as CardDensityPreset, label: isBg ? 'Просторен' : 'Spacious' },
+                        { id: 'balanced' as CardDensityPreset, label: isBg ? 'Баланс' : 'Balanced' },
+                        { id: 'compact' as CardDensityPreset, label: isBg ? 'Компактен' : 'Compact' },
+                      ] as const
+                    ).map((d) => (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => setCardDensity(d.id)}
+                        className={`h-9 px-2.5 rounded-2xl border text-xs font-bold cursor-pointer ${
+                          cardDensity === d.id ? 'liquid-hero-btn preserve-white' : 'glass-liquid-subtle ink-primary'
+                        }`}
+                      >
+                        {d.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: 'right' as HandednessPreset, label: isBg ? 'Дясна ръка (Thumb Right)' : 'Right-Handed Dock' },
+                        { id: 'left' as HandednessPreset, label: isBg ? 'Лява ръка (Thumb Left)' : 'Left-Handed Dock' },
+                      ] as const
+                    ).map((h) => (
+                      <button
+                        key={h.id}
+                        type="button"
+                        onClick={() => setHandedness(h.id)}
+                        className={`h-9 px-2.5 rounded-2xl border text-xs font-bold cursor-pointer ${
+                          handedness === h.id ? 'liquid-hero-btn preserve-white' : 'glass-liquid-subtle ink-primary'
+                        }`}
+                      >
+                        {h.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
+                    <Hand className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>{isBg ? '8. Жестове & Бързо Управление (QOL)' : '8. Gestures & Power-User QOL'}</span>
+                  </span>
+
+                  <div className="glass-liquid-subtle rounded-2xl divide-y divide-white/[0.08]">
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold ink-primary">
+                          {isBg ? 'Плъзгане между табове (Swipe)' : 'Horizontal Tab-Swipe Navigation'}
+                        </div>
+                        <div className="text-[10.5px] ink-muted">
+                          {isBg ? 'Смяна на табове с хоризонтален жест или плъзгане по дока' : 'Swipe across views or drag-scrub the bottom pill dock'}
+                        </div>
+                      </div>
+                      <CyberToggle checked={enableSwipeNav} onChange={setEnableSwipeNav} label="Toggle tab swipe" />
+                    </div>
+
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold ink-primary">
+                          {isBg ? 'Плъзгане на PC карти' : 'Host Card Swipe Actions'}
+                        </div>
+                        <div className="text-[10.5px] ink-muted">
+                          {isBg ? 'Надясно: Екран/Събуди · Наляво: Закачи/Терминал' : 'Swipe right for Stream/Wake · left for Pin/Terminal'}
+                        </div>
+                      </div>
+                      <CyberToggle checked={enableCardGestures} onChange={setEnableCardGestures} label="Toggle card swipe gestures" />
+                    </div>
+
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold ink-primary">
+                          {isBg ? 'Намалено движение' : 'Reduced Motion'}
+                        </div>
+                        <div className="text-[10.5px] ink-muted">
+                          {isBg ? 'Спира фоновите анимации за пестене на батерия' : 'Pauses background animations for battery/accessibility'}
+                        </div>
+                      </div>
+                      <CyberToggle checked={reducedMotionOverride} onChange={setReducedMotionOverride} label="Toggle reduced motion" />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-2xl glass-liquid-subtle">
+                    <span className="text-xs font-bold ink-primary px-1">
+                      {isBg ? 'Двоен клик/тап върху PC карта' : 'Double-Tap Card Action'}
+                    </span>
+                    <select
+                      value={cardDoubleTapAction}
+                      onChange={(e) => setCardDoubleTapAction(e.target.value as CardDoubleTapAction)}
+                      className="h-8 px-3 rounded-full liquid-control-pill text-xs font-bold ink-primary outline-none cursor-pointer"
+                    >
+                      <option value="stream_or_wake">{isBg ? 'Екран / Събуди' : 'Stream / Wake'}</option>
+                      <option value="expand">{isBg ? 'Разгъни детайли' : 'Expand Drawer'}</option>
+                      <option value="terminal">{isBg ? 'Отвори Терминал' : 'Open Terminal'}</option>
+                      <option value="ai">{isBg ? 'Попитай AI' : 'Ask AI'}</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* 9. Typography / Font Family Selector */}
+              <div className="p-4 sm:px-5 space-y-2.5">
+                <span className="text-xs font-display font-bold ink-primary flex items-center gap-2">
+                  <Type className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>
+                    {isBg
+                      ? '9. Типография и Шрифт (Latin + Кирилица)'
+                      : '9. Interface Typography (Latin + Cyrillic)'}
+                  </span>
+                </span>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(
+                    [
+                      {
+                        id: 'geometric' as FontFamilyPreset,
+                        name: 'Apple Geometric',
+                        desc: isBg ? 'Модерен заоблен sans' : 'Sleek Onest geometric',
+                        sampleStyle: { fontFamily: '"Onest", sans-serif' },
+                      },
+                      {
+                        id: 'jakarta' as FontFamilyPreset,
+                        name: 'Jakarta Display',
+                        desc: isBg ? 'Изразителен дисплеен' : 'Bold display contrast',
+                        sampleStyle: { fontFamily: '"Plus Jakarta Sans", sans-serif' },
+                      },
+                      {
+                        id: 'system' as FontFamilyPreset,
+                        name: 'Native OS UI',
+                        desc: isBg ? 'Системен шрифт' : 'SF Pro / System UI',
+                        sampleStyle: {
+                          fontFamily: '-apple-system, BlinkMacSystemFont, system-ui, sans-serif',
+                        },
+                      },
+                      {
+                        id: 'mono' as FontFamilyPreset,
+                        name: 'JetBrains Mono',
+                        desc: isBg ? 'Пълен моноспейс' : 'Full terminal monospace',
+                        sampleStyle: { fontFamily: '"JetBrains Mono", monospace' },
+                      },
+                    ] as const
+                  ).map((f) => {
+                    const isSelected = fontFamily === f.id;
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setFontFamily(f.id)}
+                        style={f.sampleStyle}
+                        className={`motion-btn-sm px-3 py-2.5 rounded-2xl border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
+                          isSelected
+                            ? 'liquid-hero-btn preserve-white'
+                            : 'glass-liquid-subtle ink-primary'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold truncate">{f.name}</div>
+                          <div className={`text-[10px] truncate mt-0.5 ${isSelected ? 'opacity-90' : 'ink-muted'}`}>
+                            {f.desc}
+                          </div>
+                        </div>
+                        <span className="text-sm font-extrabold shrink-0">Aa</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           )}
         </div>
@@ -1284,7 +1640,9 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                     {isBg ? 'Apple Liquid Glass Студио' : 'Apple Liquid Glass Studio'}
                   </span>
                   <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/14 border border-cyan-400/35 text-[10px] font-mono font-bold text-cyan-400 uppercase">
-                    {themeMode === 'light'
+                    {themeMode === 'amoled'
+                      ? 'Obsidian OLED'
+                      : themeMode === 'light'
                       ? isBg
                         ? 'Светъл Daylight'
                         : 'Bright Daylight'
@@ -1295,8 +1653,8 @@ const SettingsScreenComponent: React.FC<SettingsScreenProps> = ({
                 </div>
                 <p className="text-xs ink-muted truncate mt-0.5">
                   {isBg
-                    ? 'Сменяйте теми, акценти, оптично стъкло, аврора фон и шрифтове'
-                    : 'Customize polarity, 6 hero accents, optical glass finish, aurora & typography'}
+                    ? '8 атмосфери, OLED, 10+1 акцента, 4 стъкла, 8 живи фона и жестове'
+                    : '8 atmospheres, Obsidian OLED, 10+1 accents, 4 glass finishes, 8 backdrops & gestures'}
                 </p>
               </div>
             </div>

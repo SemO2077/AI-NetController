@@ -2,8 +2,8 @@
 
 [![CI](https://github.com/SemO2077/AI-NetController/actions/workflows/ci.yml/badge.svg)](https://github.com/SemO2077/AI-NetController/actions/workflows/ci.yml)
 [![GitLab Pipeline](https://gitlab.com/ryu-group7483245/ai-netcontroller/badges/main/pipeline.svg)](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/pipelines)
-[![Release v0.130.0](https://img.shields.io/badge/release-v0.130.0--beta-00f0ff)](https://github.com/SemO2077/AI-NetController/releases/tag/v0.130.0)
-[![GitLab Release v0.130.0](https://img.shields.io/badge/gitlab_release-v0.130.0--beta-fc6d26)](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.130.0)
+[![Release v0.140.0](https://img.shields.io/badge/release-v0.140.0--beta-00f0ff)](https://github.com/SemO2077/AI-NetController/releases/tag/v0.140.0)
+[![GitLab Release v0.140.0](https://img.shields.io/badge/gitlab_release-v0.140.0--beta-fc6d26)](https://gitlab.com/ryu-group7483245/ai-netcontroller/-/releases/v0.140.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 Low-latency workstation fleet manager, Wake-on-LAN orchestrator, **AI Companion**, and authenticated remote desktop controller built with a consolidated **Dart + C++20 + Flutter + Embedded Static Web** stack:
@@ -18,12 +18,12 @@ Low-latency workstation fleet manager, Wake-on-LAN orchestrator, **AI Companion*
 
 ## Start in 60 Seconds
 
-1. **Start the Host Daemon & Desktop Control Center**: Download the release binary from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.130.0) or run from source:
+1. **Start the Host Daemon & Desktop Control Center**: Download the release binary from [GitHub Releases](https://github.com/SemO2077/AI-NetController/releases/tag/v0.140.0) or run from source:
    ```bash
    dart run apps/host/daemon/bin/ainet_host.dart
    ```
    Open the Desktop Control Center (`apps/host/desktop_ui/`) or browse directly to `http://127.0.0.1:3000` (served by `ainet_host`).
-2. **Connect your Android phone or Web browser**: Install `AI_NetController_v0.130.0_arm64-v8a.apk`, tap **Scan Wi-Fi**, or scan/paste your `ainet://pair` link & 6-digit PIN.
+2. **Connect your Android phone or Web browser**: Install `AI_NetController_v0.140.0_arm64-v8a.apk`, tap **Scan Wi-Fi**, or scan/paste your `ainet://pair` link & 6-digit PIN.
 3. **Ask the AI Companion**: Open the **AI Companion** tab, add an API key (Gemini, OpenAI, Anthropic, etc. — DPAPI-sealed on Windows) or detect local **Ollama / LM Studio**, select **Single PC**, **Selected PCs**, **Group**, or **All PCs**, and dispatch natural-language diagnostics or zero-shell app launches.
 
 ## Capabilities

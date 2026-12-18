@@ -275,10 +275,12 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   Offset _lastNormalizedPos = const Offset(0.5, 0.5);
   bool _suppressOneFingerUntilAllUp = false;
 
-  // 3-finger quick tap to reveal/hide fullscreen HUD
+  // 3-finger quick tap to reveal/hide HUD & 3-finger swipe desktop shortcuts
   DateTime? _threeFingerStartAt;
   final Map<int, Offset> _threeFingerStartPos = <int, Offset>{};
+  Offset _threeFingerStartMid = Offset.zero;
   bool _threeFingerMoved = false;
+  bool _threeFingerSwipeFired = false;
 
   // Single/Double tap disambiguation
   DateTime? _lastTapUpAt;
@@ -1625,19 +1627,26 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       _twoFingerMaxMidMove = 0.0;
       _twoFingerMode = _TwoFingerMode.undecided;
     } else {
-      // 3+ fingers: abort single-finger timers cleanly & arm 3-finger HUD toggle tap
+      // 3+ fingers: abort single-finger timers cleanly & arm 3-finger swipe/tap
       _cancelPendingTouchTimers();
       _releaseHeldMouseButton();
       _suppressOneFingerUntilAllUp = true;
-      if (_activePointers.length == 3 && widget.collapsibleHud) {
+      if (_activePointers.length == 3) {
+        Offset sum = Offset.zero;
+        for (final pos in _activePointers.values) {
+          sum += pos;
+        }
         _threeFingerStartAt = DateTime.now();
         _threeFingerStartPos
           ..clear()
           ..addAll(_activePointers);
+        _threeFingerStartMid = sum / 3.0;
         _threeFingerMoved = false;
+        _threeFingerSwipeFired = false;
       } else {
         _threeFingerStartAt = null;
         _threeFingerStartPos.clear();
+        _threeFingerSwipeFired = false;
       }
     }
   }
@@ -1650,6 +1659,26 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       final Offset? start = _threeFingerStartPos[event.pointer];
       if (start != null && (event.localPosition - start).distance > 18.0) {
         _threeFingerMoved = true;
+      }
+      if (!_threeFingerSwipeFired && !_hostViewOnly) {
+        Offset sum = Offset.zero;
+        for (final pos in _activePointers.values) {
+          sum += pos;
+        }
+        final Offset delta = (sum / 3.0) - _threeFingerStartMid;
+        if (delta.dy < -44.0 && delta.dy.abs() > delta.dx.abs()) {
+          _threeFingerSwipeFired = true;
+          _hapticMedium();
+          _sendHotkey(const ['win', 'tab']);
+        } else if (delta.dy > 44.0 && delta.dy.abs() > delta.dx.abs()) {
+          _threeFingerSwipeFired = true;
+          _hapticMedium();
+          _sendHotkey(const ['win', 'd']);
+        } else if (delta.dx.abs() > 44.0 && delta.dx.abs() >= delta.dy.abs()) {
+          _threeFingerSwipeFired = true;
+          _hapticMedium();
+          _sendHotkey(const ['alt', 'tab']);
+        }
       }
       return;
     }
@@ -1785,18 +1814,22 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     _activePointers.remove(pointer);
 
     // 3-finger quick tap toggles collapsible fullscreen HUD effortlessly
-    if (countBefore == 3 && !isCancel && widget.collapsibleHud) {
+    if (countBefore == 3 && !isCancel) {
       final DateTime? threeStart = _threeFingerStartAt;
-      if (!_threeFingerMoved &&
+      if (widget.collapsibleHud &&
+          !_threeFingerMoved &&
+          !_threeFingerSwipeFired &&
           threeStart != null &&
           DateTime.now().difference(threeStart) <=
               const Duration(milliseconds: 300)) {
         _threeFingerStartAt = null;
         _threeFingerStartPos.clear();
+        _threeFingerSwipeFired = false;
         _setHudVisible(!_hudVisible);
       } else {
         _threeFingerStartAt = null;
         _threeFingerStartPos.clear();
+        _threeFingerSwipeFired = false;
       }
     }
 
@@ -2736,22 +2769,28 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
                   borderRadius: BorderRadius.circular(8),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(vertical: 3),
-                    child: Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            widget.hostName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontFamily: 'monospace',
-                              fontWeight: FontWeight.bold,
-                              fontSize: context.fluidFont(11),
-                              color: palette.textPrimary,
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: maxW >= 500 ? 150 : 95,
+                            ),
+                            child: Text(
+                              widget.hostName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontWeight: FontWeight.bold,
+                                fontSize: context.fluidFont(11),
+                                color: palette.textPrimary,
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 7),
+                          const SizedBox(width: 7),
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 6,
@@ -2837,6 +2876,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
                   ),
                 ),
               ),
+              ),
               if (_hostViewOnly) ...[
                 const SizedBox(width: 5),
                 Container(
@@ -2859,143 +2899,192 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
                   ),
                 ),
               ],
-              if (widget.onAskAiAboutScreen != null) ...[
-                const SizedBox(width: 6),
-                Tooltip(
-                  message: 'Ask AI about this screen (Vision)',
-                  child: InkWell(
-                    key: const ValueKey('viewport-ask-ai-btn'),
-                    onTap: () {
-                      _hapticLight();
-                      final DecryptedVideoFrame? vf = _client?.lastVideoFrame;
-                      final bool canReuseLastFrame = vf == null ||
-                          (vf.codec == FrameCodec.jpeg &&
-                              !(vf.parsed?.isDirtyRects ?? false));
-                      widget.onAskAiAboutScreen!(
-                        canReuseLastFrame ? _client?.lastFrame : null,
-                      );
-                    },
-                    borderRadius: BorderRadius.circular(9),
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 30),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: palette.secondary.withValues(alpha: 0.16),
-                        borderRadius: BorderRadius.circular(9),
-                        border: Border.all(
-                          color: palette.secondary.withValues(alpha: 0.42),
+              const SizedBox(width: 6),
+              // Compact Optics & Stream Header Pills
+              Flexible(
+                flex: 0,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: (maxW * 0.56).clamp(130.0, 520.0),
+                  ),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildHeaderOpticPill(
+                          key: const ValueKey('viewport-quality-btn'),
+                          palette: palette,
+                          icon: Icons.hd_rounded,
+                          label: 'Q:${_qualityShortLabel()}',
+                          onTap: _cycleQualityPreset,
                         ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.auto_awesome_rounded,
-                            size: 14,
-                            color: palette.secondary,
-                          ),
-                          if (maxW >= 320) ...[
-                            const SizedBox(width: 4),
-                            Text(
-                              'AI',
-                              style: TextStyle(
-                                fontFamily: 'monospace',
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w800,
-                                color: palette.secondary,
+                        const SizedBox(width: 4),
+                        _buildHeaderOpticPill(
+                          key: const ValueKey('viewport-fps-btn'),
+                          palette: palette,
+                          icon: Icons.speed_rounded,
+                          label: 'FPS:$_targetFps',
+                          onTap: _cycleTargetFps,
+                        ),
+                        const SizedBox(width: 4),
+                        _buildHeaderOpticPill(
+                          key: const ValueKey('viewport-monitor-btn'),
+                          palette: palette,
+                          icon: Icons.desktop_windows_rounded,
+                          label: _monitors.length > 1
+                              ? 'MON $_activeMonitorIdx'
+                              : 'MON',
+                          highlighted: _monitors.length > 1,
+                          onTap: _showMonitorSwitcherSheet,
+                        ),
+                        if (widget.onAskAiAboutScreen != null) ...[
+                          const SizedBox(width: 5),
+                          Tooltip(
+                            message: 'Ask AI about this screen (Vision)',
+                            child: InkWell(
+                              key: const ValueKey('viewport-ask-ai-btn'),
+                              onTap: () {
+                                _hapticLight();
+                                final DecryptedVideoFrame? vf =
+                                    _client?.lastVideoFrame;
+                                final bool canReuseLastFrame = vf == null ||
+                                    (vf.codec == FrameCodec.jpeg &&
+                                        !(vf.parsed?.isDirtyRects ?? false));
+                                widget.onAskAiAboutScreen!(
+                                  canReuseLastFrame ? _client?.lastFrame : null,
+                                );
+                              },
+                              borderRadius: BorderRadius.circular(9),
+                              child: Container(
+                                constraints: const BoxConstraints(minHeight: 30),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color:
+                                      palette.secondary.withValues(alpha: 0.16),
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: palette.secondary
+                                        .withValues(alpha: 0.42),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.auto_awesome_rounded,
+                                      size: 14,
+                                      color: palette.secondary,
+                                    ),
+                                    if (maxW >= 320) ...[
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        'AI',
+                                        style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: palette.secondary,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
                               ),
                             ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-              if (widget.onCycleOrientation != null) ...[
-                const SizedBox(width: 6),
-                Tooltip(
-                  message:
-                      'Switch Orientation (${widget.orientationLabel ?? 'Auto'})',
-                  child: InkWell(
-                    key: const ValueKey('viewport-rotate-btn'),
-                    onTap: () {
-                      _hapticLight();
-                      widget.onCycleOrientation!();
-                      _armHudAutoHide();
-                    },
-                    borderRadius: BorderRadius.circular(9),
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 30),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: palette.primary.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(9),
-                        border: Border.all(
-                          color: palette.primary.withValues(alpha: 0.38),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            widget.orientationIcon ??
-                                Icons.screen_rotation_rounded,
-                            size: 14,
-                            color: palette.primary,
                           ),
-                          if (widget.orientationLabel != null &&
-                              maxW >= 290) ...[
-                            const SizedBox(width: 4),
-                            Text(
-                              widget.orientationLabel!,
-                              style: TextStyle(
-                                fontFamily: 'monospace',
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w800,
-                                color: palette.primary,
+                        ],
+                        if (widget.onCycleOrientation != null) ...[
+                          const SizedBox(width: 5),
+                          Tooltip(
+                            message:
+                                'Switch Orientation (${widget.orientationLabel ?? 'Auto'})',
+                            child: InkWell(
+                              key: const ValueKey('viewport-rotate-btn'),
+                              onTap: () {
+                                _hapticLight();
+                                widget.onCycleOrientation!();
+                                _armHudAutoHide();
+                              },
+                              borderRadius: BorderRadius.circular(9),
+                              child: Container(
+                                constraints: const BoxConstraints(minHeight: 30),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color:
+                                      palette.primary.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color:
+                                        palette.primary.withValues(alpha: 0.38),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      widget.orientationIcon ??
+                                          Icons.screen_rotation_rounded,
+                                      size: 14,
+                                      color: palette.primary,
+                                    ),
+                                    if (widget.orientationLabel != null &&
+                                        maxW >= 290) ...[
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        widget.orientationLabel!,
+                                        style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: palette.primary,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
                               ),
                             ),
-                          ],
+                          ),
                         ],
-                      ),
+                        if (widget.collapsibleHud) ...[
+                          const SizedBox(width: 5),
+                          Tooltip(
+                            message: 'Hide HUD for unobstructed desktop',
+                            child: InkWell(
+                              key: const ValueKey('viewport-collapse-hud-btn'),
+                              onTap: () => _setHudVisible(false),
+                              borderRadius: BorderRadius.circular(9),
+                              child: Container(
+                                width: 32,
+                                height: 30,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: palette.isDaylight
+                                      ? palette.primary.withValues(alpha: 0.06)
+                                      : Colors.white.withValues(alpha: 0.06),
+                                  borderRadius: BorderRadius.circular(9),
+                                ),
+                                child: Icon(
+                                  Icons.visibility_off_rounded,
+                                  size: 16,
+                                  color: palette.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 ),
-              ],
-              if (widget.collapsibleHud) ...[
-                const SizedBox(width: 5),
-                Tooltip(
-                  message: 'Hide HUD for unobstructed desktop',
-                  child: InkWell(
-                    key: const ValueKey('viewport-collapse-hud-btn'),
-                    onTap: () => _setHudVisible(false),
-                    borderRadius: BorderRadius.circular(9),
-                    child: Container(
-                      width: 32,
-                      height: 30,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: palette.isDaylight
-                            ? palette.primary.withValues(alpha: 0.06)
-                            : Colors.white.withValues(alpha: 0.06),
-                        borderRadius: BorderRadius.circular(9),
-                      ),
-                      child: Icon(
-                        Icons.visibility_off_rounded,
-                        size: 16,
-                        color: palette.textSecondary,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
+              ),
             ],
           ),
         );
@@ -3602,6 +3691,55 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     }
   }
 
+  Widget _buildHeaderOpticPill({
+    Key? key,
+    required CyberPalette palette,
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool highlighted = false,
+  }) {
+    final active = highlighted ? palette.primary : palette.textSecondary;
+    return InkWell(
+      key: key,
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(9),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 30),
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+        decoration: BoxDecoration(
+          color: highlighted
+              ? palette.primary.withValues(alpha: 0.16)
+              : (palette.isDaylight
+                  ? palette.primary.withValues(alpha: 0.06)
+                  : Colors.white.withValues(alpha: 0.07)),
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(
+            color: highlighted
+                ? palette.primary.withValues(alpha: 0.45)
+                : palette.dividerColor,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13, color: active),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 9.5,
+                fontWeight: FontWeight.w800,
+                color: highlighted ? palette.primary : palette.textPrimary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   String _qualityShortLabel() {
     return switch (_qualityPreset) {
       'low' => 'LOW',
@@ -3653,6 +3791,16 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       onAltTab: () {
         _hapticLight();
         _sendHotkey(const ['alt', 'tab']);
+        _armHudAutoHide();
+      },
+      onWinTab: () {
+        _hapticLight();
+        _sendHotkey(const ['win', 'tab']);
+        _armHudAutoHide();
+      },
+      onWinD: () {
+        _hapticLight();
+        _sendHotkey(const ['win', 'd']);
         _armHudAutoHide();
       },
       onEscKey: () {

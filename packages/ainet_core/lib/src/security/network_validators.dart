@@ -122,12 +122,16 @@ bool _isPrivateOrSpecialAddress(InternetAddress addr) {
   return false;
 }
 
+final RegExp _strictOctetRe = RegExp(r'^(0|[1-9]\d{0,2})$');
+final RegExp _lanHostForbiddenRe = RegExp(r'[\s@/\\?#%]');
+final RegExp _nonPrintableAsciiRe = RegExp(r'[^\x21-\x7e]');
+
 bool _isStrictIpv4LanOrLoopback(String candidate) {
   final List<String> parts = candidate.split('.');
   if (parts.length != 4) return false;
   final List<int> nums = <int>[];
   for (final String part in parts) {
-    if (!RegExp(r'^(0|[1-9]\d{0,2})$').hasMatch(part)) return false;
+    if (!_strictOctetRe.hasMatch(part)) return false;
     final int? val = int.tryParse(part);
     if (val == null || val < 0 || val > 255) return false;
     nums.add(val);
@@ -166,8 +170,8 @@ LanHostValidationResult validateLanAgentHost(String rawHost) {
     );
   }
   if (trimmed.length > 64 ||
-      RegExp(r'[\s@/\\?#%]').hasMatch(trimmed) ||
-      RegExp(r'[^\x21-\x7e]').hasMatch(trimmed)) {
+      _lanHostForbiddenRe.hasMatch(trimmed) ||
+      _nonPrintableAsciiRe.hasMatch(trimmed)) {
     return const LanHostValidationResult.rejected(
       'Invalid target agent host format (SSRF protection)',
     );

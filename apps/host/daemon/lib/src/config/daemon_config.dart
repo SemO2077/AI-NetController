@@ -3,6 +3,7 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -12,7 +13,7 @@ import 'package:path/path.dart' as p;
 
 import '../native/native_api.dart';
 
-const String kDefaultAppVersion = '0.130.0';
+const String kDefaultAppVersion = '0.140.0';
 const String kAppVersionLabel = 'Unified Native Daemon';
 const String kDpapiPrefix = 'dpapi_v1:';
 
@@ -107,10 +108,100 @@ class DaemonConfigManager {
   final String hitlSecret;
 
   Map<String, dynamic>? _cached;
+  UnmodifiableMapView<String, dynamic>? _cachedView;
+  bool _paused = false;
+  bool _viewOnlyMode = false;
+  bool _requireAead = true;
+  bool _clipboardSyncAllowed = true;
+  Set<String> _blacklistSet = const <String>{};
+  Set<String> _inputBlockedSet = const <String>{};
   int _revision = 0;
   Future<void> _writeQueue = Future<void>.value();
   final List<void Function(Map<String, dynamic> config)> _listeners =
       <void Function(Map<String, dynamic>)>[];
+
+  static final RegExp _safeTagCharsRe = RegExp(r'[^A-Za-z0-9._-]+');
+  static final RegExp _trimEdgePunctRe = RegExp(r'^[._-]+|[._-]+$');
+
+  void _refreshHotCache(Map<String, dynamic> cfg) {
+    _cached = cfg;
+    _cachedView = UnmodifiableMapView<String, dynamic>(cfg);
+    _paused = cfg['paused'] == true;
+    _viewOnlyMode = cfg['view_only_mode'] == true;
+    _requireAead = cfg['require_aead'] != false;
+    _clipboardSyncAllowed = cfg['clipboard_sync_allowed'] != false;
+    final Set<String> bl = <String>{};
+    final Object? rawBl = cfg['blacklisted_devices'];
+    if (rawBl is List) {
+      for (final Object? item in rawBl) {
+        if (item is String) {
+          final String s = item.trim();
+          if (s.isNotEmpty) bl.add(s);
+        } else if (item is Map) {
+          final String s = (item['ip'] ?? '').toString().trim();
+          if (s.isNotEmpty) bl.add(s);
+        }
+      }
+    }
+    _blacklistSet = Set<String>.unmodifiable(bl);
+    final Set<String> ib = <String>{};
+    final Object? rawIb = cfg['input_blocked_ids'] ??
+        (cfg['_extra'] is Map ? (cfg['_extra'] as Map)['input_blocked_ids'] : null);
+    if (rawIb is List) {
+      for (final Object? item in rawIb) {
+        final String s = item.toString().trim();
+        if (s.isNotEmpty) ib.add(s);
+      }
+    }
+    _inputBlockedSet = Set<String>.unmodifiable(ib);
+  }
+
+  UnmodifiableMapView<String, dynamic> _ensureView() {
+    if (_cachedView != null) return _cachedView!;
+    final Map<String, dynamic> loaded = _cached ?? loadOrInitialize();
+    if (_cachedView == null) {
+      _refreshHotCache(loaded);
+    }
+    return _cachedView!;
+  }
+
+  /// Zero-copy unmodifiable view of the current configuration.
+  UnmodifiableMapView<String, dynamic> get currentView => _ensureView();
+
+  bool get paused {
+    _ensureView();
+    return _paused;
+  }
+
+  bool get viewOnlyMode {
+    _ensureView();
+    return _viewOnlyMode;
+  }
+
+  bool get requireAead {
+    _ensureView();
+    return _requireAead;
+  }
+
+  bool get clipboardSyncAllowed {
+    _ensureView();
+    return _clipboardSyncAllowed;
+  }
+
+  Set<String> get blacklistSet {
+    _ensureView();
+    return _blacklistSet;
+  }
+
+  Set<String> get inputBlockedSet {
+    _ensureView();
+    return _inputBlockedSet;
+  }
+
+  bool isIpBlacklisted(String ip) {
+    _ensureView();
+    return _blacklistSet.contains(ip);
+  }
 
   File get configFile => File(p.join(appDataDir.path, 'config.json'));
   File get uiSettingsFile => File(p.join(appDataDir.path, 'ui_settings.json'));
@@ -159,8 +250,8 @@ class DaemonConfigManager {
 
           if (isMigration) {
             final String safePrev = (prevVer.isEmpty ? 'v1' : prevVer)
-                .replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '_')
-                .replaceAll(RegExp(r'^[._-]+|[._-]+$'), '');
+                .replaceAll(_safeTagCharsRe, '_')
+                .replaceAll(_trimEdgePunctRe, '');
             final String tag = safePrev.isEmpty ? 'v1' : safePrev;
             final File bak = File('${configFile.path}.pre-$tag.bak');
             if (!bak.existsSync()) {
@@ -194,7 +285,7 @@ class DaemonConfigManager {
 
           final Map<String, dynamic> sanitized =
               _store.migrateAndSanitize(unsealed);
-          _cached = sanitized;
+          _refreshHotCache(sanitized);
 
           // Persist back if migrated or if DPAPI sealing is available for plaintext secrets.
           final bool canSeal = nativeApi.dpapiSeal('probe') != null;
@@ -261,7 +352,7 @@ class DaemonConfigManager {
       } catch (_) {}
       rethrow;
     }
-    _cached = sanitized;
+    _refreshHotCache(sanitized);
     _revision++;
     _notifyListeners(sanitized);
   }

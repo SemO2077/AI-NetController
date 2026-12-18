@@ -19,6 +19,7 @@ import {
 } from '../utils/binaryFramer';
 import { inspectCommandSecurity } from '../services/securityService';
 import { translations } from '../i18n/translations';
+import { useUIStore, ATMOSPHERE_THEMES } from '../store/uiStore';
 
 let totalTests = 0;
 let passedTests = 0;
@@ -357,6 +358,60 @@ console.log('================================================================\n'
       bgKeys.length === enKeys.length,
     'Pillar 22 (i18n Locale Parity)',
     `All ${enKeys.length} translation keys have complete, non-empty BG and EN coverage`
+  );
+}
+
+// ==========================================
+// PILLAR 23: CYBER-GLASS STUDIO, THEMES & THEME CODE CODEC
+// ==========================================
+{
+  const initialState = useUIStore.getState();
+  assert(
+    initialState.themeMode === 'dark' &&
+      initialState.ambientMode === 'caustics' &&
+      initialState.rimStyle === 'chromatic' &&
+      ATMOSPHERE_THEMES.length === 8,
+    'Pillar 23 (Cyber-Glass Defaults & Atmosphere Count)',
+    'Default Cyber-Glass polarity, caustics backdrop, chromatic rim, and 8 Atmosphere presets verified'
+  );
+
+  // Cycle theme modes: dark -> amoled -> light -> dark
+  initialState.setThemeMode('dark');
+  useUIStore.getState().cycleThemeMode();
+  const afterOne = useUIStore.getState().themeMode;
+  useUIStore.getState().cycleThemeMode();
+  const afterTwo = useUIStore.getState().themeMode;
+  useUIStore.getState().cycleThemeMode();
+  const afterThree = useUIStore.getState().themeMode;
+  assert(
+    afterOne === 'amoled' && afterTwo === 'light' && afterThree === 'dark',
+    'Pillar 23 (Theme Polarity Cycling)',
+    'cycleThemeMode transitions cleanly through dark -> amoled -> light -> dark'
+  );
+
+  // Apply Atmosphere theme + export/import ThemeCode round-trip
+  useUIStore.getState().applyAtmosphereTheme('obsidian_chrome');
+  const stealthState = useUIStore.getState();
+  assert(
+    stealthState.themeMode === 'amoled' && stealthState.ambientMode === 'starfield',
+    'Pillar 23 (Atmosphere Preset Application)',
+    'Applying Atmosphere preset configures polarity, accent, glass, rim, and backdrop atomically'
+  );
+
+  const exportedCode = useUIStore.getState().exportThemeCode();
+  useUIStore.getState().randomizeAppearance();
+  const importRes = useUIStore.getState().importThemeCode(exportedCode);
+  const restoredState = useUIStore.getState();
+  const invalidRes = useUIStore.getState().importThemeCode('NOT_A_VALID_THEME_CODE');
+
+  assert(
+    exportedCode.startsWith('AINET1:') &&
+      importRes.ok &&
+      restoredState.themeMode === 'amoled' &&
+      restoredState.ambientMode === 'starfield' &&
+      !invalidRes.ok,
+    'Pillar 23 (AINET1 Theme Code Round-Trip & Guard)',
+    'Theme Code encodes, restores preset state faithfully, and rejects malformed codes'
   );
 }
 

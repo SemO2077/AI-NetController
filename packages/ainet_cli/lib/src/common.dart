@@ -7,7 +7,7 @@ import 'package:path/path.dart' as p;
 const String kDefaultGithubRepo = 'SemO2077/AI-NetController';
 const String kDefaultGitlabHost = 'https://gitlab.com';
 const String kDefaultGitlabProject = '88645417';
-const String kDefaultReleaseTag = 'v0.130.0';
+const String kDefaultReleaseTag = 'v0.140.0';
 
 final RegExp kSemverTagRe = RegExp(
   r'^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$',
@@ -202,7 +202,7 @@ String formatBetaLabel(String tag) {
         : ver;
     return (versionName: name, versionCode: code);
   }
-  return (versionName: ver, versionCode: 130000);
+  return (versionName: ver, versionCode: 140000);
 }
 
 /// Formats byte count cleanly as `X.XX MB` or `X.X KB`.

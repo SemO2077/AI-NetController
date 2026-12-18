@@ -23,18 +23,36 @@ void main() {
     });
 
     test('real ainet_native.dll FFI bindings work end-to-end when built', () async {
-      final String candidate = p.normalize(p.join(
-        Directory.current.path,
-        '..',
-        '..',
-        '..',
-        'native',
-        'win',
-        'ainet_native',
-        'build',
-        'ainet_native.dll',
-      ));
-      if (!Platform.isWindows || !File(candidate).existsSync()) {
+      final List<String> candidates = <String>[
+        p.normalize(p.join(
+          Directory.current.path,
+          '..',
+          '..',
+          '..',
+          'native',
+          'win',
+          'ainet_native',
+          'build',
+          'Release',
+          'ainet_native.dll',
+        )),
+        p.normalize(p.join(
+          Directory.current.path,
+          '..',
+          '..',
+          '..',
+          'native',
+          'win',
+          'ainet_native',
+          'build',
+          'ainet_native.dll',
+        )),
+      ];
+      final String? candidate = candidates.cast<String?>().firstWhere(
+            (String? c) => c != null && File(c).existsSync(),
+            orElse: () => null,
+          );
+      if (!Platform.isWindows || candidate == null) {
         // Gracefully skip if DLL not built in CI environment
         return;
       }

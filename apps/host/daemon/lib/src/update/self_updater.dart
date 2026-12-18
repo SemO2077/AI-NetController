@@ -23,7 +23,7 @@ const int kExitCodeApplyUpdate = 42;
 class SelfUpdater {
   SelfUpdater({
     required this.installDir,
-    this.appVersion = '0.130.0',
+    this.appVersion = '0.140.0',
     this.publicKeyB64 = kDefaultReleaseManifestEd25519PubkeyB64,
     Directory? releasesSearchDir,
     UpdateTransport? transport,
@@ -33,11 +33,31 @@ class SelfUpdater {
           publicKeyB64: publicKeyB64,
         );
 
+  static const int maxZipEntries = 4096;
+  static const int maxZipTotalBytes = 512 * 1024 * 1024;
+  static final RegExp _leadingVRe = RegExp(r'^v');
+  static final RegExp _safeVerRe = RegExp(r'^[A-Za-z0-9._-]{1,64}$');
+
   final Directory installDir;
   final String appVersion;
   final String publicKeyB64;
   final Directory? _releasesSearchDir;
   final MultiMirrorReleaseFetcher _fetcher;
+
+  Map<String, dynamic>? _cachedStatus;
+  int _cachedStatusAtMs = 0;
+  String? _cachedManifestKey;
+  ({ReleaseManifest manifest, Map<String, dynamic> rawManifest, String signatureB64})?
+      _cachedLocalManifest;
+
+  void close() => _fetcher.close();
+
+  void invalidateCache() {
+    _cachedStatus = null;
+    _cachedStatusAtMs = 0;
+    _cachedManifestKey = null;
+    _cachedLocalManifest = null;
+  }
 
   static Directory resolveDefaultInstallDir({Map<String, String>? environment}) {
     final Map<String, String> env = environment ?? Platform.environment;
@@ -73,7 +93,14 @@ class SelfUpdater {
   }
 
   /// Reads A/B shim state files (`current.json`, `pending.json`, `previous.json`, `update_state.json`).
-  Map<String, dynamic> getUpdateStatus() {
+  Map<String, dynamic> getUpdateStatus({bool forceRefresh = false}) {
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!forceRefresh &&
+        _cachedStatus != null &&
+        (nowMs - _cachedStatusAtMs) < 2000) {
+      return Map<String, dynamic>.from(_cachedStatus!);
+    }
+
     Map<String, dynamic>? readJson(String name) {
       final File f = File(p.join(installDir.path, name));
       if (!f.existsSync()) return null;
@@ -97,7 +124,7 @@ class SelfUpdater {
         ? pend!['bootAttempts'] as int
         : 0;
 
-    return <String, dynamic>{
+    final Map<String, dynamic> res = <String, dynamic>{
       'install_dir': installDir.path,
       'state': stateStr,
       'current_version': cur?['version'],
@@ -116,6 +143,9 @@ class SelfUpdater {
           : (state?['lastEvent']?.toString() ?? ''),
       'update_state': state ?? <String, dynamic>{},
     };
+    _cachedStatus = res;
+    _cachedStatusAtMs = nowMs;
+    return Map<String, dynamic>.from(res);
   }
 
   /// Scans local `public/releases` and `<installDir>/updates` for the newest
@@ -128,9 +158,10 @@ class SelfUpdater {
       Directory(p.join(installDir.path, 'updates')),
     ];
 
-    final List<({String ver, ReleaseManifest manifest, Map<String, dynamic> raw, String sig})>
-        candidates =
-        <({String ver, ReleaseManifest manifest, Map<String, dynamic> raw, String sig})>[];
+    final List<({File manFile, File sigFile, FileStat manStat, FileStat sigStat})>
+        discovered =
+        <({File manFile, File sigFile, FileStat manStat, FileStat sigStat})>[];
+    final StringBuffer sigKey = StringBuffer();
 
     for (final Directory root in roots) {
       if (!root.existsSync()) continue;
@@ -141,37 +172,80 @@ class SelfUpdater {
         final File sigFile =
             File(p.join(ent.parent.path, 'RELEASE_MANIFEST.json.sig'));
         if (!sigFile.existsSync()) continue;
-        try {
-          final Uint8List rawBytes = ent.readAsBytesSync();
-          final String sig = sigFile.readAsStringSync().trim();
-          final ReleaseManifest parsed = verifyAndParseManifest(
-            rawManifestBytes: rawBytes,
-            signatureB64: sig,
-            publicKeyB64: publicKeyB64,
-            sourceMirror: 'local',
-          );
-          final Map<String, dynamic> rawMap =
-              Map<String, dynamic>.from(jsonDecode(utf8.decode(rawBytes)) as Map);
-          candidates.add((
-            ver: parsed.version.replaceFirst(RegExp(r'^v'), ''),
-            manifest: parsed,
-            raw: rawMap,
-            sig: sig,
-          ));
-        } catch (_) {
-          continue;
-        }
+        final FileStat manSt = ent.statSync();
+        final FileStat sigSt = sigFile.statSync();
+        discovered.add((
+          manFile: ent,
+          sigFile: sigFile,
+          manStat: manSt,
+          sigStat: sigSt,
+        ));
+        sigKey
+          ..write(ent.path)
+          ..write('|')
+          ..write(manSt.size)
+          ..write('|')
+          ..write(manSt.modified.millisecondsSinceEpoch)
+          ..write('|')
+          ..write(sigSt.size)
+          ..write('|')
+          ..write(sigSt.modified.millisecondsSinceEpoch)
+          ..write(';');
       }
     }
 
-    if (candidates.isEmpty) return null;
+    final String keyStr = sigKey.toString();
+    if (keyStr.isEmpty) {
+      _cachedManifestKey = '';
+      _cachedLocalManifest = null;
+      return null;
+    }
+    if (_cachedManifestKey == keyStr && _cachedLocalManifest != null) {
+      return _cachedLocalManifest;
+    }
+
+    final List<({String ver, ReleaseManifest manifest, Map<String, dynamic> raw, String sig})>
+        candidates =
+        <({String ver, ReleaseManifest manifest, Map<String, dynamic> raw, String sig})>[];
+
+    for (final entry in discovered) {
+      try {
+        final Uint8List rawBytes = entry.manFile.readAsBytesSync();
+        final String sig = entry.sigFile.readAsStringSync().trim();
+        final ReleaseManifest parsed = verifyAndParseManifest(
+          rawManifestBytes: rawBytes,
+          signatureB64: sig,
+          publicKeyB64: publicKeyB64,
+          sourceMirror: 'local',
+        );
+        final Map<String, dynamic> rawMap =
+            Map<String, dynamic>.from(jsonDecode(utf8.decode(rawBytes)) as Map);
+        candidates.add((
+          ver: parsed.version.replaceFirst(_leadingVRe, ''),
+          manifest: parsed,
+          raw: rawMap,
+          sig: sig,
+        ));
+      } catch (_) {
+        continue;
+      }
+    }
+
+    if (candidates.isEmpty) {
+      _cachedManifestKey = keyStr;
+      _cachedLocalManifest = null;
+      return null;
+    }
     candidates.sort((a, b) => compareSemver(b.ver, a.ver));
     final best = candidates.first;
-    return (
+    final res = (
       manifest: best.manifest,
       rawManifest: best.raw,
       signatureB64: best.sig,
     );
+    _cachedManifestKey = keyStr;
+    _cachedLocalManifest = res;
+    return res;
   }
 
   /// Fetches and Ed25519-verifies a manifest from [manifestUrl] (+ optional [sigUrl]).
@@ -248,9 +322,8 @@ class SelfUpdater {
     }
 
     final String rawVer =
-        verified.version.trim().replaceFirst(RegExp(r'^v'), '');
-    if (SemVer.tryParse(rawVer) == null ||
-        !RegExp(r'^[A-Za-z0-9._-]{1,64}$').hasMatch(rawVer)) {
+        verified.version.trim().replaceFirst(_leadingVRe, '');
+    if (SemVer.tryParse(rawVer) == null || !_safeVerRe.hasMatch(rawVer)) {
       throw FormatException('Invalid manifest version: $rawVer');
     }
 
@@ -303,7 +376,7 @@ class SelfUpdater {
       }
 
       if (fname.toLowerCase().endsWith('.zip')) {
-        _safeExtractZip(stagedArchive, stageDir);
+        safeExtractZip(stagedArchive, stageDir);
         try {
           stagedArchive.deleteSync();
         } catch (_) {}
@@ -358,6 +431,7 @@ class SelfUpdater {
           'updatedAt': nowSec,
         },
       );
+      invalidateCache();
 
       return <String, dynamic>{
         'ok': true,
@@ -374,13 +448,22 @@ class SelfUpdater {
     }
   }
 
-  /// Safely extracts a ZIP archive with strict ZipSlip path containment checks.
-  static void _safeExtractZip(File zipFile, Directory destDir) {
+  /// Safely extracts a ZIP archive with ZipSlip, symlink, file-count, and zip-bomb caps.
+  static void safeExtractZip(File zipFile, Directory destDir) {
     final String destRoot = p.canonicalize(destDir.path);
     final InputFileStream inputStream = InputFileStream(zipFile.path);
     try {
       final Archive archive = ZipDecoder().decodeBuffer(inputStream);
+      if (archive.files.length > maxZipEntries) {
+        throw FormatException(
+          'ZIP archive exceeds maximum entry count ($maxZipEntries)',
+        );
+      }
+      int totalExtractedBytes = 0;
       for (final ArchiveFile entry in archive.files) {
+        if (entry.isSymbolicLink || ((entry.mode & 0xF000) == 0xA000)) {
+          throw FormatException('Symbolic link blocked in ZIP: ${entry.name}');
+        }
         final String normName = entry.name.replaceAll('\\', '/');
         if (normName.isEmpty ||
             normName.startsWith('/') ||
@@ -392,6 +475,11 @@ class SelfUpdater {
           throw FormatException('ZipSlip traversal blocked: ${entry.name}');
         }
         if (entry.isFile) {
+          if (totalExtractedBytes + entry.size > maxZipTotalBytes) {
+            throw FormatException(
+              'ZIP extracted payload exceeds $maxZipTotalBytes byte safety limit',
+            );
+          }
           final File outFile = File(targetPath);
           outFile.parent.createSync(recursive: true);
           final OutputFileStream outStream = OutputFileStream(outFile.path);
@@ -399,6 +487,12 @@ class SelfUpdater {
             entry.writeContent(outStream);
           } finally {
             outStream.closeSync();
+          }
+          totalExtractedBytes += outFile.lengthSync();
+          if (totalExtractedBytes > maxZipTotalBytes) {
+            throw FormatException(
+              'ZIP extracted payload exceeds $maxZipTotalBytes byte safety limit',
+            );
           }
         } else {
           Directory(targetPath).createSync(recursive: true);

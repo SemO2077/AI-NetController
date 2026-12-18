@@ -12,7 +12,7 @@ import '../protocol/constants.dart';
 /// `require_aead: true`, `require_tls: false`).
 class HostConfigStore {
   static const int currentSchemaVersion = 2;
-  static const String defaultAppVersion = '0.130.0';
+  static const String defaultAppVersion = '0.140.0';
   static const int defaultPinTtlSeconds = 900;
 
   static const Set<String> _weakPins = <String>{

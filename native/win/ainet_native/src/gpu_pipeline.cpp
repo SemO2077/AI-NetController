@@ -701,10 +701,15 @@ struct AinetCaptureSession {
   std::vector<AinetDirtyRect> dirty_coalesced_scratch;
   std::vector<Box> dirty_box_scratch;
   std::vector<Box> dirty_merged_scratch;
+  HANDLE high_res_timer = nullptr;
 
   ~AinetCaptureSession() {
     releaseEncoder();
     releaseDuplication();
+    if (high_res_timer) {
+      ::CloseHandle(high_res_timer);
+      high_res_timer = nullptr;
+    }
     if (mf_started) {
       ::MFShutdown();
       mf_started = false;
@@ -894,6 +899,7 @@ struct AinetCaptureSession {
 
     vp.Reset();
     vp_enum.Reset();
+    cursor_in_view.Reset();
     vp_in_mirror_view.Reset();
     vp_in_mirror_tex.Reset();
     vp_in_mirror_fmt = DXGI_FORMAT_UNKNOWN;
@@ -1516,6 +1522,9 @@ struct AinetCaptureSession {
     BYTE* ptr = nullptr;
     DWORD curLen = 0;
     if (SUCCEEDED(contig->Lock(&ptr, nullptr, &curLen)) && ptr && curLen > 0) {
+      while (pending_queue.size() >= kOutRingSize) {
+        pending_queue.pop_front();
+      }
       const size_t idx = out_ring_next % kOutRingSize;
       out_ring_next = (out_ring_next + 1) % kOutRingSize;
       out_ring[idx].assign(ptr, ptr + curLen);
@@ -1528,12 +1537,24 @@ struct AinetCaptureSession {
     return false;
   }
 
+  void ensureHighResTimer() noexcept {
+    if (high_res_timer) return;
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    constexpr DWORD kHighResFlag = 0x00000002;
+#else
+    constexpr DWORD kHighResFlag = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+#endif
+    high_res_timer = ::CreateWaitableTimerExW(
+        nullptr, nullptr, kHighResFlag, TIMER_ALL_ACCESS);
+  }
+
   void drainAsyncEvents(int waitMs, bool stopOnOutput = false) {
     if (!mft_is_async || !event_gen) return;
     const auto deadline =
         (waitMs > 0)
             ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs))
             : std::chrono::steady_clock::time_point{};
+    int spins = 0;
     for (;;) {
       ComPtr<IMFMediaEvent> ev;
       HRESULT hr = event_gen->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.ReleaseAndGetAddressOf());
@@ -1555,16 +1576,33 @@ struct AinetCaptureSession {
       if (waitMs <= 0) break;
       if (stopOnOutput && !pending_queue.empty()) break;
       if (need_input_credits > 0 && !pending_queue.empty()) break;
-      if (std::chrono::steady_clock::now() >= deadline) break;
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) break;
+      if (spins < 2) {
+        ++spins;
+        ::SwitchToThread();
+        continue;
+      }
+      ensureHighResTimer();
+      if (high_res_timer) {
+        const auto remUs =
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+        const int64_t waitUs = std::clamp<int64_t>(remUs, 100, 500);
+        LARGE_INTEGER li{};
+        li.QuadPart = -(waitUs * 10LL);
+        if (::SetWaitableTimerEx(high_res_timer, &li, 0, nullptr, nullptr, nullptr, 0)) {
+          ::WaitForSingleObject(high_res_timer, 2);
+          continue;
+        }
+      }
       std::this_thread::sleep_for(std::chrono::microseconds(250));
     }
   }
 
   ComPtr<IMFSample> wrapNv12TextureAsSample(ID3D11Texture2D* nv12Tex, int64_t pts100ns, int64_t dur100ns) {
-    ComPtr<IMFSample> sample;
-    if (FAILED(::MFCreateSample(sample.ReleaseAndGetAddressOf()))) return nullptr;
-
     if (mft_d3d_aware) {
+      ComPtr<IMFSample> sample;
+      if (FAILED(::MFCreateSample(sample.ReleaseAndGetAddressOf()))) return nullptr;
       ComPtr<IMFMediaBuffer> dxgiBuf;
       HRESULT hr = ::MFCreateDXGISurfaceBuffer(
           __uuidof(ID3D11Texture2D), nv12Tex, 0, FALSE, dxgiBuf.ReleaseAndGetAddressOf());
@@ -1616,22 +1654,27 @@ struct AinetCaptureSession {
         reusable_sw_bytes = nv12Bytes;
       }
     }
+    ComPtr<IMFSample> sample;
     if (reusable_sw_buf && reusable_sw_sample) {
       BYTE* dst = nullptr;
       if (SUCCEEDED(reusable_sw_buf->Lock(&dst, nullptr, nullptr)) && dst) {
         const auto* src = static_cast<const uint8_t*>(mapped.pData);
-        const uint32_t totalRows = h + h / 2;
-        for (uint32_t row = 0; row < totalRows; ++row) {
-          std::memcpy(dst + row * w, src + row * mapped.RowPitch, w);
+        if (mapped.RowPitch == w) {
+          std::memcpy(dst, src, nv12Bytes);
+        } else {
+          const uint32_t totalRows = h + h / 2;
+          for (uint32_t row = 0; row < totalRows; ++row) {
+            std::memcpy(dst + row * w, src + row * mapped.RowPitch, w);
+          }
         }
         reusable_sw_buf->Unlock();
         reusable_sw_buf->SetCurrentLength(nv12Bytes);
         sample = reusable_sw_sample;
+        sample->SetSampleTime(pts100ns);
+        sample->SetSampleDuration(dur100ns);
       }
     }
     d3d_context->Unmap(nv12_staging.Get(), 0);
-    sample->SetSampleTime(pts100ns);
-    sample->SetSampleDuration(dur100ns);
     return sample;
   }
 
@@ -1794,6 +1837,10 @@ AINET_API int32_t AINET_CALL ainet_capture_reconfigure(
       session->enc_height = newEncH;
       session->vp.Reset();
       session->vp_enum.Reset();
+      session->cursor_in_view.Reset();
+      session->vp_in_mirror_view.Reset();
+      session->vp_in_mirror_tex.Reset();
+      session->vp_in_mirror_fmt = DXGI_FORMAT_UNKNOWN;
       session->nv12_pool.clear();
       session->nv12_staging.Reset();
       session->vp_src_w = 0;
@@ -2120,8 +2167,14 @@ AINET_API int32_t AINET_CALL ainet_capture_dirty_jpeg(
 
   struct FrameReleaser {
     IDXGIOutputDuplication* d = nullptr;
+    void releaseNow() noexcept {
+      if (d) {
+        d->ReleaseFrame();
+        d = nullptr;
+      }
+    }
     ~FrameReleaser() {
-      if (d) d->ReleaseFrame();
+      releaseNow();
     }
   } rel{session->dupl.Get()};
 
@@ -2194,7 +2247,7 @@ AINET_API int32_t AINET_CALL ainet_capture_dirty_jpeg(
       x0 = std::min(x0, r.x);
       y0 = std::min(y0, r.y);
       x1 = std::max(x1, r.x + r.width);
-      y1 = std::max(y1, r.y + r.height);
+      y1 = std::max(y1, r.height + r.y);
     }
     cropX = x0;
     cropY = y0;
@@ -2204,45 +2257,63 @@ AINET_API int32_t AINET_CALL ainet_capture_dirty_jpeg(
         static_cast<UINT>(cropX), static_cast<UINT>(cropY), 0,
         static_cast<UINT>(cropX + cropW), static_cast<UINT>(cropY + cropH), 1};
     session->d3d_context->CopySubresourceRegion(
-        session->bgra_staging.Get(), 0, static_cast<UINT>(cropX), static_cast<UINT>(cropY), 0,
+        session->bgra_staging.Get(), 0, 0, 0, 0,
         desktopTex.Get(), 0, &box);
   } else {
     isFullFrame = true;
     session->d3d_context->CopyResource(session->bgra_staging.Get(), desktopTex.Get());
   }
+  desktopTex.Reset();
+  res.Reset();
+  // Release DXGI desktop surface before CPU Map + WIC JPEG compression so DWM never stalls.
+  rel.releaseNow();
 
   D3D11_MAPPED_SUBRESOURCE mapped{};
   if (FAILED(session->d3d_context->Map(session->bgra_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
     return AINET_ERR_OS_FAILED;
   }
 
-  const uint32_t rowBytes = static_cast<uint32_t>(cropW) * 4;
-  session->temp_bgra_buf.resize(static_cast<size_t>(rowBytes) * cropH);
-  const auto* base = static_cast<const uint8_t*>(mapped.pData);
-  for (int32_t row = 0; row < cropH; ++row) {
-    const uint8_t* srcRow = base + static_cast<size_t>(cropY + row) * mapped.RowPitch + static_cast<size_t>(cropX) * 4;
-    uint8_t* dstRow = session->temp_bgra_buf.data() + static_cast<size_t>(row) * rowBytes;
-    std::memcpy(dstRow, srcRow, rowBytes);
-    if (tdesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+  const int32_t quality = jpeg_quality > 0 ? jpeg_quality : 85;
+  uint32_t jpegLen = 0;
+  if (tdesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+    session->has_first_frame = true;
+    hr = encodeBgraToJpeg(
+        session->wic_factory.Get(),
+        static_cast<const uint8_t*>(mapped.pData),
+        static_cast<uint32_t>(cropW),
+        static_cast<uint32_t>(cropH),
+        mapped.RowPitch,
+        quality,
+        out_jpeg_buf,
+        out_jpeg_capacity,
+        &jpegLen);
+    session->d3d_context->Unmap(session->bgra_staging.Get(), 0);
+  } else {
+    const uint32_t rowBytes = static_cast<uint32_t>(cropW) * 4;
+    session->temp_bgra_buf.resize(static_cast<size_t>(rowBytes) * cropH);
+    const auto* base = static_cast<const uint8_t*>(mapped.pData);
+    for (int32_t row = 0; row < cropH; ++row) {
+      const uint8_t* srcRow = base + static_cast<size_t>(row) * mapped.RowPitch;
+      uint8_t* dstRow = session->temp_bgra_buf.data() + static_cast<size_t>(row) * rowBytes;
+      std::memcpy(dstRow, srcRow, rowBytes);
       for (uint32_t px = 0; px < rowBytes; px += 4) {
         std::swap(dstRow[px], dstRow[px + 2]);
       }
     }
-  }
-  session->d3d_context->Unmap(session->bgra_staging.Get(), 0);
-  session->has_first_frame = true;
+    session->d3d_context->Unmap(session->bgra_staging.Get(), 0);
+    session->has_first_frame = true;
 
-  uint32_t jpegLen = 0;
-  hr = encodeBgraToJpeg(
-      session->wic_factory.Get(),
-      session->temp_bgra_buf.data(),
-      static_cast<uint32_t>(cropW),
-      static_cast<uint32_t>(cropH),
-      rowBytes,
-      jpeg_quality > 0 ? jpeg_quality : 85,
-      out_jpeg_buf,
-      out_jpeg_capacity,
-      &jpegLen);
+    hr = encodeBgraToJpeg(
+        session->wic_factory.Get(),
+        session->temp_bgra_buf.data(),
+        static_cast<uint32_t>(cropW),
+        static_cast<uint32_t>(cropH),
+        rowBytes,
+        quality,
+        out_jpeg_buf,
+        out_jpeg_capacity,
+        &jpegLen);
+  }
   if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)) {
     if (out_info) out_info->jpeg_bytes_written = jpegLen;
     return AINET_ERR_BUFFER_TOO_SMALL;
@@ -2291,8 +2362,14 @@ AINET_API int32_t AINET_CALL ainet_capture_grab_thumbnail_bgra(
 
   struct FrameReleaser {
     IDXGIOutputDuplication* d = nullptr;
+    void releaseNow() noexcept {
+      if (d) {
+        d->ReleaseFrame();
+        d = nullptr;
+      }
+    }
     ~FrameReleaser() {
-      if (d) d->ReleaseFrame();
+      releaseNow();
     }
   } rel{session->dupl.Get()};
 

@@ -18,6 +18,9 @@ class HostMemoryStore {
   final int Function() _nowMs;
   Future<void> _writeQueue = Future<void>.value();
   static final Random _rnd = Random.secure();
+  Map<String, HostAiMemory>? _cachedAll;
+  DateTime? _cachedModified;
+  int _cachedSize = -1;
 
   HostMemoryStore(this.file, {int Function()? nowMs})
       : _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch);
@@ -38,10 +41,26 @@ class HostMemoryStore {
   }
 
   Map<String, HostAiMemory> _readAllSync() {
-    if (!file.existsSync()) return <String, HostAiMemory>{};
+    if (!file.existsSync()) {
+      _cachedAll = <String, HostAiMemory>{};
+      _cachedModified = null;
+      _cachedSize = -1;
+      return <String, HostAiMemory>{};
+    }
     try {
+      final FileStat st = file.statSync();
+      if (_cachedAll != null &&
+          _cachedModified == st.modified &&
+          _cachedSize == st.size) {
+        return Map<String, HostAiMemory>.from(_cachedAll!);
+      }
       final String raw = file.readAsStringSync();
-      if (raw.trim().isEmpty) return <String, HostAiMemory>{};
+      if (raw.trim().isEmpty) {
+        _cachedAll = <String, HostAiMemory>{};
+        _cachedModified = st.modified;
+        _cachedSize = st.size;
+        return <String, HostAiMemory>{};
+      }
       final Object? decoded = jsonDecode(raw);
       if (decoded is! Map) return <String, HostAiMemory>{};
       final Map<String, HostAiMemory> out = <String, HostAiMemory>{};
@@ -50,6 +69,9 @@ class HostMemoryStore {
         if (!isSafeKey(key) || entry.value is! Map) continue;
         out[key] = HostAiMemory.fromJson(entry.value as Map<dynamic, dynamic>);
       }
+      _cachedAll = Map<String, HostAiMemory>.unmodifiable(out);
+      _cachedModified = st.modified;
+      _cachedSize = st.size;
       return out;
     } catch (_) {
       return <String, HostAiMemory>{};
@@ -71,7 +93,14 @@ class HostMemoryStore {
     try {
       tmp.writeAsStringSync(jsonText, flush: true);
       tmp.renameSync(file.path);
+      final FileStat st = file.statSync();
+      _cachedAll = Map<String, HostAiMemory>.unmodifiable(all);
+      _cachedModified = st.modified;
+      _cachedSize = st.size;
     } catch (_) {
+      _cachedAll = null;
+      _cachedModified = null;
+      _cachedSize = -1;
       try {
         if (tmp.existsSync()) tmp.deleteSync();
       } catch (_) {}

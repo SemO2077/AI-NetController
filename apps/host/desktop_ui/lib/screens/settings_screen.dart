@@ -89,9 +89,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
         final palette = CyberPalette.of(context);
         final d = controller.daemon;
 
-        return ListView(
+        return SingleChildScrollView(
       padding: const EdgeInsets.all(20),
-      children: <Widget>[
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
         GlassCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -276,6 +278,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 style: Theme.of(context).textTheme.titleMedium,
               ),
               const SizedBox(height: 12),
+              Text(
+                'CURATED ATMOSPHERES',
+                style: Theme.of(context).textTheme.labelSmall,
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  for (final preset in kDesktopAtmospherePresets)
+                    ChoiceChip(
+                      key: Key('desktop_atmo_${preset.id}'),
+                      selected: controller.activeAtmosphereId == preset.id,
+                      label: Text(preset.name),
+                      avatar: Container(
+                        width: 12,
+                        height: 12,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: preset.accent.resolvedPrimary(preset.themeMode),
+                        ),
+                      ),
+                      selectedColor: palette.primary.withValues(alpha: 0.24),
+                      onSelected: (_) =>
+                          controller.applyAtmospherePreset(preset.id),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
               Row(
                 children: <Widget>[
                   Expanded(
@@ -291,6 +322,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         value: AppThemeMode.dark,
                         icon: Icon(Icons.dark_mode, size: 15),
                         label: Text('Dark'),
+                      ),
+                      ButtonSegment<AppThemeMode>(
+                        value: AppThemeMode.amoled,
+                        icon: Icon(Icons.contrast_rounded, size: 15),
+                        label: Text('OLED'),
                       ),
                       ButtonSegment<AppThemeMode>(
                         value: AppThemeMode.daylight,
@@ -332,10 +368,56 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                 ],
               ),
+              const SizedBox(height: 14),
+              Text(
+                'RIM SPECULAR & CORNER GEOMETRY',
+                style: Theme.of(context).textTheme.labelSmall,
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  for (final rim in DesktopRimStyle.values)
+                    ChoiceChip(
+                      key: Key('desktop_rim_${rim.name}'),
+                      selected: controller.rimStyle == rim,
+                      label: Text('Rim: ${rim.label}'),
+                      onSelected: (_) => controller.setRimStyle(rim),
+                    ),
+                  for (final corner in DesktopCornerStyle.values)
+                    ChoiceChip(
+                      key: Key('desktop_corner_${corner.name}'),
+                      selected: controller.cornerStyle == corner,
+                      label: Text(corner.label),
+                      onSelected: (_) => controller.setCornerStyle(corner),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Text(
+                'LIVE BACKGROUND ENGINE',
+                style: Theme.of(context).textTheme.labelSmall,
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  for (final mode in DesktopBackdropMode.values)
+                    ChoiceChip(
+                      key: Key('desktop_backdrop_${mode.name}'),
+                      selected: controller.backdropMode == mode,
+                      label: Text(mode.label),
+                      onSelected: (_) => controller.setBackdropMode(mode),
+                    ),
+                ],
+              ),
             ],
           ),
         ),
       ],
+    ),
     );
       },
     );

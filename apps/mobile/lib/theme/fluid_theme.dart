@@ -1,26 +1,39 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../services/thermal_governor.dart';
 
 // =====================================================================
-// APPLE LIQUID GLASS DUAL-POLARITY & HERO ACCENT TOKENS
+// APPLE LIQUID GLASS DUAL-POLARITY + OLED & HERO ACCENT TOKENS
 // =====================================================================
 enum AppThemeMode {
   daylight(
     label: 'Bright Daylight',
+    shortLabel: 'Daylight',
     subtitle: 'Sunlit iOS 26 pastel-prism Liquid Glass',
   ),
   dark(
     label: 'Vibrant Dark',
+    shortLabel: 'Dark',
     subtitle: 'Luminous twilight indigo Liquid Glass',
+  ),
+  amoled(
+    label: 'Obsidian OLED',
+    shortLabel: 'OLED',
+    subtitle: 'True #000000 pitch-black neon prism glass',
   );
 
   final String label;
+  final String shortLabel;
   final String subtitle;
 
   const AppThemeMode({
     required this.label,
+    required this.shortLabel,
     required this.subtitle,
   });
+
+  bool get isAmoled => this == AppThemeMode.amoled;
+  bool get isDarkLike => this != AppThemeMode.daylight;
 }
 
 enum CyberAccentPreset {
@@ -77,6 +90,42 @@ enum CyberAccentPreset {
     accent: Color(0xFFFF2A6D),
     daylightPrimary: Color(0xFFD97706),
     daylightSecondary: Color(0xFFF97316),
+  ),
+  acid(
+    label: 'Acid Lime',
+    subtitle: 'High-Voltage Lime & Purple',
+    primary: Color(0xFFA3FF12),
+    secondary: Color(0xFFC084FC),
+    accent: Color(0xFF22D3EE),
+    daylightPrimary: Color(0xFF3F6212),
+    daylightSecondary: Color(0xFF6D28D9),
+  ),
+  crimson(
+    label: 'Crimson Magma',
+    subtitle: 'Molten Neon Crimson & Ember',
+    primary: Color(0xFFFF4D79),
+    secondary: Color(0xFFFF9248),
+    accent: Color(0xFFFBBF24),
+    daylightPrimary: Color(0xFFBE123C),
+    daylightSecondary: Color(0xFFC2410C),
+  ),
+  chrome(
+    label: 'Mercury Chrome',
+    subtitle: 'Polished Silver & Sky Specular',
+    primary: Color(0xFFE2E8F0),
+    secondary: Color(0xFF38BDF8),
+    accent: Color(0xFFC4B5FD),
+    daylightPrimary: Color(0xFF334155),
+    daylightSecondary: Color(0xFF0369A1),
+  ),
+  ultraviolet(
+    label: 'Ultra Vapor',
+    subtitle: 'Cyber Magenta & Hyper Cyan',
+    primary: Color(0xFFFF5CA8),
+    secondary: Color(0xFF22E6FF),
+    accent: Color(0xFFA78BFA),
+    daylightPrimary: Color(0xFFA21CAF),
+    daylightSecondary: Color(0xFF0E7490),
   );
 
   final String label;
@@ -122,6 +171,12 @@ enum GlassIntensity {
     subtitle: 'Ultra-clear prismatic refraction',
     blurSigma: 22.0,
     fillAlpha: 0.44,
+  ),
+  mercury(
+    label: 'Liquid Mercury',
+    subtitle: 'Dense chrome refraction & deep optical blur',
+    blurSigma: 26.0,
+    fillAlpha: 0.56,
   );
 
   final String label;
@@ -135,6 +190,273 @@ enum GlassIntensity {
     required this.blurSigma,
     required this.fillAlpha,
   });
+}
+
+enum AmbientBackdropMode {
+  caustics(label: 'Caustics', subtitle: 'Liquid light refractions'),
+  aurora(label: 'Aurora', subtitle: 'Drifting solar ribbons'),
+  fluid(label: 'Fluid', subtitle: 'Slow organic color blobs'),
+  cyber(label: 'Cyber Grid', subtitle: 'Perspective neon horizon'),
+  starfield(label: 'Starfield', subtitle: 'Deep space parallax warp'),
+  bokeh(label: 'Bokeh', subtitle: 'Luminous optical bokeh spheres'),
+  waves(label: 'Waves', subtitle: 'Harmonic interference ribbons'),
+  minimal(label: 'Minimal', subtitle: 'Zero-distraction solid canvas');
+
+  final String label;
+  final String subtitle;
+  const AmbientBackdropMode({required this.label, required this.subtitle});
+}
+
+enum GlassRimStyle {
+  chromatic(label: 'Chromatic', subtitle: 'Iridescent prism bevel'),
+  accent(label: 'Neon Accent', subtitle: 'Focused accent edge glow'),
+  frosted(label: 'Frosted Specular', subtitle: 'Clean white glass catchlight'),
+  minimal(label: 'Minimal', subtitle: 'Hairline structural divider');
+
+  final String label;
+  final String subtitle;
+  const GlassRimStyle({required this.label, required this.subtitle});
+}
+
+enum CornerStyle {
+  pill(label: 'Liquid Pill', cardRadius: 28.0),
+  squircle(label: 'Squircle', cardRadius: 20.0),
+  sharp(label: 'Cyber Sharp', cardRadius: 12.0);
+
+  final String label;
+  final double cardRadius;
+  const CornerStyle({required this.label, required this.cardRadius});
+}
+
+enum CardDensity {
+  spacious(label: 'Spacious', cardPadding: 18.0),
+  balanced(label: 'Balanced', cardPadding: 14.0),
+  compact(label: 'Compact', cardPadding: 10.0);
+
+  final String label;
+  final double cardPadding;
+  const CardDensity({required this.label, required this.cardPadding});
+}
+
+enum BackdropSpeed {
+  still(label: 'Still', speedMultiplier: 0.0),
+  calm(label: 'Calm', speedMultiplier: 0.55),
+  live(label: 'Live', speedMultiplier: 1.0),
+  energetic(label: 'Energetic', speedMultiplier: 1.65);
+
+  final String label;
+  final double speedMultiplier;
+  const BackdropSpeed({required this.label, required this.speedMultiplier});
+}
+
+enum BackdropIntensity {
+  subtle(label: 'Subtle', opacityMultiplier: 0.55),
+  vivid(label: 'Vivid', opacityMultiplier: 1.0),
+  bold(label: 'Bold', opacityMultiplier: 1.45);
+
+  final String label;
+  final double opacityMultiplier;
+  const BackdropIntensity({
+    required this.label,
+    required this.opacityMultiplier,
+  });
+}
+
+enum UiHandedness {
+  right(label: 'Right Thumb'),
+  left(label: 'Left Thumb'),
+  center(label: 'Centered');
+
+  final String label;
+  const UiHandedness({required this.label});
+}
+
+enum CardDoubleTapAction {
+  stream(label: 'Stream Desktop'),
+  terminal(label: 'Open Terminal'),
+  expand(label: 'Expand Preview'),
+  none(label: 'Disabled');
+
+  final String label;
+  const CardDoubleTapAction({required this.label});
+}
+
+@immutable
+class AtmosphereTheme {
+  final String id;
+  final String name;
+  final String tagline;
+  final AppThemeMode themeMode;
+  final CyberAccentPreset accent;
+  final GlassIntensity glassIntensity;
+  final AmbientBackdropMode ambientMode;
+  final GlassRimStyle rimStyle;
+  final CornerStyle cornerStyle;
+  final BackdropSpeed backdropSpeed;
+  final BackdropIntensity backdropIntensity;
+
+  const AtmosphereTheme({
+    required this.id,
+    required this.name,
+    required this.tagline,
+    required this.themeMode,
+    required this.accent,
+    required this.glassIntensity,
+    required this.ambientMode,
+    required this.rimStyle,
+    required this.cornerStyle,
+    required this.backdropSpeed,
+    required this.backdropIntensity,
+  });
+}
+
+const List<AtmosphereTheme> kAtmosphereThemes = <AtmosphereTheme>[
+  AtmosphereTheme(
+    id: 'neon_cyber',
+    name: 'Neon Cyber-Glass',
+    tagline: 'Prismatic violet, liquid caustics & chromatic rims',
+    themeMode: AppThemeMode.dark,
+    accent: CyberAccentPreset.violet,
+    glassIntensity: GlassIntensity.balanced,
+    ambientMode: AmbientBackdropMode.caustics,
+    rimStyle: GlassRimStyle.chromatic,
+    cornerStyle: CornerStyle.squircle,
+    backdropSpeed: BackdropSpeed.live,
+    backdropIntensity: BackdropIntensity.vivid,
+  ),
+  AtmosphereTheme(
+    id: 'obsidian_chrome',
+    name: 'Obsidian Chrome',
+    tagline: 'True OLED black + liquid mercury chrome bevels',
+    themeMode: AppThemeMode.amoled,
+    accent: CyberAccentPreset.chrome,
+    glassIntensity: GlassIntensity.mercury,
+    ambientMode: AmbientBackdropMode.starfield,
+    rimStyle: GlassRimStyle.frosted,
+    cornerStyle: CornerStyle.squircle,
+    backdropSpeed: BackdropSpeed.calm,
+    backdropIntensity: BackdropIntensity.vivid,
+  ),
+  AtmosphereTheme(
+    id: 'acid_overdrive',
+    name: 'Acid Overdrive',
+    tagline: 'High-voltage lime & ultraviolet 3D horizon grid',
+    themeMode: AppThemeMode.amoled,
+    accent: CyberAccentPreset.acid,
+    glassIntensity: GlassIntensity.ultra,
+    ambientMode: AmbientBackdropMode.cyber,
+    rimStyle: GlassRimStyle.accent,
+    cornerStyle: CornerStyle.sharp,
+    backdropSpeed: BackdropSpeed.energetic,
+    backdropIntensity: BackdropIntensity.bold,
+  ),
+  AtmosphereTheme(
+    id: 'solaris_magma',
+    name: 'Solaris Magma',
+    tagline: 'Molten crimson glass with harmonic plasma waves',
+    themeMode: AppThemeMode.dark,
+    accent: CyberAccentPreset.crimson,
+    glassIntensity: GlassIntensity.mercury,
+    ambientMode: AmbientBackdropMode.waves,
+    rimStyle: GlassRimStyle.chromatic,
+    cornerStyle: CornerStyle.squircle,
+    backdropSpeed: BackdropSpeed.live,
+    backdropIntensity: BackdropIntensity.bold,
+  ),
+  AtmosphereTheme(
+    id: 'abyssal_biolume',
+    name: 'Abyssal Biolume',
+    tagline: 'Bioluminescent emerald depth & organic fluid drift',
+    themeMode: AppThemeMode.dark,
+    accent: CyberAccentPreset.emerald,
+    glassIntensity: GlassIntensity.ultra,
+    ambientMode: AmbientBackdropMode.fluid,
+    rimStyle: GlassRimStyle.accent,
+    cornerStyle: CornerStyle.pill,
+    backdropSpeed: BackdropSpeed.calm,
+    backdropIntensity: BackdropIntensity.vivid,
+  ),
+  AtmosphereTheme(
+    id: 'daylight_prism',
+    name: 'Daylight Prism',
+    tagline: 'Sunlit iOS prism glass & soft pastel bokeh',
+    themeMode: AppThemeMode.daylight,
+    accent: CyberAccentPreset.cobalt,
+    glassIntensity: GlassIntensity.balanced,
+    ambientMode: AmbientBackdropMode.bokeh,
+    rimStyle: GlassRimStyle.frosted,
+    cornerStyle: CornerStyle.pill,
+    backdropSpeed: BackdropSpeed.calm,
+    backdropIntensity: BackdropIntensity.vivid,
+  ),
+  AtmosphereTheme(
+    id: 'vapor_sakura',
+    name: 'Vapor Sakura',
+    tagline: 'Cyber magenta shimmer with aurora borealis ribbon',
+    themeMode: AppThemeMode.dark,
+    accent: CyberAccentPreset.ultraviolet,
+    glassIntensity: GlassIntensity.balanced,
+    ambientMode: AmbientBackdropMode.aurora,
+    rimStyle: GlassRimStyle.chromatic,
+    cornerStyle: CornerStyle.pill,
+    backdropSpeed: BackdropSpeed.live,
+    backdropIntensity: BackdropIntensity.bold,
+  ),
+  AtmosphereTheme(
+    id: 'stealth_radar',
+    name: 'Stealth Radar',
+    tagline: 'Pitch-black zero-distraction tactical terminal glass',
+    themeMode: AppThemeMode.amoled,
+    accent: CyberAccentPreset.cyan,
+    glassIntensity: GlassIntensity.minimal,
+    ambientMode: AmbientBackdropMode.minimal,
+    rimStyle: GlassRimStyle.minimal,
+    cornerStyle: CornerStyle.sharp,
+    backdropSpeed: BackdropSpeed.still,
+    backdropIntensity: BackdropIntensity.subtle,
+  ),
+];
+
+/// Compact sharable theme codec (`AINET1:<base64url>`).
+class ThemeCodeCodec {
+  static const String prefix = 'AINET1:';
+
+  static String encode(Map<String, Object?> payload) {
+    final jsonStr = jsonEncode(payload);
+    final encoded = base64UrlEncode(utf8.encode(jsonStr)).replaceAll('=', '');
+    return '$prefix$encoded';
+  }
+
+  static Map<String, dynamic>? decode(String raw) {
+    final trimmed = raw.trim();
+    if (!trimmed.startsWith(prefix)) return null;
+    final b64 = trimmed.substring(prefix.length).trim();
+    if (b64.isEmpty) return null;
+    try {
+      final padLen = (4 - (b64.length % 4)) % 4;
+      final normalized = b64 + ('=' * padLen);
+      final bytes = base64Url.decode(normalized);
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is Map) {
+        return <String, dynamic>{
+          for (final entry in decoded.entries) entry.key.toString(): entry.value,
+        };
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+Color? parseHexColorOrNull(String? raw) {
+  if (raw == null) return null;
+  final trimmed = raw.trim().replaceFirst('#', '');
+  if (!RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(trimmed)) return null;
+  final val = int.tryParse(trimmed, radix: 16);
+  if (val == null) return null;
+  return Color(0xFF000000 | val);
 }
 
 /// Static legacy token aliases retained for backwards compatibility in tests.
@@ -163,6 +485,12 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
   final AppThemeMode themeMode;
   final CyberAccentPreset preset;
   final GlassIntensity glass;
+  final GlassRimStyle rimStyle;
+  final CornerStyle cornerStyle;
+  final CardDensity cardDensity;
+  final double glassBlurScale;
+  final String customPrimaryHex;
+  final String customSecondaryHex;
   final Color background;
   final Color surface;
   final Color surfaceElevated;
@@ -182,9 +510,15 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
   final bool thermalForceFlatAcrylic;
 
   const CyberPalette({
-    this.themeMode = AppThemeMode.daylight,
+    this.themeMode = AppThemeMode.dark,
     required this.preset,
     required this.glass,
+    this.rimStyle = GlassRimStyle.chromatic,
+    this.cornerStyle = CornerStyle.squircle,
+    this.cardDensity = CardDensity.balanced,
+    this.glassBlurScale = 1.0,
+    this.customPrimaryHex = '',
+    this.customSecondaryHex = '',
     required this.background,
     required this.surface,
     required this.surfaceElevated,
@@ -206,7 +540,45 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
 
   double get effectiveBlurSigma {
     if (thermalForceFlatAcrylic || glass.blurSigma <= 0.0) return 0.0;
-    return (glass.blurSigma * thermalBlurScale).clamp(0.0, glass.blurSigma);
+    final scaled = glass.blurSigma * glassBlurScale * thermalBlurScale;
+    return scaled.clamp(0.0, 36.0);
+  }
+
+  double get cardRadius => cornerStyle.cardRadius;
+  double get cardPadding => cardDensity.cardPadding;
+
+  List<Color> rimGradientColors({bool isSelected = false}) {
+    switch (rimStyle) {
+      case GlassRimStyle.chromatic:
+        return [
+          primary.withValues(alpha: isSelected ? 0.85 : 0.45),
+          secondary.withValues(alpha: isSelected ? 0.72 : 0.34),
+          accent.withValues(alpha: isSelected ? 0.65 : 0.25),
+        ];
+      case GlassRimStyle.accent:
+        return [
+          primary.withValues(alpha: isSelected ? 0.90 : 0.55),
+          primary.withValues(alpha: isSelected ? 0.55 : 0.22),
+          secondary.withValues(alpha: isSelected ? 0.72 : 0.32),
+        ];
+      case GlassRimStyle.frosted:
+        return isDaylight
+            ? [
+                Colors.white.withValues(alpha: 0.95),
+                Colors.white.withValues(alpha: 0.70),
+                primary.withValues(alpha: isSelected ? 0.35 : 0.14),
+              ]
+            : [
+                Colors.white.withValues(alpha: isSelected ? 0.52 : 0.28),
+                Colors.white.withValues(alpha: isSelected ? 0.22 : 0.10),
+                primary.withValues(alpha: isSelected ? 0.42 : 0.16),
+              ];
+      case GlassRimStyle.minimal:
+        return [
+          glassBorderIdle,
+          glassBorderIdle,
+        ];
+    }
   }
 
   /// Derives a thermally-adjusted palette that degrades blur and elevation
@@ -235,24 +607,43 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
   }
 
   bool get isDaylight => themeMode == AppThemeMode.daylight;
+  bool get isAmoled => themeMode == AppThemeMode.amoled;
   Brightness get brightness => isDaylight ? Brightness.light : Brightness.dark;
 
   factory CyberPalette.fromPreset(
     CyberAccentPreset preset, {
     GlassIntensity glass = GlassIntensity.balanced,
-    AppThemeMode themeMode = AppThemeMode.daylight,
+    AppThemeMode themeMode = AppThemeMode.dark,
+    GlassRimStyle rimStyle = GlassRimStyle.chromatic,
+    CornerStyle cornerStyle = CornerStyle.squircle,
+    CardDensity cardDensity = CardDensity.balanced,
+    double glassBlurScale = 1.0,
+    String customPrimaryHex = '',
+    String customSecondaryHex = '',
   }) {
+    final overridePrimary = parseHexColorOrNull(customPrimaryHex);
+    final overrideSecondary = parseHexColorOrNull(customSecondaryHex);
+    final safeBlurScale = glassBlurScale.isNaN
+        ? 1.0
+        : glassBlurScale.clamp(0.4, 1.6).toDouble();
+
     final isLight = themeMode == AppThemeMode.daylight;
     if (isLight) {
       return CyberPalette(
         themeMode: AppThemeMode.daylight,
         preset: preset,
         glass: glass,
+        rimStyle: rimStyle,
+        cornerStyle: cornerStyle,
+        cardDensity: cardDensity,
+        glassBlurScale: safeBlurScale,
+        customPrimaryHex: customPrimaryHex,
+        customSecondaryHex: customSecondaryHex,
         background: const Color(0xFFEEF2FF),
         surface: const Color(0xFFF7F8FF),
         surfaceElevated: const Color(0xFFFFFFFF),
-        primary: preset.daylightPrimary,
-        secondary: preset.daylightSecondary,
+        primary: overridePrimary ?? preset.daylightPrimary,
+        secondary: overrideSecondary ?? preset.daylightSecondary,
         accent: const Color(0xFFE11D48),
         success: const Color(0xFF047857),
         warning: const Color(0xFFB45309),
@@ -265,15 +656,49 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
       );
     }
 
+    if (themeMode == AppThemeMode.amoled) {
+      return CyberPalette(
+        themeMode: AppThemeMode.amoled,
+        preset: preset,
+        glass: glass,
+        rimStyle: rimStyle,
+        cornerStyle: cornerStyle,
+        cardDensity: cardDensity,
+        glassBlurScale: safeBlurScale,
+        customPrimaryHex: customPrimaryHex,
+        customSecondaryHex: customSecondaryHex,
+        background: const Color(0xFF000000),
+        surface: const Color(0xFF07080F),
+        surfaceElevated: const Color(0xFF101321),
+        primary: overridePrimary ?? preset.primary,
+        secondary: overrideSecondary ?? preset.secondary,
+        accent: preset.accent,
+        success: const Color(0xFF34D399),
+        warning: const Color(0xFFFBBF24),
+        sky: const Color(0xFF38BDF8),
+        textPrimary: const Color(0xFFFFFFFF),
+        textSecondary: const Color(0xFFC2CCEB),
+        textTertiary: const Color(0xFF8B97BF),
+        terminalBackground: const Color(0xE6020307),
+        terminalText: const Color(0xFFF1F5FF),
+      );
+    }
+
     return CyberPalette(
       themeMode: AppThemeMode.dark,
       preset: preset,
       glass: glass,
+      rimStyle: rimStyle,
+      cornerStyle: cornerStyle,
+      cardDensity: cardDensity,
+      glassBlurScale: safeBlurScale,
+      customPrimaryHex: customPrimaryHex,
+      customSecondaryHex: customSecondaryHex,
       background: const Color(0xFF090B1D),
       surface: const Color(0xFF141838),
       surfaceElevated: const Color(0xFF1C214A),
-      primary: preset.primary,
-      secondary: preset.secondary,
+      primary: overridePrimary ?? preset.primary,
+      secondary: overrideSecondary ?? preset.secondary,
       accent: preset.accent,
       success: const Color(0xFF34D399),
       warning: const Color(0xFFFBBF24),
@@ -288,7 +713,7 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
 
   static final CyberPalette defaultPalette = CyberPalette.fromPreset(
     CyberAccentPreset.violet,
-    themeMode: AppThemeMode.daylight,
+    themeMode: AppThemeMode.dark,
   );
 
   static CyberPalette of(BuildContext context) {
@@ -465,6 +890,12 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
     AppThemeMode? themeMode,
     CyberAccentPreset? preset,
     GlassIntensity? glass,
+    GlassRimStyle? rimStyle,
+    CornerStyle? cornerStyle,
+    CardDensity? cardDensity,
+    double? glassBlurScale,
+    String? customPrimaryHex,
+    String? customSecondaryHex,
     Color? background,
     Color? surface,
     Color? surfaceElevated,
@@ -487,6 +918,12 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
       themeMode: themeMode ?? this.themeMode,
       preset: preset ?? this.preset,
       glass: glass ?? this.glass,
+      rimStyle: rimStyle ?? this.rimStyle,
+      cornerStyle: cornerStyle ?? this.cornerStyle,
+      cardDensity: cardDensity ?? this.cardDensity,
+      glassBlurScale: glassBlurScale ?? this.glassBlurScale,
+      customPrimaryHex: customPrimaryHex ?? this.customPrimaryHex,
+      customSecondaryHex: customSecondaryHex ?? this.customSecondaryHex,
       background: background ?? this.background,
       surface: surface ?? this.surface,
       surfaceElevated: surfaceElevated ?? this.surfaceElevated,
@@ -515,6 +952,12 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
       themeMode: t < 0.5 ? themeMode : other.themeMode,
       preset: t < 0.5 ? preset : other.preset,
       glass: t < 0.5 ? glass : other.glass,
+      rimStyle: t < 0.5 ? rimStyle : other.rimStyle,
+      cornerStyle: t < 0.5 ? cornerStyle : other.cornerStyle,
+      cardDensity: t < 0.5 ? cardDensity : other.cardDensity,
+      glassBlurScale: glassBlurScale + (other.glassBlurScale - glassBlurScale) * t,
+      customPrimaryHex: t < 0.5 ? customPrimaryHex : other.customPrimaryHex,
+      customSecondaryHex: t < 0.5 ? customSecondaryHex : other.customSecondaryHex,
       background: Color.lerp(background, other.background, t)!,
       surface: Color.lerp(surface, other.surface, t)!,
       surfaceElevated: Color.lerp(surfaceElevated, other.surfaceElevated, t)!,
@@ -546,6 +989,12 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
         other.themeMode == themeMode &&
         other.preset == preset &&
         other.glass == glass &&
+        other.rimStyle == rimStyle &&
+        other.cornerStyle == cornerStyle &&
+        other.cardDensity == cardDensity &&
+        other.glassBlurScale == glassBlurScale &&
+        other.customPrimaryHex == customPrimaryHex &&
+        other.customSecondaryHex == customSecondaryHex &&
         other.background == background &&
         other.surface == surface &&
         other.surfaceElevated == surfaceElevated &&
@@ -570,6 +1019,12 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
         themeMode,
         preset,
         glass,
+        rimStyle,
+        cornerStyle,
+        cardDensity,
+        glassBlurScale,
+        customPrimaryHex,
+        customSecondaryHex,
         background,
         surface,
         surfaceElevated,

@@ -182,10 +182,16 @@ std::filesystem::path defaultInstallRoot() {
   if (len > 0 && len < MAX_PATH) {
     return fs::path(std::wstring(buf, len)) / L"Programs" / L"AI NetController";
   }
-  wchar_t exeBuf[MAX_PATH]{};
-  DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
-  if (exeLen > 0 && exeLen < MAX_PATH) {
-    return fs::path(std::wstring(exeBuf, exeLen)).parent_path();
+  std::vector<wchar_t> exeBuf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD exeLen = GetModuleFileNameW(
+        nullptr, exeBuf.data(), static_cast<DWORD>(exeBuf.size()));
+    if (exeLen == 0) break;
+    if (exeLen < exeBuf.size() && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+      return fs::path(std::wstring(exeBuf.data(), exeLen)).parent_path();
+    }
+    if (exeBuf.size() >= 32768) break;
+    exeBuf.resize(exeBuf.size() * 2, L'\0');
   }
   return fs::current_path();
 }

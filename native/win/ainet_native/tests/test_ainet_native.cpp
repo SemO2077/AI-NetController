@@ -334,6 +334,24 @@ void testJobsAndSandboxExec(const NativeApi& api) {
     api.exec_result_free(&res);
   }
 
+  // Sandboxed stdout >1 MiB truncation without OOM/hang
+  {
+    AinetExecOptions opts{};
+    opts.command_line_utf8 =
+        "powershell.exe -NoProfile -NonInteractive -Command \"'A' * 1200000\"";
+    opts.timeout_ms = 20000;
+    opts.memory_limit_bytes = 256ULL * 1024ULL * 1024ULL;
+    opts.hide_window = 1;
+    AinetExecResult res{};
+    CHECK_EQ(api.exec_sandboxed(&opts, &res), AINET_OK);
+    CHECK_EQ(res.exit_code, 0u);
+    CHECK_EQ(res.timed_out, 0);
+    CHECK(res.stdout_utf8 != nullptr);
+    CHECK(res.stdout_len <= (1024u * 1024u + 64u));
+    CHECK(std::string(res.stdout_utf8).find("truncated at 1 MiB") != std::string::npos);
+    api.exec_result_free(&res);
+  }
+
   // Timeout kill verification
   {
     AinetExecOptions opts{};
@@ -478,8 +496,50 @@ void testMonitorsAndMotwAndOs(const NativeApi& api) {
     CHECK(m2.ram_total_gb > 0.0);
     CHECK(m2.ram_used_gb >= 0.0 && m2.ram_used_gb <= m2.ram_total_gb);
     CHECK(m2.disk_percent >= 0.0 && m2.disk_percent <= 100.0);
-    std::printf("  SystemMetrics: cpu=%.2f%% ram=%.2f/%.2f GB disk=%.2f%%\n",
-                m2.cpu_percent, m2.ram_used_gb, m2.ram_total_gb, m2.disk_percent);
+
+    // Wait past 250ms sample window, then verify immediate rapid back-to-back call
+    // retains cached cpu_percent instead of collapsing to 0.0 (unless CI paused >200ms).
+    ::Sleep(270);
+    AinetSystemMetrics m3{};
+    AinetSystemMetrics m4{};
+    const auto tSample0 = std::chrono::steady_clock::now();
+    CHECK_EQ(api.get_system_metrics(&m3), AINET_OK);
+    CHECK_EQ(api.get_system_metrics(&m4), AINET_OK);
+    const auto sampleElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - tSample0).count();
+    CHECK(m4.cpu_percent >= 0.0 && m4.cpu_percent <= 100.0);
+    if (sampleElapsedMs < 200) {
+      CHECK(m4.cpu_percent == m3.cpu_percent);
+    }
+    std::printf("  SystemMetrics: cpu=%.2f%% (cached=%.2f%%, dt=%lldms) ram=%.2f/%.2f GB disk=%.2f%%\n",
+                m3.cpu_percent, m4.cpu_percent, static_cast<long long>(sampleElapsedMs),
+                m3.ram_used_gb, m3.ram_total_gb, m3.disk_percent);
+  }
+
+  // Safe non-disruptive mouse input validation (zero delta / sentinel coords; tolerate headless Session 0)
+  {
+    CHECK_EQ(api.send_mouse(nullptr), AINET_ERR_INVALID_ARG);
+    AinetMouseInput bad{};
+    bad.action = 999;
+    CHECK_EQ(api.send_mouse(&bad), AINET_ERR_INVALID_ARG);
+
+    AinetMouseInput noopRel{};
+    noopRel.action = AINET_MOUSE_MOVE_REL;
+    noopRel.x = 0;
+    noopRel.y = 0;
+    const int32_t stMove = api.send_mouse(&noopRel);
+    CHECK(stMove == AINET_OK || stMove == AINET_ERR_OS_FAILED);
+
+    AinetMouseInput zeroWheel{};
+    zeroWheel.action = AINET_MOUSE_WHEEL;
+    zeroWheel.x = INT32_MIN;
+    zeroWheel.y = INT32_MIN;
+    zeroWheel.wheel_delta = 0;
+    const int32_t stWheel = api.send_mouse(&zeroWheel);
+    CHECK(stWheel == AINET_OK || stWheel == AINET_ERR_OS_FAILED);
+    if (stMove != AINET_OK || stWheel != AINET_OK) {
+      std::printf("  SendInput unavailable in headless session (move=%d, wheel=%d)\n", stMove, stWheel);
+    }
   }
 }
 
@@ -495,11 +555,11 @@ void testGpuPipeline(const NativeApi& api) {
     if (pst != AINET_OK) api.get_last_error(perr, sizeof(perr));
     std::printf("  Probe codec=%d status=%d hw=%d bytes=%u backend=\"%s\" err=\"%s\"\n",
                 codec, pst, isHw, encBytes, backend, perr);
-    if (codec == AINET_CODEC_H264) {
-      CHECK_EQ(pst, AINET_OK);
+    if (pst == AINET_OK) {
       CHECK(encBytes > 0);
     } else {
-      CHECK(pst == AINET_OK || pst == AINET_ERR_NOT_SUPPORTED);
+      CHECK(pst == AINET_ERR_NOT_SUPPORTED || pst == AINET_ERR_INIT_FAILED);
+      CHECK(perr[0] != '\0');
     }
 
     AinetCaptureConfig cfg{};

@@ -2,10 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../theme/cyber_glass_theme.dart';
 
-/// Lightweight Cyber-Glass surface card.
-///
-/// Deliberately avoids `BackdropFilter` so live telemetry gauges and countdowns
-/// never trigger expensive blur repaints on Windows desktop.
+/// Lightweight Cyber-Glass surface card with prismatic rim painter and
+/// top specular highlight strip while staying BackdropFilter-free on desktop.
 class GlassCard extends StatelessWidget {
   const GlassCard({
     super.key,
@@ -13,42 +11,135 @@ class GlassCard extends StatelessWidget {
     this.padding = const EdgeInsets.all(16),
     this.highlighted = false,
     this.borderColor,
-    this.borderRadius = 14,
+    this.borderRadius,
   });
 
   final Widget child;
   final EdgeInsetsGeometry padding;
   final bool highlighted;
   final Color? borderColor;
-  final double borderRadius;
+  final double? borderRadius;
 
   @override
   Widget build(BuildContext context) {
     final palette = CyberPalette.of(context);
+    final effectiveRadius = borderRadius ?? palette.cardRadius;
     final effectiveBorder = borderColor ??
         (highlighted ? palette.glassBorderActive : palette.glassBorderIdle);
+    final rimColors = borderColor != null
+        ? <Color>[borderColor!, borderColor!]
+        : palette.rimGradientColors(highlighted: highlighted);
 
     return DecoratedBox(
       decoration: BoxDecoration(
         gradient: palette.cardGradient(highlighted: highlighted),
-        borderRadius: BorderRadius.circular(borderRadius),
+        borderRadius: BorderRadius.circular(effectiveRadius),
         border: Border.all(
           color: effectiveBorder,
-          width: highlighted ? 1.4 : 1.0,
+          width: highlighted ? 1.3 : 1.0,
         ),
         boxShadow: <BoxShadow>[
           BoxShadow(
             color: palette.isDaylight
                 ? palette.primary.withValues(alpha: 0.08)
-                : Colors.black.withValues(alpha: 0.30),
-            blurRadius: 14,
+                : Colors.black.withValues(alpha: 0.34),
+            blurRadius: 16,
             offset: const Offset(0, 6),
           ),
+          if (highlighted || palette.rimStyle == DesktopRimStyle.chromatic)
+            BoxShadow(
+              color: palette.primary.withValues(
+                alpha: highlighted ? 0.14 : 0.06,
+              ),
+              blurRadius: 18,
+              spreadRadius: -4,
+            ),
         ],
       ),
-      child: Padding(padding: padding, child: child),
+      child: CustomPaint(
+        foregroundPainter: _DesktopRimPainter(
+          radius: effectiveRadius,
+          colors: rimColors,
+          strokeWidth: highlighted ? 1.35 : 0.9,
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(effectiveRadius),
+          child: Stack(
+            children: <Widget>[
+              Positioned(
+                top: 0,
+                left: 14,
+                right: 14,
+                child: IgnorePointer(
+                  child: Container(
+                    height: 1.15,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(2),
+                      gradient: LinearGradient(
+                        colors: <Color>[
+                          Colors.white.withValues(
+                            alpha: palette.isDaylight ? 0.88 : 0.28,
+                          ),
+                          palette.primary.withValues(
+                            alpha: highlighted ? 0.60 : 0.28,
+                          ),
+                          palette.secondary.withValues(
+                            alpha: highlighted ? 0.45 : 0.14,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Padding(padding: padding, child: child),
+            ],
+          ),
+        ),
+      ),
     );
   }
+}
+
+class _DesktopRimPainter extends CustomPainter {
+  const _DesktopRimPainter({
+    required this.radius,
+    required this.colors,
+    required this.strokeWidth,
+  });
+
+  final double radius;
+  final List<Color> colors;
+  final double strokeWidth;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty || colors.isEmpty) return;
+    final rect = Offset.zero & size;
+    final rrect = RRect.fromRectAndRadius(
+      rect.deflate(strokeWidth * 0.5),
+      Radius.circular(radius),
+    );
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth;
+    if (colors.length >= 2) {
+      paint.shader = LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: colors,
+      ).createShader(rect);
+    } else {
+      paint.color = colors.first;
+    }
+    canvas.drawRRect(rrect, paint);
+  }
+
+  @override
+  bool shouldRepaint(_DesktopRimPainter oldDelegate) =>
+      oldDelegate.radius != radius ||
+      oldDelegate.strokeWidth != strokeWidth ||
+      oldDelegate.colors.length != colors.length;
 }
 
 /// Compact pill badge for online/offline, verification, and security states.

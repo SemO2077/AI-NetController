@@ -11,25 +11,6 @@ import 'memory_zeroize.dart';
 ///
 /// Contains ZERO secret-dependent branches and ZERO `BigInt.modPow` calls.
 abstract final class X25519 {
-  static final Int64List _a24Limbs = Int64List.fromList(<int>[
-    0xdb41,
-    1,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-  ]);
-
   /// Clamps a 32-byte X25519 private scalar per RFC 7748 Section 5.
   static Uint8List clampScalar(Uint8List k) {
     if (k.length != 32) {
@@ -124,7 +105,7 @@ abstract final class X25519 {
         _sub(a, a, c);
         _sq(b, a, scratch);
         _sub(c, d, f);
-        _mul(a, c, _a24Limbs, scratch);
+        _mulA24(a, c);
         _add(a, a, d);
         _mul(c, c, a, scratch);
         _mul(a, d, f, scratch);
@@ -218,24 +199,119 @@ abstract final class X25519 {
     _car25519(o);
   }
 
-  static void _sq(Int64List o, Int64List a, Int64List t) => _mul(o, a, a, t);
-
-  /// Constant-time modular inversion $o = i^{p - 2} \pmod p$ where $p = 2^{255}-19$.
-  static void _inv25519(Int64List o, Int64List i, Int64List mulScratch) {
-    final Int64List c = Int64List(16);
-    for (int a = 0; a < 16; a++) {
-      c[a] = i[a];
+  static void _mulA24(Int64List o, Int64List a) {
+    for (int i = 0; i < 16; i++) {
+      o[i] = a[i] * 121665;
     }
-    for (int a = 253; a >= 0; a--) {
-      _sq(c, c, mulScratch);
-      if (a != 2 && a != 4) {
-        _mul(c, c, i, mulScratch);
+    _car25519(o);
+    _car25519(o);
+  }
+
+  static void _sq(Int64List o, Int64List a, Int64List t) {
+    for (int i = 0; i < 31; i++) {
+      t[i] = 0;
+    }
+    for (int i = 0; i < 16; i++) {
+      final int ai = a[i];
+      t[i + i] += ai * ai;
+      final int twoAi = ai << 1;
+      for (int j = i + 1; j < 16; j++) {
+        t[i + j] += twoAi * a[j];
       }
     }
-    for (int a = 0; a < 16; a++) {
-      o[a] = c[a];
+    for (int i = 0; i < 15; i++) {
+      t[i] += 38 * t[i + 16];
     }
-    zeroInt64Limbs(c);
+    for (int i = 0; i < 16; i++) {
+      o[i] = t[i];
+    }
+    _car25519(o);
+    _car25519(o);
+  }
+
+  /// Constant-time modular inversion $o = i^{p - 2} \pmod p$ where $p = 2^{255}-19$
+  /// via the standard 11-multiplication RFC 7748 addition chain.
+  static void _inv25519(Int64List o, Int64List i, Int64List mulScratch) {
+    final Int64List z2 = Int64List(16);
+    final Int64List z9 = Int64List(16);
+    final Int64List z11 = Int64List(16);
+    final Int64List t0 = Int64List(16);
+    final Int64List t1 = Int64List(16);
+    final Int64List t2 = Int64List(16);
+    final Int64List t3 = Int64List(16);
+    try {
+      // 2, 4, 8, 9, 11
+      _sq(z2, i, mulScratch);
+      _sq(t1, z2, mulScratch);
+      _sq(t0, t1, mulScratch);
+      _mul(z9, t0, i, mulScratch);
+      _mul(z11, z9, z2, mulScratch);
+
+      // 2^5 - 1
+      _sq(t0, z11, mulScratch);
+      _mul(t0, t0, z9, mulScratch);
+
+      // 2^10 - 1
+      _sq(t1, t0, mulScratch);
+      for (int s = 1; s < 5; s++) {
+        _sq(t1, t1, mulScratch);
+      }
+      _mul(t1, t1, t0, mulScratch);
+
+      // 2^20 - 1
+      _sq(t2, t1, mulScratch);
+      for (int s = 1; s < 10; s++) {
+        _sq(t2, t2, mulScratch);
+      }
+      _mul(t2, t2, t1, mulScratch);
+
+      // 2^40 - 1
+      _sq(t3, t2, mulScratch);
+      for (int s = 1; s < 20; s++) {
+        _sq(t3, t3, mulScratch);
+      }
+      _mul(t3, t3, t2, mulScratch);
+
+      // 2^50 - 1
+      for (int s = 0; s < 10; s++) {
+        _sq(t3, t3, mulScratch);
+      }
+      _mul(t1, t3, t1, mulScratch);
+
+      // 2^100 - 1
+      _sq(t2, t1, mulScratch);
+      for (int s = 1; s < 50; s++) {
+        _sq(t2, t2, mulScratch);
+      }
+      _mul(t2, t2, t1, mulScratch);
+
+      // 2^200 - 1
+      _sq(t3, t2, mulScratch);
+      for (int s = 1; s < 100; s++) {
+        _sq(t3, t3, mulScratch);
+      }
+      _mul(t3, t3, t2, mulScratch);
+
+      // 2^250 - 1
+      for (int s = 0; s < 50; s++) {
+        _sq(t3, t3, mulScratch);
+      }
+      _mul(t1, t3, t1, mulScratch);
+
+      // 2^255 - 21
+      for (int s = 0; s < 5; s++) {
+        _sq(t1, t1, mulScratch);
+      }
+      _mul(o, t1, z11, mulScratch);
+    } finally {
+      zeroInt64Limbs(z2);
+      zeroInt64Limbs(z9);
+      zeroInt64Limbs(z11);
+      zeroInt64Limbs(t0);
+      zeroInt64Limbs(t1);
+      zeroInt64Limbs(t2);
+      zeroInt64Limbs(t3);
+    }
   }
 
   static void _unpack25519(Int64List o, Uint8List n) {

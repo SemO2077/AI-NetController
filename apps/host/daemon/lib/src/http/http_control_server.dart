@@ -81,6 +81,7 @@ class HttpControlServer {
     'valueof',
   };
   static final RegExp _validHostIdRe = RegExp(r'^[A-Za-z0-9._:-]{1,64}$');
+  static final RegExp _sixDigitPinRe = RegExp(r'^\d{6}$');
 
   final HostWsServer wsServer;
   final DaemonConfigManager configManager;
@@ -147,7 +148,7 @@ class HttpControlServer {
         .trim();
     if (env.isNotEmpty) return env;
     final String tok =
-        (configManager.current['pairing_token'] ?? '').toString().trim();
+        (configManager.currentView['pairing_token'] ?? '').toString().trim();
     return tok.isNotEmpty ? tok : _security.ephemeralSecret;
   }
 
@@ -156,9 +157,11 @@ class HttpControlServer {
     Object body, {
     int statusCode = HttpStatus.ok,
   }) async {
+    final List<int> bytes = utf8.encode(jsonEncode(body));
     res.statusCode = statusCode;
     res.headers.contentType = ContentType.json;
-    res.write(jsonEncode(body));
+    res.headers.contentLength = bytes.length;
+    res.add(bytes);
     await res.close();
   }
 
@@ -370,11 +373,17 @@ class HttpControlServer {
       // 9. Authenticated API Route Dispatch
       await _dispatchAuthedApi(req, res, method, path);
     } catch (e) {
-      await _sendJson(
-        res,
-        <String, dynamic>{'error': '$e'},
-        statusCode: HttpStatus.internalServerError,
-      );
+      try {
+        await _sendJson(
+          res,
+          <String, dynamic>{'error': '$e'},
+          statusCode: HttpStatus.internalServerError,
+        );
+      } catch (_) {
+        try {
+          await res.close();
+        } catch (_) {}
+      }
     }
   }
 
@@ -455,7 +464,7 @@ class HttpControlServer {
     }
     if (path == '/api/settings' && method == 'GET') {
       final PersistedUiSettings ui = configManager.readUiSettings();
-      final Map<String, dynamic> cfg = configManager.current;
+      final Map<String, dynamic> cfg = configManager.currentView;
       await _sendJson(res, <String, dynamic>{
         'success': true,
         'settings': <String, dynamic>{
@@ -974,7 +983,7 @@ class HttpControlServer {
     final String candidate =
         (body['token'] ?? body['secret'] ?? body['pin'] ?? '').toString().trim();
     final String secret = _getControlSecret();
-    final Map<String, dynamic> cfg = configManager.current;
+    final Map<String, dynamic> cfg = configManager.currentView;
     final String pin = (cfg['pairing_pin'] ?? '').toString().trim();
     final int pinIssuedAt =
         cfg['pin_issued_at'] is int ? cfg['pin_issued_at'] as int : 0;
@@ -983,7 +992,7 @@ class HttpControlServer {
     final int nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
     final bool pinValid = pin.isNotEmpty &&
-        RegExp(r'^\d{6}$').hasMatch(pin) &&
+        _sixDigitPinRe.hasMatch(pin) &&
         (pinIssuedAt <= 0 || (nowSec - pinIssuedAt) <= pinTtl) &&
         candidate.isNotEmpty &&
         constantTimeEquals(utf8.encode(candidate), utf8.encode(pin));
@@ -1031,7 +1040,7 @@ class HttpControlServer {
   }
 
   Future<Map<String, dynamic>> buildDaemonSnapshot() async {
-    final Map<String, dynamic> cfg = configManager.current;
+    final Map<String, dynamic> cfg = configManager.currentView;
     final int wsPort = wsServer.boundPort;
     final String localIp = wsServer.localIp;
     final int elapsedSec = wsServer.uptimeSec;
@@ -1042,7 +1051,7 @@ class HttpControlServer {
         await HostInspector.sampleActiveAdapters();
 
     final String rawPin = (cfg['pairing_pin'] ?? '').toString().trim();
-    final String safePin = RegExp(r'^\d{6}$').hasMatch(rawPin) ? rawPin : '';
+    final String safePin = _sixDigitPinRe.hasMatch(rawPin) ? rawPin : '';
     final String rawTok = (cfg['pairing_token'] ?? '').toString().trim();
     final bool requireTls = cfg['require_tls'] == true || wsServer.tlsActive;
 
@@ -1973,66 +1982,86 @@ class HttpControlServer {
     final String latestVer = verified.version.replaceFirst(RegExp(r'^v'), '');
 
     if (remoteTargets.isNotEmpty) {
+      final ({bool? useTls, String? tlsFingerprint}) bodyTls =
+          _parseRemoteTls(body);
+      final String bodySecret = _resolveRemoteSecret(body);
+      final List<({Map<String, dynamic> result, String log, bool ok, int status})>
+          settled = await Future.wait(
+        remoteTargets.map((Map<String, dynamic> target) async {
+          final String ip =
+              (target['hostIp'] ?? target['ip'] ?? '').toString().trim();
+          final int targetPort = _parseTargetPort(target) ?? wsServer.boundPort;
+          final String hostId =
+              (target['hostId'] ?? target['id'] ?? ip).toString();
+          if (!isAllowedAgentTargetIp(ip)) {
+            return (
+              ok: false,
+              status: HttpStatus.badRequest,
+              log:
+                  '[REMOTE $hostId ($ip:$targetPort) ERROR] Disallowed target Host Agent IP',
+              result: <String, dynamic>{
+                'hostId': hostId,
+                'hostIp': ip,
+                'ok': false,
+                'error': 'Disallowed target Host Agent IP (LAN/loopback only)',
+              },
+            );
+          }
+          final ({bool? useTls, String? tlsFingerprint}) tlsOpts =
+              _parseRemoteTls(target);
+          final String targetSecret = _resolveRemoteSecret(target);
+          final String secret = targetSecret.isNotEmpty ? targetSecret : bodySecret;
+          final Map<String, dynamic> triggerPayload = <String, dynamic>{
+            'action': 'apply',
+            'manifest': rawManifest,
+            'signature_b64': sigB64,
+            if (target['localArtifactPath'] != null)
+              'local_artifact_path': target['localArtifactPath'],
+            if (body['localArtifactPath'] != null &&
+                target['localArtifactPath'] == null)
+              'local_artifact_path': body['localArtifactPath'],
+            if (target['dryRunNoExit'] == true || body['dryRunNoExit'] == true)
+              'dry_run_no_exit': true,
+          };
+          final RemoteRpcResult<Map<String, dynamic>> rpcRes =
+              await remoteRpc.dispatchUpdateTrigger(
+            targetIp: ip,
+            port: targetPort,
+            secret: secret,
+            updatePayload: triggerPayload,
+            useTls: tlsOpts.useTls ?? bodyTls.useTls,
+            tlsFingerprint: tlsOpts.tlsFingerprint ?? bodyTls.tlsFingerprint,
+          );
+          return (
+            ok: rpcRes.ok,
+            status: rpcRes.statusCode,
+            log: rpcRes.ok
+                ? '[REMOTE $hostId ($ip:$targetPort)] Dispatched signed OP_UPDATE_TRIGGER v$latestVer (${rpcRes.data?["event"] ?? "UPDATE_APPLYING"}).'
+                : '[REMOTE $hostId ($ip:$targetPort) ERROR] ${rpcRes.error}',
+            result: <String, dynamic>{
+              'hostId': hostId,
+              'hostIp': ip,
+              'hostPort': targetPort,
+              'ok': rpcRes.ok,
+              'offline': rpcRes.offline,
+              'requiresHostApproval': rpcRes.requiresHostApproval,
+              'response': rpcRes.data,
+              if (rpcRes.error != null) 'error': rpcRes.error,
+            },
+          );
+        }),
+      );
+
       final List<Map<String, dynamic>> remoteResults = <Map<String, dynamic>>[];
       bool allOk = true;
       int worstStatus = HttpStatus.ok;
-      for (final Map<String, dynamic> target in remoteTargets) {
-        final String ip = (target['hostIp'] ?? target['ip'] ?? '').toString().trim();
-        final int targetPort = _parseTargetPort(target) ?? wsServer.boundPort;
-        final String hostId = (target['hostId'] ?? target['id'] ?? ip).toString();
-        if (!isAllowedAgentTargetIp(ip)) {
+      for (final item in settled) {
+        if (!item.ok) {
           allOk = false;
-          worstStatus = HttpStatus.badRequest;
-          remoteResults.add(<String, dynamic>{
-            'hostId': hostId,
-            'hostIp': ip,
-            'ok': false,
-            'error': 'Disallowed target Host Agent IP (LAN/loopback only)',
-          });
-          continue;
+          worstStatus = item.status;
         }
-        final ({bool? useTls, String? tlsFingerprint}) tlsOpts = _parseRemoteTls(target);
-        final String secret = _resolveRemoteSecret(target).isNotEmpty
-            ? _resolveRemoteSecret(target)
-            : _resolveRemoteSecret(body);
-        final Map<String, dynamic> triggerPayload = <String, dynamic>{
-          'action': 'apply',
-          'manifest': rawManifest,
-          'signature_b64': sigB64,
-          if (target['localArtifactPath'] != null)
-            'local_artifact_path': target['localArtifactPath'],
-          if (body['localArtifactPath'] != null && target['localArtifactPath'] == null)
-            'local_artifact_path': body['localArtifactPath'],
-          if (target['dryRunNoExit'] == true || body['dryRunNoExit'] == true)
-            'dry_run_no_exit': true,
-        };
-        final RemoteRpcResult<Map<String, dynamic>> rpcRes =
-            await remoteRpc.dispatchUpdateTrigger(
-          targetIp: ip,
-          port: targetPort,
-          secret: secret,
-          updatePayload: triggerPayload,
-          useTls: tlsOpts.useTls ?? _parseRemoteTls(body).useTls,
-          tlsFingerprint:
-              tlsOpts.tlsFingerprint ?? _parseRemoteTls(body).tlsFingerprint,
-        );
-        if (!rpcRes.ok) {
-          allOk = false;
-          worstStatus = rpcRes.statusCode;
-        }
-        logs.add(rpcRes.ok
-            ? '[REMOTE $hostId ($ip:$targetPort)] Dispatched signed OP_UPDATE_TRIGGER v$latestVer (${rpcRes.data?["event"] ?? "UPDATE_APPLYING"}).'
-            : '[REMOTE $hostId ($ip:$targetPort) ERROR] ${rpcRes.error}');
-        remoteResults.add(<String, dynamic>{
-          'hostId': hostId,
-          'hostIp': ip,
-          'hostPort': targetPort,
-          'ok': rpcRes.ok,
-          'offline': rpcRes.offline,
-          'requiresHostApproval': rpcRes.requiresHostApproval,
-          'response': rpcRes.data,
-          if (rpcRes.error != null) 'error': rpcRes.error,
-        });
+        logs.add(item.log);
+        remoteResults.add(item.result);
       }
 
       final Map<String, dynamic> inv =
@@ -2626,6 +2655,9 @@ class HttpControlServer {
       final execRes =
           await wsServer.executeLocalCommand(cmd, preConfirmed: preConfirmed);
       if (execRes.blocked || execRes.requiresHitl) {
+        final String? confirmationId = execRes.requiresHitl
+            ? _issueCommandConfirmation(cmd, targetIp)
+            : null;
         await _sendJson(
           res,
           <String, dynamic>{
@@ -2634,6 +2666,7 @@ class HttpControlServer {
             'target': target,
             'blocked': execRes.blocked,
             'requiresConfirmation': execRes.requiresHitl,
+            if (confirmationId != null) 'confirmationId': confirmationId,
             'summary': execRes.reason ?? 'Command blocked or requires HITL',
             'daemon': await buildDaemonSnapshot(),
           },
@@ -2771,7 +2804,7 @@ class HttpControlServer {
         return;
       }
 
-      if (configManager.current['view_only_mode'] == true) {
+      if (configManager.viewOnlyMode) {
         await _sendJson(
           res,
           <String, dynamic>{
@@ -2936,7 +2969,7 @@ class HttpControlServer {
   Future<void> _handleAiClipboardRelay(HttpRequest req, HttpResponse res) async {
     final Map<String, dynamic>? body = await _readJsonBody(req, res);
     if (body == null) return;
-    if (configManager.current['clipboard_sync_allowed'] == false) {
+    if (!configManager.clipboardSyncAllowed) {
       await _sendJson(
         res,
         <String, dynamic>{
@@ -2990,6 +3023,13 @@ class HttpControlServer {
           output: jsonEncode(apps.map((AppCandidate a) => a.toJson()).toList()),
         );
       case 'clipboard_read':
+        if (!configManager.clipboardSyncAllowed) {
+          return AiToolExecutionResult(
+            tool: call.tool,
+            status: 'blocked',
+            summary: 'Clipboard sync is disabled by host security policy',
+          );
+        }
         final String text = nativeApi.clipboardGet()?.text ?? '';
         return AiToolExecutionResult(
           tool: call.tool,
@@ -2998,6 +3038,20 @@ class HttpControlServer {
           output: text,
         );
       case 'clipboard_write':
+        if (configManager.viewOnlyMode) {
+          return AiToolExecutionResult(
+            tool: call.tool,
+            status: 'blocked',
+            summary: 'Clipboard write blocked in View-Only Mode',
+          );
+        }
+        if (!configManager.clipboardSyncAllowed) {
+          return AiToolExecutionResult(
+            tool: call.tool,
+            status: 'blocked',
+            summary: 'Clipboard sync is disabled by host security policy',
+          );
+        }
         final String text = (call.args['text'] ?? '').toString();
         nativeApi.clipboardSet(text);
         return AiToolExecutionResult(
@@ -3006,6 +3060,13 @@ class HttpControlServer {
           summary: 'Updated host clipboard (${text.length} chars)',
         );
       case 'shell_exec':
+        if (configManager.viewOnlyMode) {
+          return AiToolExecutionResult(
+            tool: call.tool,
+            status: 'blocked',
+            summary: 'Command execution blocked in View-Only Mode',
+          );
+        }
         final String cmd = (call.args['command'] ?? '').toString();
         final r = await wsServer.executeLocalCommand(cmd, preConfirmed: false);
         return AiToolExecutionResult(
@@ -3158,11 +3219,55 @@ class HttpControlServer {
       return;
     }
     final AppCandidate cand = AppCandidate.fromJson(app);
+    if (cand.executable.isNotEmpty) {
+      if (configManager.viewOnlyMode) {
+        await _sendJson(
+          res,
+          <String, dynamic>{
+            'success': false,
+            'error': 'Host is in View-Only Mode',
+          },
+          statusCode: HttpStatus.forbidden,
+        );
+        return;
+      }
+      final List<AppCandidate> installed = HostInspector.discoverInstalledApps();
+      final String wantId = cand.id.trim().toLowerCase();
+      final String wantExe = p.canonicalize(cand.executable).toLowerCase();
+      AppCandidate? verified;
+      for (final AppCandidate d in installed) {
+        if (d.id.toLowerCase() == wantId ||
+            p.canonicalize(d.executable).toLowerCase() == wantExe) {
+          verified = d;
+          break;
+        }
+      }
+      if (verified == null) {
+        await _sendJson(
+          res,
+          <String, dynamic>{
+            'success': false,
+            'error': 'Executable is not in discovered installed applications',
+          },
+          statusCode: HttpStatus.forbidden,
+        );
+        return;
+      }
+      if (body['remember'] != false && _isValidHostId(hostId)) {
+        await memoryStore.setDefaultApp(hostId, category, verified);
+      }
+      nativeApi.spawnDetached(verified.executable);
+      await _sendJson(res, <String, dynamic>{
+        'success': true,
+        'result': <String, dynamic>{
+          'status': 'success',
+          'app': verified.toJson(),
+        },
+      });
+      return;
+    }
     if (body['remember'] != false && _isValidHostId(hostId)) {
       await memoryStore.setDefaultApp(hostId, category, cand);
-    }
-    if (cand.executable.isNotEmpty) {
-      nativeApi.spawnDetached(cand.executable);
     }
     await _sendJson(res, <String, dynamic>{
       'success': true,
@@ -3195,173 +3300,195 @@ class HttpControlServer {
         ? Duration(milliseconds: (body['pollIntervalMs'] as num).toInt().clamp(10, 5000))
         : wolPollInterval;
 
+    final List<Map<String, dynamic>> hostMaps = (body['hosts'] as List)
+        .whereType<Map<dynamic, dynamic>>()
+        .map((Map<dynamic, dynamic> rawHost) => Map<String, dynamic>.from(rawHost))
+        .toList();
+
+    final List<({Map<String, dynamic> wakeResult, Map<String, dynamic>? onlineTarget, bool woke})>
+        wakeSettled = await Future.wait(
+      hostMaps.map((Map<String, dynamic> h) async {
+        final String mac = (h['mac'] ?? '').toString().trim();
+        final String hostId = (h['id'] ?? h['hostId'] ?? mac).toString();
+        if (mac.isEmpty) {
+          return (
+            woke: false,
+            onlineTarget: null,
+            wakeResult: <String, dynamic>{
+              'hostId': hostId,
+              'status': 'error',
+              'online': false,
+              'summary': 'MAC address missing',
+            },
+          );
+        }
+
+        final String broadcastIp =
+            (h['broadcastIp'] ?? '255.255.255.255').toString().trim();
+        final int wolPort = h['wolPort'] is num ? (h['wolPort'] as num).toInt() : 9;
+        final String secureOn = (h['secureOn'] ?? '').toString().trim();
+
+        final WolDispatchResult r = await wolBroadcaster.sendWake(
+          mac: mac,
+          broadcastIp: broadcastIp,
+          port: wolPort,
+          secureOn: secureOn,
+        );
+
+        final String targetIp = (h['ip'] ?? h['hostIp'] ?? '').toString().trim();
+        final int probePort = _parseTargetPort(h) ?? wsServer.boundPort;
+        bool online = false;
+        int? rttMs;
+        Map<String, dynamic>? onlineTarget;
+
+        if (r.success && waitOnline && targetIp.isNotEmpty) {
+          if (!isAllowedAgentTargetIp(targetIp)) {
+            return (
+              woke: r.success,
+              onlineTarget: null,
+              wakeResult: <String, dynamic>{
+                'hostId': hostId,
+                'status': 'error',
+                'online': false,
+                'summary': 'Target IP $targetIp rejected by SSRF guard',
+              },
+            );
+          }
+          final int deadlineMs = DateTime.now().millisecondsSinceEpoch + timeoutMs;
+          while (true) {
+            final ({bool open, int rttMs}) probe = await remoteRpc.probeTcpPort(
+              targetIp,
+              probePort,
+              timeout: Duration(
+                milliseconds: timeoutMs.clamp(50, 1000),
+              ),
+            );
+            if (probe.open) {
+              online = true;
+              rttMs = probe.rttMs;
+              break;
+            }
+            if (DateTime.now().millisecondsSinceEpoch >= deadlineMs) break;
+            await Future<void>.delayed(pollInterval);
+          }
+          if (online) {
+            wsServer.addLog(
+              'INFO',
+              'WoL target $hostId ($targetIp:$probePort) came online (${rttMs}ms).',
+            );
+            onlineTarget = <String, dynamic>{
+              ...h,
+              'id': hostId,
+              'ip': targetIp,
+              'port': probePort,
+            };
+          }
+        } else if (r.success && targetIp.isEmpty) {
+          onlineTarget = <String, dynamic>{...h, 'id': hostId};
+        }
+
+        return (
+          woke: r.success,
+          onlineTarget: onlineTarget,
+          wakeResult: <String, dynamic>{
+            'hostId': hostId,
+            'status': r.success ? 'success' : 'error',
+            'online': online,
+            if (rttMs != null) 'rttMs': rttMs,
+            'summary': !r.success
+                ? (r.error ?? 'WoL failed')
+                : (targetIp.isEmpty || !waitOnline)
+                    ? 'WoL dispatched'
+                    : (online
+                        ? 'WoL dispatched; host online at $targetIp:$probePort'
+                        : 'WoL dispatched; host did not respond within ${timeoutMs}ms'),
+          },
+        );
+      }),
+    );
+
     final List<Map<String, dynamic>> wakeResults = <Map<String, dynamic>>[];
     final List<Map<String, dynamic>> onlineTargets = <Map<String, dynamic>>[];
     bool anyWoke = false;
-
-    for (final Object? rawHost in body['hosts'] as List) {
-      if (rawHost is! Map) continue;
-      final Map<String, dynamic> h = Map<String, dynamic>.from(rawHost);
-      final String mac = (h['mac'] ?? '').toString().trim();
-      final String hostId = (h['id'] ?? h['hostId'] ?? mac).toString();
-      if (mac.isEmpty) {
-        wakeResults.add(<String, dynamic>{
-          'hostId': hostId,
-          'status': 'error',
-          'online': false,
-          'summary': 'MAC address missing',
-        });
-        continue;
-      }
-
-      final String broadcastIp =
-          (h['broadcastIp'] ?? '255.255.255.255').toString().trim();
-      final int wolPort = h['wolPort'] is num ? (h['wolPort'] as num).toInt() : 9;
-      final String secureOn = (h['secureOn'] ?? '').toString().trim();
-
-      final WolDispatchResult r = await wolBroadcaster.sendWake(
-        mac: mac,
-        broadcastIp: broadcastIp,
-        port: wolPort,
-        secureOn: secureOn,
-      );
-      if (r.success) anyWoke = true;
-
-      final String targetIp = (h['ip'] ?? h['hostIp'] ?? '').toString().trim();
-      final int probePort = _parseTargetPort(h) ?? wsServer.boundPort;
-      bool online = false;
-      int? rttMs;
-
-      if (r.success && waitOnline && targetIp.isNotEmpty) {
-        if (!isAllowedAgentTargetIp(targetIp)) {
-          wakeResults.add(<String, dynamic>{
-            'hostId': hostId,
-            'status': 'error',
-            'online': false,
-            'summary': 'Target IP $targetIp rejected by SSRF guard',
-          });
-          continue;
-        }
-        final int deadlineMs = DateTime.now().millisecondsSinceEpoch + timeoutMs;
-        while (true) {
-          final ({bool open, int rttMs}) probe = await remoteRpc.probeTcpPort(
-            targetIp,
-            probePort,
-            timeout: Duration(
-              milliseconds: timeoutMs.clamp(50, 1000),
-            ),
-          );
-          if (probe.open) {
-            online = true;
-            rttMs = probe.rttMs;
-            break;
-          }
-          if (DateTime.now().millisecondsSinceEpoch >= deadlineMs) break;
-          await Future<void>.delayed(pollInterval);
-        }
-        if (online) {
-          wsServer.addLog(
-            'INFO',
-            'WoL target $hostId ($targetIp:$probePort) came online (${rttMs}ms).',
-          );
-          onlineTargets.add(<String, dynamic>{
-            ...h,
-            'id': hostId,
-            'ip': targetIp,
-            'port': probePort,
-          });
-        }
-      } else if (r.success && targetIp.isEmpty) {
-        onlineTargets.add(<String, dynamic>{...h, 'id': hostId});
-      }
-
-      wakeResults.add(<String, dynamic>{
-        'hostId': hostId,
-        'status': r.success ? 'success' : 'error',
-        'online': online,
-        if (rttMs != null) 'rttMs': rttMs,
-        'summary': !r.success
-            ? (r.error ?? 'WoL failed')
-            : (targetIp.isEmpty || !waitOnline)
-                ? 'WoL dispatched'
-                : (online
-                    ? 'WoL dispatched; host online at $targetIp:$probePort'
-                    : 'WoL dispatched; host did not respond within ${timeoutMs}ms'),
-      });
+    for (final item in wakeSettled) {
+      if (item.woke) anyWoke = true;
+      wakeResults.add(item.wakeResult);
+      if (item.onlineTarget != null) onlineTargets.add(item.onlineTarget!);
     }
 
     List<Map<String, dynamic>>? retryResults;
     if (anyWoke && retryTool.isNotEmpty) {
-      retryResults = <Map<String, dynamic>>[];
-      for (final Map<String, dynamic> target in onlineTargets) {
-        final String hostId = (target['id'] ?? Platform.localHostname).toString();
-        final String ip = (target['ip'] ?? '').toString().trim();
-        final int port = _parseTargetPort(target) ?? wsServer.boundPort;
+      final String bodySecret = _resolveRemoteSecret(body);
+      retryResults = await Future.wait(
+        onlineTargets.map((Map<String, dynamic> target) async {
+          final String hostId =
+              (target['id'] ?? Platform.localHostname).toString();
+          final String ip = (target['ip'] ?? '').toString().trim();
+          final int port = _parseTargetPort(target) ?? wsServer.boundPort;
 
-        if (ip.isNotEmpty && !_isLocalTarget(ip, port)) {
-          final ({bool? useTls, String? tlsFingerprint}) tlsOpts =
-              _parseRemoteTls(target);
-          final String secret = _resolveRemoteSecret(target).isNotEmpty
-              ? _resolveRemoteSecret(target)
-              : _resolveRemoteSecret(body);
-          final String lowerTool = retryTool.toLowerCase();
+          if (ip.isNotEmpty && !_isLocalTarget(ip, port)) {
+            final ({bool? useTls, String? tlsFingerprint}) tlsOpts =
+                _parseRemoteTls(target);
+            final String targetSecret = _resolveRemoteSecret(target);
+            final String secret = targetSecret.isNotEmpty ? targetSecret : bodySecret;
+            final String lowerTool = retryTool.toLowerCase();
 
-          if (lowerTool == 'shell_exec') {
-            final String cmd = (retryArgs['command'] ?? '').toString().trim();
-            final FirewallInspectionResult fw =
-                CommandAstFirewall.inspectAndSanitize(cmd);
-            if (!fw.isAllowed || fw.riskLevel != CommandRiskLevel.safe) {
-              retryResults.add(<String, dynamic>{
+            if (lowerTool == 'shell_exec') {
+              final String cmd = (retryArgs['command'] ?? '').toString().trim();
+              final FirewallInspectionResult fw =
+                  CommandAstFirewall.inspectAndSanitize(cmd);
+              if (!fw.isAllowed || fw.riskLevel != CommandRiskLevel.safe) {
+                return <String, dynamic>{
+                  'hostId': hostId,
+                  'tool': retryTool,
+                  'status': 'blocked',
+                  'summary': fw.reason,
+                };
+              }
+              final RemoteRpcResult<Map<String, dynamic>> rr =
+                  await remoteRpc.executeShell(
+                targetIp: ip,
+                port: port,
+                secret: secret,
+                command: fw.normalizedCommand,
+                useTls: tlsOpts.useTls,
+                tlsFingerprint: tlsOpts.tlsFingerprint,
+              );
+              return <String, dynamic>{
                 'hostId': hostId,
                 'tool': retryTool,
-                'status': 'blocked',
-                'summary': fw.reason,
-              });
-              continue;
+                'status': rr.ok ? 'success' : 'error',
+                'summary': rr.ok ? 'Command succeeded' : (rr.error ?? 'Retry failed'),
+                'output': rr.data?['output'],
+              };
             }
-            final RemoteRpcResult<Map<String, dynamic>> rr =
-                await remoteRpc.executeShell(
-              targetIp: ip,
-              port: port,
-              secret: secret,
-              command: fw.normalizedCommand,
-              useTls: tlsOpts.useTls,
-              tlsFingerprint: tlsOpts.tlsFingerprint,
-            );
-            retryResults.add(<String, dynamic>{
-              'hostId': hostId,
-              'tool': retryTool,
-              'status': rr.ok ? 'success' : 'error',
-              'summary': rr.ok ? 'Command succeeded' : (rr.error ?? 'Retry failed'),
-              'output': rr.data?['output'],
-            });
-          } else if (lowerTool == 'ping') {
-            final RemoteRpcResult<String> rr = await remoteRpc.run<String>(
-              targetHost: ip,
-              port: port,
-              secret: secret,
-              useTls: tlsOpts.useTls,
-              tlsFingerprint: tlsOpts.tlsFingerprint,
-              onVaultReady: (sendEncrypted, _) {
-                sendEncrypted(BinaryOpcode.ping, utf8.encode('WOL_PING'));
-              },
-              onDecryptedFrame: (opcode, payload, finish) {
-                if (opcode == BinaryOpcode.ping) {
-                  finish(RemoteRpcResult<String>(
-                    ok: true,
-                    data: utf8.decode(payload, allowMalformed: true),
-                  ));
-                }
-              },
-            );
-            retryResults.add(<String, dynamic>{
-              'hostId': hostId,
-              'tool': retryTool,
-              'status': rr.ok ? 'success' : 'error',
-              'summary': rr.ok ? 'PONG received' : (rr.error ?? 'Ping failed'),
-              if (rr.data != null) 'output': rr.data,
-            });
-          } else {
+            if (lowerTool == 'ping') {
+              final RemoteRpcResult<String> rr = await remoteRpc.run<String>(
+                targetHost: ip,
+                port: port,
+                secret: secret,
+                useTls: tlsOpts.useTls,
+                tlsFingerprint: tlsOpts.tlsFingerprint,
+                onVaultReady: (sendEncrypted, _) {
+                  sendEncrypted(BinaryOpcode.ping, utf8.encode('WOL_PING'));
+                },
+                onDecryptedFrame: (opcode, payload, finish) {
+                  if (opcode == BinaryOpcode.ping) {
+                    finish(RemoteRpcResult<String>(
+                      ok: true,
+                      data: utf8.decode(payload, allowMalformed: true),
+                    ));
+                  }
+                },
+              );
+              return <String, dynamic>{
+                'hostId': hostId,
+                'tool': retryTool,
+                'status': rr.ok ? 'success' : 'error',
+                'summary': rr.ok ? 'PONG received' : (rr.error ?? 'Ping failed'),
+                if (rr.data != null) 'output': rr.data,
+              };
+            }
             final String aiAction = lowerTool == 'host_health'
                 ? 'health_snapshot'
                 : (lowerTool == 'capture_screen' ? 'capture_snapshot' : lowerTool);
@@ -3374,7 +3501,7 @@ class HttpControlServer {
               useTls: tlsOpts.useTls,
               tlsFingerprint: tlsOpts.tlsFingerprint,
             );
-            retryResults.add(<String, dynamic>{
+            return <String, dynamic>{
               'hostId': hostId,
               'tool': retryTool,
               'status': rr.ok ? 'success' : 'error',
@@ -3382,22 +3509,22 @@ class HttpControlServer {
                   ? 'Retried $retryTool on $hostId'
                   : (rr.error ?? 'Retry failed'),
               if (rr.data != null) 'output': jsonEncode(rr.data),
-            });
+            };
+          } else {
+            final AiToolExecutionResult execRes = await _executeAiTool(
+              hostId,
+              AiToolCall(tool: retryTool, args: retryArgs),
+            );
+            return <String, dynamic>{
+              'hostId': hostId,
+              'tool': execRes.tool,
+              'status': execRes.status,
+              'summary': execRes.summary,
+              if (execRes.output.isNotEmpty) 'output': execRes.output,
+            };
           }
-        } else {
-          final AiToolExecutionResult execRes = await _executeAiTool(
-            hostId,
-            AiToolCall(tool: retryTool, args: retryArgs),
-          );
-          retryResults.add(<String, dynamic>{
-            'hostId': hostId,
-            'tool': execRes.tool,
-            'status': execRes.status,
-            'summary': execRes.summary,
-            if (execRes.output.isNotEmpty) 'output': execRes.output,
-          });
-        }
-      }
+        }),
+      );
     }
 
     await _sendJson(res, <String, dynamic>{

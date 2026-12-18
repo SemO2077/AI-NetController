@@ -21,11 +21,17 @@ class HostController extends ChangeNotifier {
     this._pollInterval = const Duration(seconds: 2),
     AppThemeMode initialThemeMode = AppThemeMode.dark,
     CyberAccentPreset initialAccent = CyberAccentPreset.cyan,
+    DesktopRimStyle initialRimStyle = DesktopRimStyle.chromatic,
+    DesktopCornerStyle initialCornerStyle = DesktopCornerStyle.squircle,
+    DesktopBackdropMode initialBackdropMode = DesktopBackdropMode.caustics,
     bool autoStart = true,
   })  : _apiFactory = apiFactory ?? ((uri) => HttpDaemonApi(baseUri: uri)),
         _clock = clock ?? DateTime.now,
         _themeMode = initialThemeMode,
-        _accentPreset = initialAccent {
+        _accentPreset = initialAccent,
+        _rimStyle = initialRimStyle,
+        _cornerStyle = initialCornerStyle,
+        _backdropMode = initialBackdropMode {
     if (autoStart) {
       start();
     }
@@ -41,6 +47,10 @@ class HostController extends ChangeNotifier {
   Duration _pollInterval;
   AppThemeMode _themeMode;
   CyberAccentPreset _accentPreset;
+  DesktopRimStyle _rimStyle;
+  DesktopCornerStyle _cornerStyle;
+  DesktopBackdropMode _backdropMode;
+  String _activeAtmosphereId = 'neon_cyber';
 
   Timer? _pollTimer;
   Timer? _clockTimer;
@@ -88,9 +98,17 @@ class HostController extends ChangeNotifier {
   Duration get pollInterval => _pollInterval;
   AppThemeMode get themeMode => _themeMode;
   CyberAccentPreset get accentPreset => _accentPreset;
+  DesktopRimStyle get rimStyle => _rimStyle;
+  DesktopCornerStyle get cornerStyle => _cornerStyle;
+  DesktopBackdropMode get backdropMode => _backdropMode;
+  String get activeAtmosphereId => _activeAtmosphereId;
 
-  CyberPalette get palette =>
-      CyberPalette.fromPreset(_accentPreset, themeMode: _themeMode);
+  CyberPalette get palette => CyberPalette.fromPreset(
+        _accentPreset,
+        themeMode: _themeMode,
+        rimStyle: _rimStyle,
+        cornerStyle: _cornerStyle,
+      );
 
   DaemonState get daemon => _daemon;
   SetupInfo? get setup => _setup;
@@ -523,15 +541,66 @@ class HostController extends ChangeNotifier {
   void setThemeMode(AppThemeMode mode) {
     if (_themeMode == mode) return;
     _themeMode = mode;
+    _activeAtmosphereId = '';
     themeRevision.value++;
     _safeNotify();
+  }
+
+  void cycleThemeMode() {
+    final next = switch (_themeMode) {
+      AppThemeMode.dark => AppThemeMode.amoled,
+      AppThemeMode.amoled => AppThemeMode.daylight,
+      AppThemeMode.daylight => AppThemeMode.dark,
+    };
+    setThemeMode(next);
   }
 
   void setAccentPreset(CyberAccentPreset preset) {
     if (_accentPreset == preset) return;
     _accentPreset = preset;
+    _activeAtmosphereId = '';
     themeRevision.value++;
     _safeNotify();
+  }
+
+  void setRimStyle(DesktopRimStyle style) {
+    if (_rimStyle == style) return;
+    _rimStyle = style;
+    _activeAtmosphereId = '';
+    themeRevision.value++;
+    _safeNotify();
+  }
+
+  void setCornerStyle(DesktopCornerStyle style) {
+    if (_cornerStyle == style) return;
+    _cornerStyle = style;
+    _activeAtmosphereId = '';
+    themeRevision.value++;
+    _safeNotify();
+  }
+
+  void setBackdropMode(DesktopBackdropMode mode) {
+    if (_backdropMode == mode) return;
+    _backdropMode = mode;
+    _activeAtmosphereId = '';
+    themeRevision.value++;
+    _safeNotify();
+  }
+
+  void applyAtmospherePreset(String id) {
+    for (final preset in kDesktopAtmospherePresets) {
+      if (preset.id == id) {
+        _themeMode = preset.themeMode;
+        _accentPreset = preset.accent;
+        _rimStyle = preset.rimStyle;
+        _cornerStyle = preset.cornerStyle;
+        _backdropMode = preset.backdropMode;
+        _activeAtmosphereId = preset.id;
+        themeRevision.value++;
+        _safeNotify();
+        return;
+      }
+    }
   }
 
   void setPollInterval(Duration interval) {

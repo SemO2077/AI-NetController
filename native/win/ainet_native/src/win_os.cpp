@@ -508,7 +508,7 @@ extern "C" {
 AINET_API int32_t AINET_CALL ainet_send_mouse(const AinetMouseInput* input) {
   if (!input) return AINET_ERR_INVALID_ARG;
 
-  INPUT events[4]{};
+  INPUT events[5]{};
   UINT count = 0;
 
   auto pushAbsMove = [&](int32_t x, int32_t y, int32_t isNorm, DWORD extraFlags) {
@@ -662,7 +662,7 @@ AINET_API int32_t AINET_CALL ainet_send_touch(const AinetTouchPoint* points, int
   initTouchOnce();
   if (!g_touchInitOk) return AINET_ERR_NOT_SUPPORTED;
 
-  std::vector<POINTER_TOUCH_INFO> contacts(static_cast<size_t>(count));
+  POINTER_TOUCH_INFO contacts[10]{};
   for (int32_t i = 0; i < count; ++i) {
     auto& c = contacts[static_cast<size_t>(i)];
     c.pointerInfo.pointerType = PT_TOUCH;
@@ -688,7 +688,7 @@ AINET_API int32_t AINET_CALL ainet_send_touch(const AinetTouchPoint* points, int
     c.rcContact = {points[i].x - rad, points[i].y - rad, points[i].x + rad, points[i].y + rad};
     c.pressure = std::clamp<UINT32>(points[i].pressure > 0 ? points[i].pressure : 512, 1, 1024);
   }
-  return ::InjectTouchInput(static_cast<UINT32>(count), contacts.data())
+  return ::InjectTouchInput(static_cast<UINT32>(count), contacts)
              ? AINET_OK
              : AINET_ERR_OS_FAILED;
 }
@@ -1094,12 +1094,26 @@ AINET_API int32_t AINET_CALL ainet_exec_sandboxed(
   }
   ::ResumeThread(gThread.Get());
 
+  constexpr size_t kMaxCaptureBytes = 1024 * 1024;
+  static constexpr char kTruncMarker[] = "\n[output truncated at 1 MiB]\n";
   std::string stdoutBuf, stderrBuf;
   auto drainPipe = [](HANDLE hPipe, std::string& dst) {
     char buf[4096];
     DWORD bytesRead = 0;
+    bool truncated = false;
     while (::ReadFile(hPipe, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
-      dst.append(buf, bytesRead);
+      if (dst.size() < kMaxCaptureBytes) {
+        const size_t avail = kMaxCaptureBytes - dst.size();
+        const size_t take = std::min<size_t>(avail, bytesRead);
+        dst.append(buf, take);
+        if (take < bytesRead && !truncated) {
+          dst.append(kTruncMarker, sizeof(kTruncMarker) - 1);
+          truncated = true;
+        }
+      } else if (!truncated) {
+        dst.append(kTruncMarker, sizeof(kTruncMarker) - 1);
+        truncated = true;
+      }
     }
   };
   std::thread tOut(drainPipe, gOutRead.Get(), std::ref(stdoutBuf));
@@ -1111,7 +1125,9 @@ AINET_API int32_t AINET_CALL ainet_exec_sandboxed(
     out_result->timed_out = 1;
     ::TerminateJobObject(rawJob->handle.Get(), 1);
     ::TerminateProcess(gProc.Get(), 1);
-    ::WaitForSingleObject(gProc.Get(), 2000);
+    ::WaitForSingleObject(gProc.Get(), 1000);
+    ::CancelSynchronousIo(static_cast<HANDLE>(tOut.native_handle()));
+    ::CancelSynchronousIo(static_cast<HANDLE>(tErr.native_handle()));
   }
 
   DWORD exitCode = 1;
@@ -1205,7 +1221,7 @@ AINET_API int32_t AINET_CALL ainet_tray_start(const AinetTrayConfig* config) {
 
   HANDLE readyEv = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
   HandleGuard readyGuard(readyEv);
-  bool ok = false;
+  std::atomic<bool> ok{false};
 
   g_tray.worker = std::thread([readyEv, &ok]() {
     ThreadComScope com(COINIT_APARTMENTTHREADED);
@@ -1232,7 +1248,7 @@ AINET_API int32_t AINET_CALL ainet_tray_start(const AinetTrayConfig* config) {
         g_tray.owns_icon = (g_tray.hicon != nullptr);
       }
       applyTrayNotifyUpdate(hwnd, true);
-      ok = true;
+      ok.store(true, std::memory_order_release);
       ::SetEvent(readyEv);
 
       MSG msg{};
@@ -1255,8 +1271,8 @@ AINET_API int32_t AINET_CALL ainet_tray_start(const AinetTrayConfig* config) {
   });
 
   ::WaitForSingleObject(readyEv, 3000);
-  if (!ok) {
-    if (g_tray.worker.joinable()) g_tray.worker.join();
+  if (!ok.load(std::memory_order_acquire)) {
+    ainet_tray_stop();
     return AINET_ERR_INIT_FAILED;
   }
   return AINET_OK;
@@ -1283,15 +1299,19 @@ AINET_API int32_t AINET_CALL ainet_tray_update(const AinetTrayConfig* config) {
 
 AINET_API void AINET_CALL ainet_tray_stop(void) {
   HWND hwnd = nullptr;
+  std::thread prior;
   {
     std::lock_guard<std::mutex> lk(g_tray.mu);
     hwnd = g_tray.hwnd;
+    g_tray.callback = nullptr;
+    g_tray.user_data = nullptr;
+    prior = std::move(g_tray.worker);
   }
   if (hwnd) {
     ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
   }
-  if (g_tray.worker.joinable()) {
-    g_tray.worker.join();
+  if (prior.joinable()) {
+    prior.join();
   }
 }
 
@@ -1346,7 +1366,7 @@ AINET_API int32_t AINET_CALL ainet_register_install(const AinetInstallRegOptions
   const std::wstring verW =
       (options->app_version_utf8 && options->app_version_utf8[0] != '\0')
           ? utf8ToWide(options->app_version_utf8)
-          : L"0.130.0";
+          : L"0.140.0";
   const std::wstring icoW =
       (options->icon_path_utf8 && options->icon_path_utf8[0] != '\0')
           ? fs::absolute(utf8ToWide(options->icon_path_utf8)).wstring()
@@ -1376,6 +1396,12 @@ AINET_API int32_t AINET_CALL ainet_register_install(const AinetInstallRegOptions
 
   if (options->enable_autostart) {
     setRegString(HKEY_CURRENT_USER, kRegRunKeyW, L"AINetController", L"\"" + exeW + L"\"");
+  } else {
+    HKEY hRun = nullptr;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, kRegRunKeyW, 0, KEY_SET_VALUE, &hRun) == ERROR_SUCCESS) {
+      ::RegDeleteValueW(hRun, L"AINetController");
+      ::RegCloseKey(hRun);
+    }
   }
 
   if (options->register_uninstall) {
@@ -1443,9 +1469,12 @@ uint64_t fileTimeToU64(const FILETIME& ft) noexcept {
 struct CpuSampleState {
   std::mutex mu;
   bool has_prev = false;
+  bool has_sample = false;
   uint64_t prev_idle = 0;
   uint64_t prev_kernel = 0;
   uint64_t prev_user = 0;
+  uint64_t last_sample_tick = 0;
+  double last_cpu_percent = 0.0;
 } g_cpuSample;
 
 }  // namespace
@@ -1466,11 +1495,19 @@ AINET_API int32_t AINET_CALL ainet_get_system_metrics(AinetSystemMetrics* out_me
     const uint64_t idleNow = fileTimeToU64(idleFt);
     const uint64_t kernelNow = fileTimeToU64(kernelFt);
     const uint64_t userNow = fileTimeToU64(userFt);
+    const uint64_t tickNow = ::GetTickCount64();
 
     std::lock_guard<std::mutex> lk(g_cpuSample.mu);
     if (!g_cpuSample.has_prev) {
       g_cpuSample.has_prev = true;
+      g_cpuSample.prev_idle = idleNow;
+      g_cpuSample.prev_kernel = kernelNow;
+      g_cpuSample.prev_user = userNow;
+      g_cpuSample.last_sample_tick = tickNow;
+      g_cpuSample.last_cpu_percent = 0.0;
       out_metrics->cpu_percent = 0.0;
+    } else if (g_cpuSample.has_sample && (tickNow - g_cpuSample.last_sample_tick) < 250) {
+      out_metrics->cpu_percent = g_cpuSample.last_cpu_percent;
     } else {
       const uint64_t dIdle = idleNow - g_cpuSample.prev_idle;
       const uint64_t dKernel = kernelNow - g_cpuSample.prev_kernel;
@@ -1478,15 +1515,19 @@ AINET_API int32_t AINET_CALL ainet_get_system_metrics(AinetSystemMetrics* out_me
       const uint64_t total = dKernel + dUser;
       if (total > 0 && total >= dIdle) {
         const uint64_t busy = total - dIdle;
-        out_metrics->cpu_percent =
+        const double pct =
             std::clamp((static_cast<double>(busy) / static_cast<double>(total)) * 100.0, 0.0, 100.0);
+        g_cpuSample.last_cpu_percent = pct;
+        g_cpuSample.has_sample = true;
+        out_metrics->cpu_percent = pct;
       } else {
-        out_metrics->cpu_percent = 0.0;
+        out_metrics->cpu_percent = g_cpuSample.last_cpu_percent;
       }
+      g_cpuSample.prev_idle = idleNow;
+      g_cpuSample.prev_kernel = kernelNow;
+      g_cpuSample.prev_user = userNow;
+      g_cpuSample.last_sample_tick = tickNow;
     }
-    g_cpuSample.prev_idle = idleNow;
-    g_cpuSample.prev_kernel = kernelNow;
-    g_cpuSample.prev_user = userNow;
   }
 
   // 2. Physical RAM usage via GlobalMemoryStatusEx

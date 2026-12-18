@@ -39,6 +39,9 @@ class FfiCaptureSession implements CaptureSession {
   bool _destroyPending = false;
 
   ReceivePort? _replyPort;
+  ReceivePort? _errorPort;
+  ReceivePort? _exitPort;
+  Completer<SendPort>? _readyCompleter;
   SendPort? _workerPort;
   Future<SendPort>? _workerFuture;
   int _nextReqId = 1;
@@ -54,13 +57,52 @@ class FfiCaptureSession implements CaptureSession {
     }
   }
 
+  void _failWorkerAndCleanup(Object error) {
+    _workerStopped = true;
+    _workerPort = null;
+    _workerFuture = null;
+    _replyPort?.close();
+    _replyPort = null;
+    _errorPort?.close();
+    _errorPort = null;
+    _exitPort?.close();
+    _exitPort = null;
+    final Completer<SendPort>? rc = _readyCompleter;
+    _readyCompleter = null;
+    if (rc != null && !rc.isCompleted) {
+      rc.completeError(error);
+    }
+    if (_pending.isNotEmpty) {
+      final List<Completer<Object?>> inflight =
+          List<Completer<Object?>>.from(_pending.values);
+      _pending.clear();
+      for (final Completer<Object?> c in inflight) {
+        if (!c.isCompleted) {
+          c.completeError(error);
+        }
+      }
+    }
+    _finalizeDestroyIfReady();
+  }
+
   Future<SendPort> _ensureWorker() {
+    if (_destroyed) {
+      return Future<SendPort>.error(
+        NativeException(NativeStatus.invalidArg, 'CaptureSession is destroyed'),
+      );
+    }
     if (_workerPort != null) return Future<SendPort>.value(_workerPort!);
     if (_workerFuture != null) return _workerFuture!;
 
     final ReceivePort port = ReceivePort();
+    final ReceivePort errPort = ReceivePort();
+    final ReceivePort exitPort = ReceivePort();
     _replyPort = port;
+    _errorPort = errPort;
+    _exitPort = exitPort;
+    _workerStopped = false;
     final Completer<SendPort> ready = Completer<SendPort>();
+    _readyCompleter = ready;
 
     port.listen((Object? msg) {
       if (msg is SendPort) {
@@ -74,12 +116,30 @@ class FfiCaptureSession implements CaptureSession {
           _workerStopped = true;
           _replyPort?.close();
           _replyPort = null;
+          _errorPort?.close();
+          _errorPort = null;
+          _exitPort?.close();
+          _exitPort = null;
           _workerPort = null;
+          _workerFuture = null;
           _finalizeDestroyIfReady();
           return;
         }
         final Completer<Object?>? c = _pending.remove(id);
         c?.complete(payload);
+      }
+    });
+
+    errPort.listen((Object? errMsg) {
+      _failWorkerAndCleanup(
+        NativeException(NativeStatus.internal, 'Capture worker isolate error: $errMsg'),
+      );
+    });
+    exitPort.listen((Object? _) {
+      if (!_workerStopped) {
+        _failWorkerAndCleanup(
+          NativeException(NativeStatus.internal, 'Capture worker isolate exited unexpectedly'),
+        );
       }
     });
 
@@ -89,8 +149,14 @@ class FfiCaptureSession implements CaptureSession {
     _workerFuture = Isolate.spawn(
       _captureWorkerEntry,
       (mainSend, dllPath, handleAddr),
+      onError: errPort.sendPort,
+      onExit: exitPort.sendPort,
+      errorsAreFatal: true,
       debugName: 'ainet_capture_worker',
-    ).then((_) => ready.future);
+    ).then((_) => ready.future).catchError((Object e, StackTrace st) {
+      _failWorkerAndCleanup(e);
+      return Future<SendPort>.error(e, st);
+    });
     return _workerFuture!;
   }
 
@@ -705,6 +771,16 @@ class FfiNativeApi implements NativeApi {
   NativeCallable<AinetTrayMenuCallbackNative>? _trayCallable;
   bool _disposed = false;
 
+  late final Pointer<AinetMouseInput> _mousePtr = calloc<AinetMouseInput>();
+  late final Pointer<AinetKeyInput> _keyPtr = calloc<AinetKeyInput>();
+  late final Pointer<AinetTouchPoint> _touchArr = calloc<AinetTouchPoint>(10);
+  late final Pointer<AinetSystemMetrics> _metricsPtr =
+      calloc<AinetSystemMetrics>();
+  late final Pointer<Int32> _clipOutLen = calloc<Int32>();
+  late final Pointer<Uint32> _clipOutSeq = calloc<Uint32>();
+  Pointer<Uint8>? _clipScratchBuf;
+  int _clipScratchCap = 0;
+
   /// Attempts to load `ainet_native.dll` from [explicitPath] or standard search locations.
   /// Returns `null` if unavailable (non-Windows, DLL absent, or ABI mismatch).
   static FfiNativeApi? tryLoad({String? explicitPath}) {
@@ -722,7 +798,13 @@ class FfiNativeApi implements NativeApi {
     candidates.add(p.join(exeDir, 'ainet_native.dll'));
     candidates.add(p.join(Directory.current.path, 'ainet_native.dll'));
     candidates.add(
+      p.normalize(p.join(Directory.current.path, 'native', 'win', 'ainet_native', 'build', 'Release', 'ainet_native.dll')),
+    );
+    candidates.add(
       p.normalize(p.join(Directory.current.path, 'native', 'win', 'ainet_native', 'build', 'ainet_native.dll')),
+    );
+    candidates.add(
+      p.normalize(p.join(Directory.current.path, '..', '..', '..', 'native', 'win', 'ainet_native', 'build', 'Release', 'ainet_native.dll')),
     );
     candidates.add(
       p.normalize(p.join(Directory.current.path, '..', '..', '..', 'native', 'win', 'ainet_native', 'build', 'ainet_native.dll')),
@@ -860,104 +942,99 @@ class FfiNativeApi implements NativeApi {
 
   @override
   void sendMouse(MouseInput input) {
-    final Pointer<AinetMouseInput> ptr = calloc<AinetMouseInput>();
-    try {
-      ptr.ref.action = input.action;
-      ptr.ref.button = input.button;
-      ptr.ref.x = input.x;
-      ptr.ref.y = input.y;
-      ptr.ref.wheelDelta = input.wheelDelta;
-      ptr.ref.isNormalized = input.isNormalized ? 1 : 0;
-      final int st = _bindings.sendMouse(ptr);
-      if (st != NativeStatus.ok) {
-        throw NativeException(st, lastError);
-      }
-    } finally {
-      calloc.free(ptr);
+    if (_disposed) return;
+    _mousePtr.ref.action = input.action;
+    _mousePtr.ref.button = input.button;
+    _mousePtr.ref.x = input.x;
+    _mousePtr.ref.y = input.y;
+    _mousePtr.ref.wheelDelta = input.wheelDelta;
+    _mousePtr.ref.isNormalized = input.isNormalized ? 1 : 0;
+    final int st = _bindings.sendMouse(_mousePtr);
+    if (st != NativeStatus.ok) {
+      throw NativeException(st, lastError);
     }
   }
 
   @override
   void sendKey(KeyInput input) {
-    final Pointer<AinetKeyInput> ptr = calloc<AinetKeyInput>();
+    if (_disposed) return;
     final Pointer<Utf8> textPtr =
         input.text != null ? input.text!.toNativeUtf8() : nullptr;
     try {
-      ptr.ref.action = input.action;
-      ptr.ref.vk = input.vk;
-      ptr.ref.scancode = input.scancode;
-      ptr.ref.extended = input.extended ? 1 : 0;
-      ptr.ref.utf8Text = textPtr;
-      final int st = _bindings.sendKey(ptr);
+      _keyPtr.ref.action = input.action;
+      _keyPtr.ref.vk = input.vk;
+      _keyPtr.ref.scancode = input.scancode;
+      _keyPtr.ref.extended = input.extended ? 1 : 0;
+      _keyPtr.ref.utf8Text = textPtr;
+      final int st = _bindings.sendKey(_keyPtr);
       if (st != NativeStatus.ok) {
         throw NativeException(st, lastError);
       }
     } finally {
       if (textPtr != nullptr) calloc.free(textPtr);
-      calloc.free(ptr);
     }
   }
 
   @override
   void sendTouch(List<TouchPoint> points) {
-    if (points.isEmpty) return;
+    if (_disposed || points.isEmpty) return;
     final int count = points.length > 10 ? 10 : points.length;
-    final Pointer<AinetTouchPoint> arr = calloc<AinetTouchPoint>(count);
-    try {
-      for (int i = 0; i < count; i++) {
-        final AinetTouchPoint dst = (arr + i).ref;
-        final TouchPoint src = points[i];
-        dst.id = src.id;
-        dst.flags = src.flags;
-        dst.x = src.x;
-        dst.y = src.y;
-        dst.pressure = src.pressure;
-        dst.radiusPx = src.radiusPx;
-      }
-      final int st = _bindings.sendTouch(arr, count);
-      if (st != NativeStatus.ok) {
-        throw NativeException(st, lastError);
-      }
-    } finally {
-      calloc.free(arr);
+    for (int i = 0; i < count; i++) {
+      final AinetTouchPoint dst = (_touchArr + i).ref;
+      final TouchPoint src = points[i];
+      dst.id = src.id;
+      dst.flags = src.flags;
+      dst.x = src.x;
+      dst.y = src.y;
+      dst.pressure = src.pressure;
+      dst.radiusPx = src.radiusPx;
+    }
+    final int st = _bindings.sendTouch(_touchArr, count);
+    if (st != NativeStatus.ok) {
+      throw NativeException(st, lastError);
     }
   }
 
   @override
   ClipboardContent? clipboardGet({int maxBytes = 524288}) {
+    if (_disposed) return null;
     final int cap = maxBytes.clamp(256, 4 * 1024 * 1024);
-    final Pointer<Uint8> buf = calloc<Uint8>(cap);
-    final Pointer<Int32> outLen = calloc<Int32>();
-    final Pointer<Uint32> outSeq = calloc<Uint32>();
-    try {
-      final int st =
-          _bindings.clipboardGet(buf.cast<Utf8>(), cap, outLen, outSeq);
-      if (st != NativeStatus.ok) return null;
-      final int len = outLen.value.clamp(0, cap);
-      final String text = len > 0
-          ? utf8.decode(buf.asTypedList(len), allowMalformed: true)
-          : '';
-      return ClipboardContent(text, outSeq.value);
-    } finally {
-      calloc.free(buf);
-      calloc.free(outLen);
-      calloc.free(outSeq);
+    if (_clipScratchBuf == null ||
+        _clipScratchBuf == nullptr ||
+        _clipScratchCap < cap) {
+      if (_clipScratchBuf != null && _clipScratchBuf != nullptr) {
+        calloc.free(_clipScratchBuf!);
+      }
+      _clipScratchBuf = calloc<Uint8>(cap);
+      _clipScratchCap = cap;
     }
+    final Pointer<Uint8> buf = _clipScratchBuf!;
+    final int st = _bindings.clipboardGet(
+      buf.cast<Utf8>(),
+      _clipScratchCap,
+      _clipOutLen,
+      _clipOutSeq,
+    );
+    if (st != NativeStatus.ok) return null;
+    final int len = _clipOutLen.value.clamp(0, _clipScratchCap);
+    final String text = len > 0
+        ? utf8.decode(buf.asTypedList(len), allowMalformed: true)
+        : '';
+    return ClipboardContent(text, _clipOutSeq.value);
   }
 
   @override
   int clipboardSet(String text) {
+    if (_disposed) return 0;
     final Pointer<Utf8> ptr = text.toNativeUtf8();
-    final Pointer<Uint32> outSeq = calloc<Uint32>();
     try {
-      final int st = _bindings.clipboardSet(ptr, outSeq);
+      final int st = _bindings.clipboardSet(ptr, _clipOutSeq);
       if (st != NativeStatus.ok) {
         throw NativeException(st, lastError);
       }
-      return outSeq.value;
+      return _clipOutSeq.value;
     } finally {
       calloc.free(ptr);
-      calloc.free(outSeq);
     }
   }
 
@@ -1178,21 +1255,18 @@ class FfiNativeApi implements NativeApi {
   @override
   SystemMetrics? getSystemMetrics() {
     if (_disposed) return null;
-    final Pointer<AinetSystemMetrics> ptr = calloc<AinetSystemMetrics>();
     try {
-      final int st = _bindings.getSystemMetrics(ptr);
+      final int st = _bindings.getSystemMetrics(_metricsPtr);
       if (st != NativeStatus.ok) return null;
       double clean(double v) => v.isFinite && v >= 0.0 ? v : 0.0;
       return SystemMetrics(
-        cpuPercent: clean(ptr.ref.cpuPercent),
-        ramTotalGb: clean(ptr.ref.ramTotalGb),
-        ramUsedGb: clean(ptr.ref.ramUsedGb),
-        diskPercent: clean(ptr.ref.diskPercent),
+        cpuPercent: clean(_metricsPtr.ref.cpuPercent),
+        ramTotalGb: clean(_metricsPtr.ref.ramTotalGb),
+        ramUsedGb: clean(_metricsPtr.ref.ramUsedGb),
+        diskPercent: clean(_metricsPtr.ref.diskPercent),
       );
     } catch (_) {
       return null;
-    } finally {
-      calloc.free(ptr);
     }
   }
 
@@ -1276,6 +1350,17 @@ class FfiNativeApi implements NativeApi {
     }
     for (final int jid in List<int>.from(_jobs.keys)) {
       jobDestroy(jid);
+    }
+    calloc.free(_mousePtr);
+    calloc.free(_keyPtr);
+    calloc.free(_touchArr);
+    calloc.free(_metricsPtr);
+    calloc.free(_clipOutLen);
+    calloc.free(_clipOutSeq);
+    if (_clipScratchBuf != null && _clipScratchBuf != nullptr) {
+      calloc.free(_clipScratchBuf!);
+      _clipScratchBuf = null;
+      _clipScratchCap = 0;
     }
     ChaCha20Poly1305.resetDefaultBackend();
     _aeadBackend.dispose();

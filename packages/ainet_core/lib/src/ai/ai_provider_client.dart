@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
@@ -60,6 +61,7 @@ class PackageHttpAiTransport implements AiHttpTransport {
     final http.StreamedResponse streamed =
         await _client.send(req).timeout(timeout);
     if (streamed.statusCode >= 300 && streamed.statusCode < 400) {
+      await streamed.stream.drain<void>().catchError((_) {});
       throw StateError('HTTP redirect blocked for AI endpoint.');
     }
     final String body = await _readBounded(streamed, maxGetBytes, timeout);
@@ -81,6 +83,7 @@ class PackageHttpAiTransport implements AiHttpTransport {
     final http.StreamedResponse streamed =
         await _client.send(req).timeout(timeout);
     if (streamed.statusCode >= 300 && streamed.statusCode < 400) {
+      await streamed.stream.drain<void>().catchError((_) {});
       throw StateError('HTTP redirect blocked for AI endpoint.');
     }
     final String respBody = await _readBounded(streamed, maxPostBytes, timeout);
@@ -92,14 +95,14 @@ class PackageHttpAiTransport implements AiHttpTransport {
     int maxBytes,
     Duration timeout,
   ) async {
-    final List<int> bytes = <int>[];
+    final BytesBuilder builder = BytesBuilder(copy: false);
     await for (final List<int> chunk in resp.stream.timeout(timeout)) {
-      if (bytes.length + chunk.length > maxBytes) {
+      if (builder.length + chunk.length > maxBytes) {
         throw StateError('AI provider response exceeded $maxBytes byte limit.');
       }
-      bytes.addAll(chunk);
+      builder.add(chunk);
     }
-    return utf8.decode(bytes, allowMalformed: true);
+    return utf8.decode(builder.takeBytes(), allowMalformed: true);
   }
 
   void close() {
@@ -119,6 +122,13 @@ class AiProviderClient {
 
   AiProviderClient({AiHttpTransport? transport})
       : _transport = transport ?? PackageHttpAiTransport();
+
+  /// Closes the underlying HTTP client when owned by the default transport.
+  void close() {
+    if (_transport case final PackageHttpAiTransport httpTransport) {
+      httpTransport.close();
+    }
+  }
 
   /// Returns `true` if [uri] targets a loopback host (`127.0.0.1`, `::1`, `localhost`).
   static bool isLoopbackUri(Uri uri) {

@@ -28,6 +28,10 @@ class AdapterSnapshot {
 class HostInspector {
   static String? _cachedLanIp;
   static int _cachedLanIpAtMs = 0;
+  static List<AdapterSnapshot>? _cachedAdapters;
+  static int _cachedAdaptersAtMs = 0;
+  static List<AppCandidate>? _cachedApps;
+  static int _cachedAppsAtMs = 0;
 
   static Future<String> detectPrimaryLanIp() async {
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -68,7 +72,15 @@ class HostInspector {
     return best;
   }
 
-  static Future<List<AdapterSnapshot>> sampleActiveAdapters() async {
+  static Future<List<AdapterSnapshot>> sampleActiveAdapters({
+    bool forceRefresh = false,
+  }) async {
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!forceRefresh &&
+        _cachedAdapters != null &&
+        (nowMs - _cachedAdaptersAtMs) < 10000) {
+      return _cachedAdapters!;
+    }
     final List<AdapterSnapshot> out = <AdapterSnapshot>[];
     try {
       final List<NetworkInterface> ifaces = await NetworkInterface.list(
@@ -86,11 +98,37 @@ class HostInspector {
     if (out.isEmpty) {
       out.add(const AdapterSnapshot(name: 'Loopback', ipv4: '127.0.0.1'));
     }
-    return out;
+    _cachedAdapters = List<AdapterSnapshot>.unmodifiable(out);
+    _cachedAdaptersAtMs = nowMs;
+    return _cachedAdapters!;
   }
 
   /// Discovers common installed Windows / POSIX applications (browsers, editors, terminals, media).
-  static List<AppCandidate> discoverInstalledApps({String? category}) {
+  static List<AppCandidate> discoverInstalledApps({
+    String? category,
+    bool forceRefresh = false,
+  }) {
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    List<AppCandidate>? base = (!forceRefresh &&
+            _cachedApps != null &&
+            (nowMs - _cachedAppsAtMs) < 60000)
+        ? _cachedApps
+        : null;
+    if (base == null) {
+      base = _scanInstalledApps();
+      _cachedApps = List<AppCandidate>.unmodifiable(base);
+      _cachedAppsAtMs = nowMs;
+    }
+    if (category == null || category.isEmpty) {
+      return base;
+    }
+    final String catLow = category.toLowerCase();
+    return base
+        .where((AppCandidate a) => a.category == catLow)
+        .toList(growable: false);
+  }
+
+  static List<AppCandidate> _scanInstalledApps() {
     final List<AppCandidate> found = <AppCandidate>[];
     final Set<String> seenIds = <String>{};
 
@@ -101,11 +139,6 @@ class HostInspector {
       List<String> candidatePaths, {
       List<String> aliases = const <String>[],
     }) {
-      if (category != null &&
-          category.isNotEmpty &&
-          category.toLowerCase() != cat) {
-        return;
-      }
       for (final String path in candidatePaths) {
         if (path.isEmpty) continue;
         if (File(path).existsSync()) {

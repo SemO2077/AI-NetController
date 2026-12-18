@@ -63,7 +63,7 @@ class ReleaseCatalogService {
   ReleaseCatalogService({
     required this.selfUpdater,
     this.repoRootDir,
-    this.appVersion = '0.130.0',
+    this.appVersion = '0.140.0',
     this.channel = 'beta',
     this.githubReleasesApiUrl = kDefaultGithubReleasesApiUrl,
     this.gitlabReleasesApiUrl = kDefaultGitlabReleasesApiUrl,
@@ -105,6 +105,15 @@ class ReleaseCatalogService {
   List<Map<String, dynamic>>? _gitlabRawReleases;
   RemoteReleaseRecord? _cachedSummary;
   int _checkedAtMs = 0;
+  Future<({RemoteReleaseRecord? release, String? error, bool fromCache})>?
+      _inFlightQuery;
+
+  void close() {
+    _lazyFetcher?.close();
+    _lazyFetcher = null;
+    _lazyApiClient?.close();
+    _lazyApiClient = null;
+  }
 
   static Map<String, String> buildReleaseMirrors(String tag) {
     final String encTag = Uri.encodeComponent(tag);
@@ -163,21 +172,42 @@ class ReleaseCatalogService {
   }
 
   Future<({RemoteReleaseRecord? release, String? error, bool fromCache})>
-      queryLatestRemoteRelease({bool force = false}) async {
+      queryLatestRemoteRelease({bool force = false}) {
     if (!enableRemoteFetch) {
-      return (
+      return Future<({RemoteReleaseRecord? release, String? error, bool fromCache})>.value((
         release: null,
         error: 'Remote release check disabled',
         fromCache: false,
-      );
+      ));
     }
 
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
     if (!force &&
         _cachedSummary != null &&
         (nowMs - _checkedAtMs) < cacheTtl.inMilliseconds) {
-      return (release: _cachedSummary, error: null, fromCache: true);
+      return Future<({RemoteReleaseRecord? release, String? error, bool fromCache})>.value(
+        (release: _cachedSummary, error: null, fromCache: true),
+      );
     }
+
+    final Future<({RemoteReleaseRecord? release, String? error, bool fromCache})>?
+        existing = _inFlightQuery;
+    if (existing != null && !force) {
+      return existing;
+    }
+
+    final Future<({RemoteReleaseRecord? release, String? error, bool fromCache})>
+        req = _runRemoteReleaseQuery(nowMs);
+    _inFlightQuery = req;
+    return req.whenComplete(() {
+      if (identical(_inFlightQuery, req)) {
+        _inFlightQuery = null;
+      }
+    });
+  }
+
+  Future<({RemoteReleaseRecord? release, String? error, bool fromCache})>
+      _runRemoteReleaseQuery(int nowMs) async {
 
     final bool includePrereleases =
         channel.toLowerCase() != 'stable' || isPrereleaseSemver(appVersion);

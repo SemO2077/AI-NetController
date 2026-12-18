@@ -142,6 +142,14 @@ class HostDaemon {
       onRequestExit: onRequestExit,
     );
 
+    releaseCatalog = releaseCatalogOverride ??
+        ReleaseCatalogService(
+          selfUpdater: selfUpdater,
+          repoRootDir: options.repoRootDir,
+          appVersion: options.appVersion,
+          enableRemoteFetch: options.enableRemoteReleaseFetch,
+        );
+
     httpServer = HttpControlServer(
       wsServer: wsServer,
       configManager: configManager,
@@ -153,13 +161,7 @@ class HostDaemon {
       wolBroadcaster: wolBroadcaster,
       wolScheduleEngine: wolScheduleEngine,
       remoteRpc: remoteRpcOverride,
-      releaseCatalog: releaseCatalogOverride ??
-          ReleaseCatalogService(
-            selfUpdater: selfUpdater,
-            repoRootDir: options.repoRootDir,
-            appVersion: options.appVersion,
-            enableRemoteFetch: options.enableRemoteReleaseFetch,
-          ),
+      releaseCatalog: releaseCatalog,
       bindHost: options.httpHost,
       port: options.httpPort,
       allowLanWeb: options.allowLanWeb,
@@ -179,6 +181,7 @@ class HostDaemon {
   late final WolBroadcaster wolBroadcaster;
   late final WolScheduleEngine wolScheduleEngine;
   late final AiHubService aiHub;
+  late final ReleaseCatalogService releaseCatalog;
   late final HostWsServer wsServer;
   late final HttpControlServer httpServer;
 
@@ -194,6 +197,9 @@ class HostDaemon {
     wolScheduleEngine.stop();
     await httpServer.stop();
     await wsServer.stop();
+    aiHub.close();
+    releaseCatalog.close();
+    selfUpdater.close();
     nativeApi.dispose();
   }
 }

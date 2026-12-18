@@ -74,16 +74,49 @@ class ClientSession {
   final Set<String> heldMouseButtons = <String>{};
   Map<String, dynamic> helloCaps = <String, dynamic>{};
 
-  // Reusable 18-byte FrameEnvelope scratch header (eliminates per-frame allocs)
+  // Reusable 18-byte FrameEnvelope & 30-byte dirty-rect prefix scratch buffers
   final Uint8List _envelopeScratch = Uint8List(kFrameEnvelopeHeaderSize);
+  final Uint8List _dirtyPrefixScratch =
+      Uint8List(kFrameEnvelopeHeaderSize + 12);
 
-  // Single strictly-ordered TX queue per client
+  static const int maxTxQueueDepth = 64;
+  static const int maxRxQueueDepth = 128;
+
   final Queue<_TxItem> _txQueue = Queue<_TxItem>();
   bool _draining = false;
   bool _closed = false;
 
+  final Queue<Future<void> Function()> _rxQueue = Queue<Future<void> Function()>();
+  bool _rxRunning = false;
+
   bool get isClosed => _closed || socket.readyState != WebSocket.open;
   bool get isVaultEstablished => vault != null && vault!.isEstablished;
+
+  /// Runs inbound message handlers strictly in FIFO arrival order per session.
+  void enqueueInbound(Future<void> Function() task) {
+    if (_closed) return;
+    if (_rxRunning || _rxQueue.isNotEmpty) {
+      if (_rxQueue.length >= maxRxQueueDepth) return;
+      _rxQueue.add(task);
+      return;
+    }
+    unawaited(_drainInbound(task));
+  }
+
+  Future<void> _drainInbound(Future<void> Function() first) async {
+    _rxRunning = true;
+    try {
+      Future<void> Function()? cur = first;
+      while (cur != null && !_closed) {
+        try {
+          await cur();
+        } catch (_) {}
+        cur = (_rxQueue.isNotEmpty && !_closed) ? _rxQueue.removeFirst() : null;
+      }
+    } finally {
+      _rxRunning = false;
+    }
+  }
 
   int nextOutboundSeq() {
     _outboundSeq++;
@@ -91,9 +124,11 @@ class ClientSession {
     return _outboundSeq;
   }
 
+  bool get _canFastPathTx => !_closed && _txQueue.isEmpty && !_draining;
+
   /// Enqueues an action on the single ordered TX queue so all writes execute FIFO.
   Future<int> _enqueue(FutureOr<int> Function() action) {
-    if (_closed) {
+    if (_closed || _txQueue.length >= maxTxQueueDepth) {
       return Future<int>.value(0);
     }
     final Completer<int> c = Completer<int>();
@@ -126,12 +161,17 @@ class ClientSession {
   }
 
   /// Sends a raw text JSON frame in order.
-  Future<void> sendText(String text) async {
-    await _enqueue(() {
+  Future<void> sendText(String text) {
+    if (_closed) return Future<void>.value();
+    if (_canFastPathTx) {
+      socket.add(text);
+      return Future<void>.value();
+    }
+    return _enqueue(() {
       if (_closed) return 0;
       socket.add(text);
       return 0;
-    });
+    }).then((_) {});
   }
 
   /// Sends a JSON object encoded as UTF-8 text in order.
@@ -139,12 +179,52 @@ class ClientSession {
       sendText(jsonEncode(obj));
 
   /// Sends raw pre-framed binary bytes in order (e.g. plaintext OP_AUTH challenge).
-  Future<void> sendRawBinary(Uint8List frame) async {
-    await _enqueue(() {
+  Future<void> sendRawBinary(Uint8List frame) {
+    if (_closed) return Future<void>.value();
+    if (_canFastPathTx) {
+      socket.add(frame);
+      return Future<void>.value();
+    }
+    return _enqueue(() {
       if (_closed) return 0;
       socket.add(frame);
       return 0;
-    });
+    }).then((_) {});
+  }
+
+  int _writePacketNow(int opcode, Uint8List payloadBytes, int seq, int wireExtra) {
+    if (_closed) return 0;
+    final CryptoVaultSession? v = vault;
+    if (v != null && v.isEstablished) {
+      final int hdrSeq = seq > 0
+          ? seq
+          : ((opcode == BinaryOpcode.auth || opcode == BinaryOpcode.ping)
+              ? 0
+              : nextOutboundSeq());
+      final Uint8List out = v.encryptWirePacketWithHeaderSeq(
+        opcode,
+        payloadBytes,
+        extraFlags: wireExtra,
+        headerSeq: hdrSeq,
+      );
+      socket.add(out);
+      return hdrSeq > 0 ? hdrSeq : v.txSeq;
+    }
+
+    int outSeq = seq;
+    if (outSeq <= 0 &&
+        opcode != BinaryOpcode.auth &&
+        opcode != BinaryOpcode.ping) {
+      outSeq = nextOutboundSeq();
+    }
+    final Uint8List packet = packPacket(
+      opcode,
+      payloadBytes,
+      flags: wireExtra,
+      seq: outSeq,
+    );
+    socket.add(packet);
+    return outSeq;
   }
 
   /// Atomically allocates `seq`, encrypts via AEAD if the vault is established,
@@ -155,62 +235,30 @@ class ClientSession {
     int seq = 0,
     int extraFlags = 0,
   }) {
+    if (_closed) return Future<int>.value(0);
     final Uint8List payloadBytes =
         payload is Uint8List ? payload : Uint8List.fromList(payload);
     final int wireExtra = extraFlags & 0xFF;
 
-    return _enqueue(() {
-      if (_closed) return 0;
-      final CryptoVaultSession? v = vault;
-      if (v != null && v.isEstablished) {
-        final int hdrSeq = seq > 0
-            ? seq
-            : ((opcode == BinaryOpcode.auth || opcode == BinaryOpcode.ping)
-                ? 0
-                : nextOutboundSeq());
-        final Uint8List out = v.encryptWirePacketWithHeaderSeq(
-          opcode,
-          payloadBytes,
-          extraFlags: wireExtra,
-          headerSeq: hdrSeq,
-        );
-        socket.add(out);
-        return hdrSeq > 0 ? hdrSeq : v.txSeq;
-      }
-
-      int outSeq = seq;
-      if (outSeq <= 0 &&
-          opcode != BinaryOpcode.auth &&
-          opcode != BinaryOpcode.ping) {
-        outSeq = nextOutboundSeq();
-      }
-      final Uint8List packet = packPacket(
-        opcode,
-        payloadBytes,
-        flags: wireExtra,
-        seq: outSeq,
-      );
-      socket.add(packet);
-      return outSeq;
-    });
+    if (_canFastPathTx) {
+      return Future<int>.value(_writePacketNow(opcode, payloadBytes, seq, wireExtra));
+    }
+    return _enqueue(() => _writePacketNow(opcode, payloadBytes, seq, wireExtra));
   }
 
-  /// Zero-extra-copy hot-path TX for `OP_FRAME` with an 18-byte [FrameEnvelope].
-  ///
-  /// Writes the 18-byte envelope into a session scratch buffer and encrypts
-  /// `(envelope, mediaBytes)` directly into the single outbound wire packet
-  /// without allocating an intermediate `packFrameEnvelope` buffer.
-  Future<int> sendFrameEnvelope(
+  int _writeFramePartsNow(
     FrameEnvelope envelope,
-    Uint8List mediaBytes, {
-    int extraFlags = 0,
-  }) {
-    final int wireExtra = (ProtocolFlags.frameMeta | extraFlags) & 0xFF;
-    return _enqueue(() {
-      if (_closed) return 0;
+    Uint8List? midHeader,
+    Uint8List mediaBytes,
+    int wireExtra,
+  ) {
+    if (_closed) return 0;
+    final int midLen = midHeader?.length ?? 0;
+    final int hdrSeq = nextOutboundSeq();
+    final CryptoVaultSession? v = vault;
+
+    if (midLen == 0) {
       envelope.writeHeaderTo(_envelopeScratch, 0);
-      final int hdrSeq = nextOutboundSeq();
-      final CryptoVaultSession? v = vault;
       if (v != null && v.isEstablished) {
         final Uint8List out = v.encryptWirePacketParts(
           BinaryOpcode.frame,
@@ -244,7 +292,56 @@ class ClientSession {
       );
       socket.add(out);
       return hdrSeq;
-    });
+    }
+
+    final Uint8List prefix = _dirtyPrefixScratch;
+    envelope.writeHeaderTo(prefix, 0);
+    prefix.setRange(kFrameEnvelopeHeaderSize, prefix.length, midHeader!);
+    if (v != null && v.isEstablished) {
+      final Uint8List out = v.encryptWirePacketParts(
+        BinaryOpcode.frame,
+        prefix,
+        mediaBytes,
+        extraFlags: wireExtra,
+        headerSeq: hdrSeq,
+      );
+      socket.add(out);
+      return hdrSeq;
+    }
+
+    final int payloadLen = prefix.length + mediaBytes.length;
+    final Uint8List out = Uint8List(kHeaderSize + payloadLen);
+    writeHeader(
+      out,
+      opcode: BinaryOpcode.frame,
+      payloadLength: payloadLen,
+      flags: wireExtra,
+      seq: hdrSeq,
+    );
+    out.setRange(kHeaderSize, kHeaderSize + prefix.length, prefix);
+    out.setRange(kHeaderSize + prefix.length, out.length, mediaBytes);
+    socket.add(out);
+    return hdrSeq;
+  }
+
+  /// Zero-extra-copy hot-path TX for `OP_FRAME` with an 18-byte [FrameEnvelope]
+  /// (and optional [midHeader], e.g. a 12-byte `DirtyRectTile` header).
+  Future<int> sendFrameEnvelope(
+    FrameEnvelope envelope,
+    Uint8List mediaBytes, {
+    Uint8List? midHeader,
+    int extraFlags = 0,
+  }) {
+    if (_closed) return Future<int>.value(0);
+    final int wireExtra = (ProtocolFlags.frameMeta | extraFlags) & 0xFF;
+    if (_canFastPathTx) {
+      return Future<int>.value(
+        _writeFramePartsNow(envelope, midHeader, mediaBytes, wireExtra),
+      );
+    }
+    return _enqueue(
+      () => _writeFramePartsNow(envelope, midHeader, mediaBytes, wireExtra),
+    );
   }
 
   Future<void> sendError(String message) async {
@@ -257,6 +354,7 @@ class ClientSession {
   Future<void> close([int code = WebSocketStatus.normalClosure, String reason = '']) async {
     if (_closed) return;
     _closed = true;
+    _rxQueue.clear();
     while (_txQueue.isNotEmpty) {
       final _TxItem item = _txQueue.removeFirst();
       if (!item.completer.isCompleted) item.completer.complete(0);

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../theme/fluid_theme.dart';
+import 'widgets/liquid_glass_surface.dart';
 
 // =====================================================================
 // VECTOR NEON NODE BADGE (RESOLUTION-INDEPENDENT & ANTI-ALIASED)
@@ -137,6 +138,10 @@ class ResponsiveDeviceCard extends StatefulWidget {
   final bool isPinned;
   final VoidCallback? onTogglePin;
   final void Function(String label, String value)? onCopyText;
+  final bool enableCardGestures;
+  final VoidCallback? onDoubleTapCard;
+  final VoidCallback? onSwipeRightAction;
+  final VoidCallback? onSwipeLeftAction;
 
   const ResponsiveDeviceCard({
     super.key,
@@ -177,6 +182,10 @@ class ResponsiveDeviceCard extends StatefulWidget {
     this.isPinned = false,
     this.onTogglePin,
     this.onCopyText,
+    this.enableCardGestures = true,
+    this.onDoubleTapCard,
+    this.onSwipeRightAction,
+    this.onSwipeLeftAction,
   });
 
   @override
@@ -189,6 +198,9 @@ class _ResponsiveDeviceCardState extends State<ResponsiveDeviceCard>
   late Animation<double> _scaleAnimation;
   String? _copiedFieldId;
   Timer? _copiedResetTimer;
+  double _dragOffsetX = 0.0;
+  bool _swipeHapticFired = false;
+  DateTime? _lastCardTapAt;
 
   @override
   void initState() {
@@ -248,6 +260,20 @@ class _ResponsiveDeviceCardState extends State<ResponsiveDeviceCard>
     }
   }
 
+  void _handleCardTap(VoidCallback? singleTapCb) {
+    final now = DateTime.now();
+    if (widget.enableCardGestures &&
+        widget.onDoubleTapCard != null &&
+        _lastCardTapAt != null &&
+        now.difference(_lastCardTapAt!) <= const Duration(milliseconds: 300)) {
+      _lastCardTapAt = null;
+      widget.onDoubleTapCard!();
+      return;
+    }
+    _lastCardTapAt = now;
+    singleTapCb?.call();
+  }
+
   Color _latencyColor(CyberPalette palette, int ms) {
     if (ms <= 30) return palette.success;
     if (ms <= 80) return palette.sky;
@@ -286,94 +312,205 @@ class _ResponsiveDeviceCardState extends State<ResponsiveDeviceCard>
     final String statusLabel = widget.connectionStatusLabel ??
         (isOnline ? 'Online' : 'Sleeping');
 
+    final VoidCallback? swipeRightCb = widget.onSwipeRightAction ??
+        (isOnline ? openControlCallback : widget.onWakeOnLan);
+    final VoidCallback? swipeLeftCb = widget.onSwipeLeftAction ??
+        widget.onTogglePin ??
+        widget.onOpenTerminal;
+    final bool canSwipe = widget.enableCardGestures &&
+        (swipeRightCb != null || swipeLeftCb != null);
+
     return RepaintBoundary(
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 5.0),
-        child: GestureDetector(
-          onTapDown: _onTapDown,
-          onTapUp: _onTapUp,
-          onTapCancel: _onTapCancel,
-          onTap: cardTapCallback,
-          onLongPress: widget.onLongPress,
-          child: ScaleTransition(
-            scale: _scaleAnimation,
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final bool isCompactCard =
-                    constraints.maxWidth.isFinite && constraints.maxWidth < 290;
-                final bool isTightHeight = constraints.maxHeight.isFinite &&
-                    constraints.maxHeight < (isOnline ? 184.0 : 148.0);
-                final bool showFullOnlineCta = isOnline &&
-                    openControlCallback != null &&
-                    !isTightHeight &&
-                    !widget.isExpanded;
-                final bool showFullOfflineCta = !isOnline &&
-                    widget.onWakeOnLan != null &&
-                    !isTightHeight &&
-                    !widget.isExpanded;
-                final double hPad = isCompactCard ? 11.0 : 15.0;
-
-                return AnimatedContainer(
-                  duration: animDuration,
-                  curve: Curves.easeOutCubic,
-                  padding: EdgeInsets.fromLTRB(
-                    hPad,
-                    isTightHeight ? 8.0 : (isCompactCard ? 10.0 : 12.0),
-                    hPad,
-                    isTightHeight ? 10.0 : (isCompactCard ? 12.0 : 14.0),
-                  ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            if (_dragOffsetX.abs() > 8.0)
+              Positioned.fill(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 18),
                   decoration: BoxDecoration(
-                    gradient: palette.cardBevelGradient(isSelected: isSelected),
-                    borderRadius: BorderRadius.circular(26.0),
-                    border: Border.all(
-                      color: isSelected
-                          ? palette.primary.withValues(alpha: 0.85)
-                          : (widget.isPinned
-                              ? palette.warning.withValues(
-                                  alpha: palette.isDaylight ? 0.52 : 0.45,
-                                )
-                              : palette.glassBorderIdle),
-                      width: isSelected ? 1.8 : (widget.isPinned ? 1.35 : 1.15),
+                    borderRadius: BorderRadius.circular(palette.cardRadius),
+                    gradient: LinearGradient(
+                      begin: _dragOffsetX > 0
+                          ? Alignment.centerLeft
+                          : Alignment.centerRight,
+                      end: _dragOffsetX > 0
+                          ? Alignment.centerRight
+                          : Alignment.centerLeft,
+                      colors: [
+                        (_dragOffsetX > 0 ? palette.primary : palette.warning)
+                            .withValues(alpha: 0.30),
+                        Colors.transparent,
+                      ],
                     ),
-                    boxShadow: palette.elevationShadows(
-                      isSelected: isSelected,
-                      glowColor: isOnline ? palette.primary : Colors.black,
+                    border: Border.all(
+                      color: (_dragOffsetX > 0
+                              ? palette.primary
+                              : palette.warning)
+                          .withValues(alpha: 0.45),
                     ),
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      FluidSpecularBar(
-                        isSelected: isSelected || isOnline,
-                        height: 1.2,
-                        margin: EdgeInsets.only(
-                          left: 8,
-                          right: 8,
-                          bottom: isTightHeight ? 6 : 9,
-                        ),
-                      ),
-                      Row(
-                        children: [
-                          Container(
-                            width: isCompactCard ? 36 : 42,
-                            height: isCompactCard ? 36 : 42,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(14),
-                              gradient: isOnline
-                                  ? palette.heroGradient
-                                  : const LinearGradient(
-                                      begin: Alignment.topLeft,
-                                      end: Alignment.bottomRight,
-                                      colors: [
-                                        Color(0xFF64748B),
-                                        Color(0xFF94A3B8),
-                                      ],
-                                    ),
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.55),
-                                width: 1.0,
+                  child: Align(
+                    alignment: _dragOffsetX > 0
+                        ? Alignment.centerLeft
+                        : Alignment.centerRight,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: _dragOffsetX > 0
+                          ? [
+                              Icon(
+                                isOnline
+                                    ? Icons.desktop_windows_rounded
+                                    : Icons.power_settings_new_rounded,
+                                color: palette.primary,
+                                size: 20,
                               ),
+                              const SizedBox(width: 6),
+                              Text(
+                                isOnline ? 'Stream' : 'Wake PC',
+                                style: TextStyle(
+                                  color: palette.textPrimary,
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ]
+                          : [
+                              Text(
+                                widget.isPinned ? 'Unpin' : 'Pin',
+                                style: TextStyle(
+                                  color: palette.textPrimary,
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 12,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Icon(
+                                Icons.push_pin_rounded,
+                                color: palette.warning,
+                                size: 19,
+                              ),
+                            ],
+                    ),
+                  ),
+                ),
+              ),
+            GestureDetector(
+              onTapDown: _onTapDown,
+              onTapUp: _onTapUp,
+              onTapCancel: _onTapCancel,
+              onTap: () => _handleCardTap(cardTapCallback),
+              onLongPress: widget.onLongPress,
+              onHorizontalDragUpdate: canSwipe
+                  ? (details) {
+                      final next =
+                          (_dragOffsetX + details.delta.dx).clamp(-88.0, 88.0);
+                      if (next.abs() >= 48.0 && !_swipeHapticFired) {
+                        _swipeHapticFired = true;
+                        unawaited(HapticFeedback.selectionClick());
+                      }
+                      setState(() => _dragOffsetX = next);
+                    }
+                  : null,
+              onHorizontalDragEnd: canSwipe
+                  ? (_) {
+                      final dx = _dragOffsetX;
+                      setState(() {
+                        _dragOffsetX = 0.0;
+                        _swipeHapticFired = false;
+                      });
+                      if (dx >= 48.0) {
+                        swipeRightCb?.call();
+                      } else if (dx <= -48.0) {
+                        swipeLeftCb?.call();
+                      }
+                    }
+                  : null,
+              onHorizontalDragCancel: canSwipe
+                  ? () => setState(() {
+                        _dragOffsetX = 0.0;
+                        _swipeHapticFired = false;
+                      })
+                  : null,
+              child: AnimatedContainer(
+                duration: _dragOffsetX != 0.0 || disableAnim
+                    ? Duration.zero
+                    : const Duration(milliseconds: 220),
+                curve: Curves.easeOutBack,
+                transform: Matrix4.translationValues(_dragOffsetX, 0.0, 0.0),
+                child: ScaleTransition(
+                  scale: _scaleAnimation,
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final bool isCompactCard =
+                          constraints.maxWidth.isFinite &&
+                              constraints.maxWidth < 290;
+                      final bool isTightHeight =
+                          constraints.maxHeight.isFinite &&
+                              constraints.maxHeight <
+                                  (isOnline ? 184.0 : 148.0);
+                      final bool showFullOnlineCta = isOnline &&
+                          openControlCallback != null &&
+                          !isTightHeight &&
+                          !widget.isExpanded;
+                      final bool showFullOfflineCta = !isOnline &&
+                          widget.onWakeOnLan != null &&
+                          !isTightHeight &&
+                          !widget.isExpanded;
+                      final double densityPad = palette.cardPadding;
+                      final double hPad = isCompactCard
+                          ? (densityPad - 3).clamp(8.0, 18.0)
+                          : densityPad;
+                      final double vTopPad = isTightHeight
+                          ? 8.0
+                          : (densityPad - 2).clamp(7.0, 18.0);
+                      final double vBotPad = isTightHeight
+                          ? 9.0
+                          : densityPad.clamp(8.0, 20.0);
+
+                      return LiquidGlassSurface(
+                        borderRadius: palette.cardRadius,
+                        isSelected: isSelected || widget.isPinned,
+                        showSpecularStrip: true,
+                        glowColor: isOnline ? palette.primary : Colors.black,
+                        padding: EdgeInsets.fromLTRB(
+                          hPad,
+                          vTopPad,
+                          hPad,
+                          vBotPad,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(height: isTightHeight ? 4 : 6),
+                            Row(
+                              children: [
+                                Container(
+                                  width: isCompactCard ? 36 : 42,
+                                  height: isCompactCard ? 36 : 42,
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(
+                                      (palette.cardRadius * 0.55)
+                                          .clamp(10.0, 18.0),
+                                    ),
+                                    gradient: isOnline
+                                        ? palette.heroGradient
+                                        : const LinearGradient(
+                                            begin: Alignment.topLeft,
+                                            end: Alignment.bottomRight,
+                                            colors: [
+                                              Color(0xFF64748B),
+                                              Color(0xFF94A3B8),
+                                            ],
+                                          ),
+                                    border: Border.all(
+                                      color:
+                                          Colors.white.withValues(alpha: 0.55),
+                                      width: 1.0,
+                                    ),
                               boxShadow: [
                                 BoxShadow(
                                   color: (isOnline
@@ -618,6 +755,9 @@ class _ResponsiveDeviceCardState extends State<ResponsiveDeviceCard>
               },
             ),
           ),
+        ),
+      ),
+          ],
         ),
       ),
     );

@@ -81,6 +81,11 @@ class HostWsServer {
   static const int kMaxConnectionsPerIp = 6;
   static const int kMaxNonceAgeSec = 60;
   static const int kMaxLogs = 200;
+  static const int kMaxRateLimitIps = 512;
+
+  static final RegExp _pasteCtrlRe = RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]');
+  static final RegExp _llmModelRe = RegExp(r'^[A-Za-z0-9._:/@-]{1,160}$');
+  static final RegExp _leadingVRe = RegExp(r'^v');
 
   final DaemonConfigManager configManager;
   final NativeApi nativeApi;
@@ -128,6 +133,12 @@ class HostWsServer {
   int _activeCapBitrateBps = 0;
   int _lastBitrateUpdateMs = 0;
   final List<ClientSession> _readyScratch = <ClientSession>[];
+  final Uint8List _dirtyTileHeaderScratch = Uint8List(12);
+  http.Client? _llmHttpClient;
+  bool _trayStarted = false;
+  bool _lastTrayPaused = false;
+  bool _lastTrayViewOnly = false;
+  void Function(Map<String, dynamic>)? _configListener;
 
   bool _running = false;
   bool _tlsActive = false;
@@ -172,7 +183,22 @@ class HostWsServer {
         .clamp(0, 1 << 31);
   }
 
-  Map<String, dynamic> get config => configManager.current;
+  Map<String, dynamic> get config => configManager.currentView;
+
+  bool get _hasAuthenticatedSessions {
+    for (final ClientSession s in _sessions.values) {
+      if (s.authenticated) return true;
+    }
+    return false;
+  }
+
+  int get _authenticatedCount {
+    int count = 0;
+    for (final ClientSession s in _sessions.values) {
+      if (s.authenticated) count++;
+    }
+    return count;
+  }
 
   List<ClientSession> get allSessions =>
       List<ClientSession>.unmodifiable(_sessions.values);
@@ -298,26 +324,44 @@ class HostWsServer {
     if (enableTray && nativeApi.isAvailable) {
       try {
         nativeApi.setAumid('AINetController.HostAgent.Daemon');
+        final bool pausedNow = cfg['paused'] == true;
+        final bool viewOnlyNow = cfg['view_only_mode'] == true;
         nativeApi.trayStart(
           TrayConfig(
             tooltip: 'AI NetController v$appVersion (:$boundPort)',
-            isPaused: cfg['paused'] == true,
-            isViewOnly: cfg['view_only_mode'] == true,
+            isPaused: pausedNow,
+            isViewOnly: viewOnlyNow,
           ),
           _handleTrayMenuCommand,
         );
+        _trayStarted = true;
+        _lastTrayPaused = pausedNow;
+        _lastTrayViewOnly = viewOnlyNow;
       } catch (_) {}
     }
 
+    _configListener = (Map<String, dynamic> updated) {
+      _syncTrayState(updated);
+    };
+    configManager.addListener(_configListener!);
+
     // Echo-free host clipboard monitor: prefer native WM_CLIPBOARDUPDATE listener
     // when FfiNativeApi is active, falling back to 750ms polling on error.
+    if (_configListener != null) {
+      configManager.removeListener(_configListener!);
+      _configListener = null;
+    }
+    _llmHttpClient?.close();
+    _llmHttpClient = null;
+    _trayStarted = false;
+
     if (nativeApi.isAvailable) {
       bool watchStarted = false;
       try {
         nativeApi.clipboardWatchStart((String text, int seq) {
           if (!_running ||
-              authenticatedSessions.isEmpty ||
-              config['clipboard_sync_allowed'] == false) {
+              !_hasAuthenticatedSessions ||
+              !configManager.clipboardSyncAllowed) {
             return;
           }
           _lastObservedClipSeq = seq;
@@ -389,10 +433,30 @@ class HostWsServer {
     }
   }
 
+  void _syncTrayState([Map<String, dynamic>? cfg]) {
+    if (!_trayStarted || !nativeApi.isAvailable) return;
+    final bool pausedNow =
+        cfg != null ? (cfg['paused'] == true) : configManager.paused;
+    final bool viewOnlyNow =
+        cfg != null ? (cfg['view_only_mode'] == true) : configManager.viewOnlyMode;
+    if (pausedNow == _lastTrayPaused && viewOnlyNow == _lastTrayViewOnly) {
+      return;
+    }
+    _lastTrayPaused = pausedNow;
+    _lastTrayViewOnly = viewOnlyNow;
+    try {
+      nativeApi.trayUpdate(TrayConfig(
+        tooltip: 'AI NetController v$appVersion (:$boundPort)',
+        isPaused: pausedNow,
+        isViewOnly: viewOnlyNow,
+      ));
+    } catch (_) {}
+  }
+
   void _pollHostClipboardOnce() {
     if (!_running ||
-        authenticatedSessions.isEmpty ||
-        config['clipboard_sync_allowed'] == false) {
+        !_hasAuthenticatedSessions ||
+        !configManager.clipboardSyncAllowed) {
       return;
     }
     try {
@@ -405,11 +469,13 @@ class HostWsServer {
   }
 
   void _onHostClipboardChanged(String text, int seq) {
-    if (!_running || config['clipboard_sync_allowed'] == false) return;
+    if (!_running || !configManager.clipboardSyncAllowed) return;
     if (text.isEmpty || text.length > 1048576) return;
     final List<int> bytes = utf8.encode(text);
-    for (final ClientSession s in authenticatedSessions) {
-      if (_isAeadRequired() && !s.isVaultEstablished) continue;
+    final bool aeadReq = _isAeadRequired();
+    for (final ClientSession s in _sessions.values) {
+      if (!s.authenticated) continue;
+      if (aeadReq && !s.isVaultEstablished) continue;
       unawaited(s.sendPacket(BinaryOpcode.clip, bytes).catchError((_) => 0));
     }
   }
@@ -472,20 +538,14 @@ class HostWsServer {
   }
 
   bool _isAeadRequired() {
-    final Map<String, dynamic> cfg = config;
-    final String prof = (cfg['security_profile'] ?? 'balanced').toString();
-    return cfg['require_aead'] != false || prof == 'strict' || prof == 'zero_trust';
+    if (!configManager.requireAead) {
+      final String prof = (config['security_profile'] ?? 'balanced').toString();
+      return prof == 'strict' || prof == 'zero_trust';
+    }
+    return true;
   }
 
-  bool isIpBlacklisted(String ip) {
-    final Object? raw = config['blacklisted_devices'];
-    if (raw is! List) return false;
-    for (final Object? entry in raw) {
-      if (entry is String && entry.trim() == ip) return true;
-      if (entry is Map && entry['ip']?.toString().trim() == ip) return true;
-    }
-    return false;
-  }
+  bool isIpBlacklisted(String ip) => configManager.isIpBlacklisted(ip);
 
   bool _isOriginAllowed(String? originHeader) {
     if (originHeader == null || originHeader.trim().isEmpty) return true;
@@ -534,7 +594,7 @@ class HostWsServer {
     final int remotePort = req.connectionInfo?.remotePort ?? 0;
     final String clientId = '$remoteIp:$remotePort';
 
-    if (config['paused'] == true) {
+    if (configManager.paused) {
       req.response
         ..statusCode = HttpStatus.serviceUnavailable
         ..write('Daemon is paused');
@@ -594,7 +654,7 @@ class HostWsServer {
     unawaited(session.sendRawBinary(packPacket(BinaryOpcode.auth, nonce, seq: 0)));
 
     ws.listen(
-      (Object? msg) => unawaited(_onMessage(session, msg)),
+      (Object? msg) => session.enqueueInbound(() => _onMessage(session, msg)),
       onDone: () => _onDisconnect(session),
       onError: (_) => _onDisconnect(session),
       cancelOnError: true,
@@ -621,7 +681,8 @@ class HostWsServer {
     unawaited(session.close());
 
     fileWriter.pruneStaleTransfers();
-    if (authenticatedSessions.isEmpty) {
+    final bool noAuthedLeft = !_hasAuthenticatedSessions;
+    if (noAuthedLeft) {
       fileWriter.abortAll();
       _captureSession?.destroy();
       _captureSession = null;
@@ -630,7 +691,7 @@ class HostWsServer {
 
     if (wasAuthed &&
         config['auto_lock_on_disconnect'] == true &&
-        authenticatedSessions.isEmpty) {
+        noAuthedLeft) {
       try {
         nativeApi.lockWorkstation();
       } catch (_) {}
@@ -640,7 +701,7 @@ class HostWsServer {
 
   Future<void> _onMessage(ClientSession session, Object? rawMessage) async {
     if (session.isClosed) return;
-    if (config['paused'] == true) {
+    if (configManager.paused) {
       await session.sendError('Daemon paused by host operator');
       await session.close(1013, 'Daemon is paused');
       return;
@@ -938,6 +999,15 @@ class HostWsServer {
     Map<String, dynamic> data,
   ) async {
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_pairInitByIp.length >= kMaxRateLimitIps) {
+      _pairInitByIp.removeWhere(
+        (String _, List<int> list) =>
+            list.every((int ts) => nowMs - ts >= 60000),
+      );
+      while (_pairInitByIp.length >= kMaxRateLimitIps) {
+        _pairInitByIp.remove(_pairInitByIp.keys.first);
+      }
+    }
     final List<int> recent = (_pairInitByIp[session.remoteIp] ?? <int>[])
         .where((int ts) => nowMs - ts < 60000)
         .toList();
@@ -2010,8 +2080,8 @@ class HostWsServer {
             action:
                 rawBtn == 'double' ? MouseAction.dblclick : MouseAction.click,
             button: _mouseButtonCode(rawBtn),
-            x: pt?.$1 ?? 0,
-            y: pt?.$2 ?? 0,
+            x: pt?.$1 ?? MouseInput.kMouseNoCoord,
+            y: pt?.$2 ?? MouseInput.kMouseNoCoord,
           ));
         case 'double_click':
         case 'mouse_double_click':
@@ -2025,8 +2095,8 @@ class HostWsServer {
           nativeApi.sendMouse(MouseInput(
             action: MouseAction.dblclick,
             button: MouseButton.left,
-            x: pt?.$1 ?? 0,
-            y: pt?.$2 ?? 0,
+            x: pt?.$1 ?? MouseInput.kMouseNoCoord,
+            y: pt?.$2 ?? MouseInput.kMouseNoCoord,
           ));
         case 'right_click_at':
           final (int, int) pt = resolveXy() ?? (0, 0);
@@ -2050,8 +2120,8 @@ class HostWsServer {
           nativeApi.sendMouse(MouseInput(
             action: MouseAction.down,
             button: _mouseButtonCode(btn),
-            x: pt?.$1 ?? 0,
-            y: pt?.$2 ?? 0,
+            x: pt?.$1 ?? MouseInput.kMouseNoCoord,
+            y: pt?.$2 ?? MouseInput.kMouseNoCoord,
           ));
         case 'mouse_up':
         case 'mouseup':
@@ -2065,8 +2135,8 @@ class HostWsServer {
           nativeApi.sendMouse(MouseInput(
             action: MouseAction.up,
             button: _mouseButtonCode(btn),
-            x: pt?.$1 ?? 0,
-            y: pt?.$2 ?? 0,
+            x: pt?.$1 ?? MouseInput.kMouseNoCoord,
+            y: pt?.$2 ?? MouseInput.kMouseNoCoord,
           ));
         case 'scroll':
         case 'mouse_scroll':
@@ -2097,7 +2167,7 @@ class HostWsServer {
           final String rawText = (data['text'] ?? '').toString();
           final String bounded =
               rawText.length > 2048 ? rawText.substring(0, 2048) : rawText;
-          final String clean = bounded.replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'), '');
+          final String clean = bounded.replaceAll(_pasteCtrlRe, '');
           if (clean.isNotEmpty) {
             nativeApi.sendKey(KeyInput(action: KeyAction.unicode, text: clean));
           }
@@ -2317,11 +2387,14 @@ class HostWsServer {
   void _switchActiveMonitor(int idx1Based) {
     _refreshMonitorCache();
     final int clamped = idx1Based.clamp(1, _cachedMonitorCount);
-    _activeMonitorIndex = clamped;
-    _refreshMonitorCache();
+    if (_activeMonitorIndex != clamped) {
+      _activeMonitorIndex = clamped;
+      _refreshMonitorCache();
+    }
     _captureSession?.destroy();
     _captureSession = null;
-    for (final ClientSession s in authenticatedSessions) {
+    for (final ClientSession s in _sessions.values) {
+      if (!s.authenticated) continue;
       s.needsKeyframe = true;
       s.explicitSyncRequested = true;
     }
@@ -2417,7 +2490,8 @@ class HostWsServer {
       session.needsKeyframe = true;
       session.explicitSyncRequested = true;
     } else {
-      for (final ClientSession s in authenticatedSessions) {
+      for (final ClientSession s in _sessions.values) {
+        if (!s.authenticated) continue;
         s.needsKeyframe = true;
         s.explicitSyncRequested = true;
       }
@@ -2835,67 +2909,85 @@ class HostWsServer {
                   : 11434));
     }
 
-    final http.Client client = http.Client();
+    final http.Client client = (_llmHttpClient ??= http.Client());
     try {
       if (action == 'list_models') {
         final List<Map<String, dynamic>> models = <Map<String, dynamic>>[];
         final int ollamaPort =
             (rawPort is int && backend == 'ollama') ? rawPort : 11434;
-        try {
-          final http.Response r = await client
-              .get(Uri.parse('http://127.0.0.1:$ollamaPort/api/tags'))
-              .timeout(const Duration(milliseconds: 1500));
-          if (r.statusCode == 200) {
-            final Object? dec = jsonDecode(r.body);
-            if (dec is Map && dec['models'] is List) {
-              for (final Object? m in dec['models'] as List) {
-                if (m is Map) {
-                  final String mid = (m['name'] ?? m['model'] ?? '').toString().trim();
-                  if (mid.isNotEmpty) {
-                    models.add(<String, dynamic>{
-                      'id': mid,
-                      'name': mid,
-                      'backend': 'ollama',
-                      'port': ollamaPort,
-                    });
-                  }
-                }
-              }
-            }
-          }
-        } catch (_) {}
-
         final List<int> oaiPorts = <int>[
           1234,
           8080,
           8000,
-          if (rawPort is int && rawPort != 11434 && !const <int>{1234, 8080, 8000}.contains(rawPort))
+          if (rawPort is int &&
+              rawPort != 11434 &&
+              !const <int>{1234, 8080, 8000}.contains(rawPort))
             rawPort,
         ];
-        for (final int pNum in oaiPorts) {
-          try {
-            final http.Response r = await client
-                .get(Uri.parse('http://127.0.0.1:$pNum/v1/models'))
-                .timeout(const Duration(milliseconds: 1000));
-            if (r.statusCode == 200) {
-              final Object? dec = jsonDecode(r.body);
-              if (dec is Map && dec['data'] is List) {
-                for (final Object? m in dec['data'] as List) {
-                  if (m is Map) {
-                    final String mid = (m['id'] ?? '').toString().trim();
-                    if (mid.isNotEmpty) {
-                      models.add(<String, dynamic>{
-                        'id': mid,
-                        'name': mid,
-                        'backend': pNum == 1234 ? 'lmstudio' : 'openai_local',
-                        'port': pNum,
-                      });
+
+        final List<Future<List<Map<String, dynamic>>>> probes =
+            <Future<List<Map<String, dynamic>>>>[
+          () async {
+            final List<Map<String, dynamic>> found = <Map<String, dynamic>>[];
+            try {
+              final http.Response r = await client
+                  .get(Uri.parse('http://127.0.0.1:$ollamaPort/api/tags'))
+                  .timeout(const Duration(milliseconds: 1500));
+              if (r.statusCode == 200) {
+                final Object? dec = jsonDecode(r.body);
+                if (dec is Map && dec['models'] is List) {
+                  for (final Object? m in dec['models'] as List) {
+                    if (m is Map) {
+                      final String mid =
+                          (m['name'] ?? m['model'] ?? '').toString().trim();
+                      if (mid.isNotEmpty) {
+                        found.add(<String, dynamic>{
+                          'id': mid,
+                          'name': mid,
+                          'backend': 'ollama',
+                          'port': ollamaPort,
+                        });
+                      }
                     }
                   }
                 }
               }
-            }
-          } catch (_) {}
+            } catch (_) {}
+            return found;
+          }(),
+          for (final int pNum in oaiPorts)
+            () async {
+              final List<Map<String, dynamic>> found = <Map<String, dynamic>>[];
+              try {
+                final http.Response r = await client
+                    .get(Uri.parse('http://127.0.0.1:$pNum/v1/models'))
+                    .timeout(const Duration(milliseconds: 1000));
+                if (r.statusCode == 200) {
+                  final Object? dec = jsonDecode(r.body);
+                  if (dec is Map && dec['data'] is List) {
+                    for (final Object? m in dec['data'] as List) {
+                      if (m is Map) {
+                        final String mid = (m['id'] ?? '').toString().trim();
+                        if (mid.isNotEmpty) {
+                          found.add(<String, dynamic>{
+                            'id': mid,
+                            'name': mid,
+                            'backend': pNum == 1234 ? 'lmstudio' : 'openai_local',
+                            'port': pNum,
+                          });
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch (_) {}
+              return found;
+            }(),
+        ];
+        final List<List<Map<String, dynamic>>> results =
+            await Future.wait(probes);
+        for (final List<Map<String, dynamic>> batch in results) {
+          models.addAll(batch);
         }
 
         await session.sendPacket(
@@ -2914,7 +3006,7 @@ class HostWsServer {
 
       final String model =
           (data['model'] ?? 'qwen2.5-coder:latest').toString().trim();
-      if (!RegExp(r'^[A-Za-z0-9._:/@-]{1,160}$').hasMatch(model)) {
+      if (!_llmModelRe.hasMatch(model)) {
         await sendLlmError('Invalid local LLM model identifier');
         return;
       }
@@ -3103,8 +3195,6 @@ class HostWsServer {
       }
     } catch (e) {
       await sendLlmError('$e');
-    } finally {
-      client.close();
     }
   }
 
@@ -3240,7 +3330,7 @@ class HostWsServer {
 
         final String latestVer = (manifestObj['version'] ?? manifestObj['tag'] ?? '')
             .toString()
-            .replaceFirst(RegExp(r'^v'), '');
+            .replaceFirst(_leadingVRe, '');
         final bool isNewer = compareSemver(latestVer, appVersion) > 0;
 
         if (action == 'check') {
@@ -3394,6 +3484,7 @@ class HostWsServer {
 
     _streamTickInFlight = true;
     int nextIntervalUs = 1000000 ~/ _currentStreamTargetFps.clamp(5, 120);
+    bool rescheduleInFinally = true;
     try {
       final EffectiveStreamTarget target = abrManager.computeEffectiveTarget(
         _readyScratch.map((ClientSession s) => s.id),
@@ -3401,7 +3492,33 @@ class HostWsServer {
         hevcAvailable: _hevcAvailable,
       );
       if (target.activeClientCount == 0) {
+        rescheduleInFinally = false;
+        _captureFps = 0.0;
+        _nextFrameDeadlineUs = _streamClock.elapsedMicroseconds;
         _scheduleNextStreamTick(50000);
+        return;
+      }
+
+      // Check credit window across live clients BEFORE spending GPU/CPU capture cycles
+      bool anyCanAccept = false;
+      for (final ClientSession s in _readyScratch) {
+        final ClientStreamProfile prof = abrManager.getProfile(s.id);
+        if (prof.isSnapshotOnly) continue;
+        final ClientCongestionController ctrl = abrManager.getController(s.id);
+        if (!prof.ackCapable || ctrl.canSendFrame()) {
+          anyCanAccept = true;
+        }
+      }
+      if (!anyCanAccept) {
+        for (final ClientSession s in _readyScratch) {
+          final ClientStreamProfile prof = abrManager.getProfile(s.id);
+          if (prof.isSnapshotOnly) continue;
+          abrManager.getController(s.id).onFrameDropped(reason: 'backpressure');
+          if (target.codecId != FrameCodec.jpeg) {
+            s.needsKeyframe = true;
+          }
+        }
+        nextIntervalUs = 10000;
         return;
       }
 
@@ -3468,7 +3585,9 @@ class HostWsServer {
       }
 
       FrameEnvelope? envelope;
+      Uint8List? midHeader;
       Uint8List? rawPayload;
+      bool isKeyOrFull = false;
 
       if (target.codecId == FrameCodec.h264AnnexB ||
           target.codecId == FrameCodec.hevcAnnexB) {
@@ -3478,7 +3597,8 @@ class HostWsServer {
               ? FrameCodec.hevcAnnexB
               : FrameCodec.h264AnnexB;
           if (pkt.backendName.isNotEmpty) _hwEncoderName = pkt.backendName;
-          final int frameFlags = pkt.isKeyframe ? FrameFlags.keyframe : 0;
+          isKeyOrFull = pkt.isKeyframe;
+          final int frameFlags = isKeyOrFull ? FrameFlags.keyframe : 0;
           if (target.useFrameEnvelope) {
             envelope = FrameEnvelope(
               codecId: _activeCodecId,
@@ -3499,20 +3619,42 @@ class HostWsServer {
         if (dj != null && dj.jpeg.isNotEmpty) {
           _activeCodecId = FrameCodec.jpeg;
           if (target.useFrameEnvelope) {
-            final int frameFlags = dj.isFullFrame
-                ? FrameFlags.keyframe
-                : (target.useDirtyRects && dj.rects.isNotEmpty
-                    ? FrameFlags.dirtyRects
-                    : FrameFlags.keyframe);
+            final DirtyRect? dirty =
+                (!dj.isFullFrame && target.useDirtyRects && dj.rects.isNotEmpty)
+                    ? dj.rects.first
+                    : null;
+            final bool validDirtyTile = dirty != null &&
+                dirty.width > 0 &&
+                dirty.height > 0 &&
+                dirty.x >= 0 &&
+                dirty.y >= 0 &&
+                dirty.x + dirty.width <= dj.frameWidth &&
+                dirty.y + dirty.height <= dj.frameHeight;
+            final int frameFlags =
+                validDirtyTile ? FrameFlags.dirtyRects : FrameFlags.keyframe;
+            isKeyOrFull = !validDirtyTile;
+            if (validDirtyTile) {
+              writeDirtyRectTileHeader(
+                _dirtyTileHeaderScratch,
+                x: dirty.x,
+                y: dirty.y,
+                width: dirty.width,
+                height: dirty.height,
+                byteLength: dj.jpeg.length,
+              );
+              midHeader = _dirtyTileHeaderScratch;
+            }
             envelope = FrameEnvelope(
               codecId: FrameCodec.jpeg,
               frameFlags: frameFlags,
               width: dj.frameWidth,
               height: dj.frameHeight,
               captureTsUs: dj.timestampUs,
-              rectCount: (frameFlags & FrameFlags.dirtyRects) != 0 ? 1 : 0,
+              rectCount: validDirtyTile ? 1 : 0,
               quality: target.quality,
             );
+          } else {
+            isKeyOrFull = true;
           }
           rawPayload = dj.jpeg;
         }
@@ -3521,16 +3663,27 @@ class HostWsServer {
       if (rawPayload == null) return;
 
       for (final ClientSession s in _readyScratch) {
-        final ClientCongestionController ctrl = abrManager.getController(s.id);
         final ClientStreamProfile prof = abrManager.getProfile(s.id);
+        if (prof.isSnapshotOnly) continue;
+        final ClientCongestionController ctrl = abrManager.getController(s.id);
         if (prof.ackCapable && !ctrl.canSendFrame()) {
+          ctrl.onFrameDropped(reason: 'backpressure');
+          if (target.codecId != FrameCodec.jpeg) {
+            s.needsKeyframe = true;
+          }
           continue;
         }
-        s.needsKeyframe = false;
+        // Prevent decoder reference corruption by holding P-frames when client needs an IDR.
+        if (target.codecId != FrameCodec.jpeg && s.needsKeyframe && !isKeyOrFull) {
+          continue;
+        }
+        if (isKeyOrFull || target.codecId == FrameCodec.jpeg) {
+          s.needsKeyframe = false;
+        }
         s.explicitSyncRequested = false;
         final int t0Us = _streamClock.elapsedMicroseconds;
         final int sentSeq = await (envelope != null
-                ? s.sendFrameEnvelope(envelope, rawPayload)
+                ? s.sendFrameEnvelope(envelope, rawPayload, midHeader: midHeader)
                 : s.sendPacket(BinaryOpcode.frame, rawPayload))
             .catchError((_) => 0);
         final double sendDtMs = (_streamClock.elapsedMicroseconds - t0Us) / 1000.0;
@@ -3558,7 +3711,7 @@ class HostWsServer {
       // Keep stream loop resilient
     } finally {
       _streamTickInFlight = false;
-      if (_running && _readyScratch.isNotEmpty) {
+      if (rescheduleInFinally && _running && _readyScratch.isNotEmpty) {
         final int nowUs = _streamClock.elapsedMicroseconds;
         _nextFrameDeadlineUs += nextIntervalUs;
         if (_nextFrameDeadlineUs < nowUs - nextIntervalUs) {
@@ -3567,6 +3720,24 @@ class HostWsServer {
         _scheduleNextStreamTick(_nextFrameDeadlineUs - nowUs);
       }
     }
+  }
+
+  /// Writes a 12-byte big-endian `DirtyRectTile` header (`!HHHHI`) into [out].
+  static void writeDirtyRectTileHeader(
+    Uint8List out, {
+    required int x,
+    required int y,
+    required int width,
+    required int height,
+    required int byteLength,
+    int offset = 0,
+  }) {
+    final ByteData bd = ByteData.sublistView(out);
+    bd.setUint16(offset, x, Endian.big);
+    bd.setUint16(offset + 2, y, Endian.big);
+    bd.setUint16(offset + 4, width, Endian.big);
+    bd.setUint16(offset + 6, height, Endian.big);
+    bd.setUint32(offset + 8, byteLength, Endian.big);
   }
 
   CaptureSession? _createCaptureSessionSafe(EffectiveStreamTarget target) {
@@ -3700,7 +3871,7 @@ class HostWsServer {
       'is_locked': false,
       'workstation_locked': false,
       'is_paused': config['paused'] == true,
-      'connected_clients_count': authenticatedSessions.length,
+      'connected_clients_count': _authenticatedCount,
       'capabilities': getAdvertisedCapabilities(),
       'update_state': selfUpdater.getUpdateStatus(),
       'stream_caps': <String, dynamic>{
@@ -3775,18 +3946,43 @@ class HostWsServer {
 
   bool _isPinLockedOut(String ip, int nowMs) {
     final ({int count, int lockedUntilMs})? rec = _pinFailuresByIp[ip];
-    return rec != null && nowMs < rec.lockedUntilMs;
+    if (rec == null) return false;
+    if (nowMs >= rec.lockedUntilMs) {
+      if (rec.lockedUntilMs > 0) _pinFailuresByIp.remove(ip);
+      return false;
+    }
+    return true;
   }
 
   void _recordPinFailure(String ip, int nowMs) {
+    if (_pinFailuresByIp.length >= kMaxRateLimitIps) {
+      _pinFailuresByIp.removeWhere((String _, ({int count, int lockedUntilMs}) r) =>
+          r.lockedUntilMs > 0 && nowMs >= r.lockedUntilMs);
+      while (_pinFailuresByIp.length >= kMaxRateLimitIps) {
+        _pinFailuresByIp.remove(_pinFailuresByIp.keys.first);
+      }
+    }
     final ({int count, int lockedUntilMs})? prev = _pinFailuresByIp[ip];
-    final int nextCount = (prev?.count ?? 0) + 1;
+    final int baseCount =
+        (prev != null && (prev.lockedUntilMs == 0 || nowMs < prev.lockedUntilMs))
+            ? prev.count
+            : 0;
+    final int nextCount = baseCount + 1;
     final int lockUntil = nextCount >= 5 ? nowMs + 5 * 60 * 1000 : 0;
     _pinFailuresByIp[ip] = (count: nextCount, lockedUntilMs: lockUntil);
   }
 
   void _recordAuthFailure(String ip, String clientId) {
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_failedAuthByIp.length >= kMaxRateLimitIps) {
+      _failedAuthByIp.removeWhere(
+        (String _, List<int> list) =>
+            list.every((int t) => nowMs - t >= 60000),
+      );
+      while (_failedAuthByIp.length >= kMaxRateLimitIps) {
+        _failedAuthByIp.remove(_failedAuthByIp.keys.first);
+      }
+    }
     final List<int> list = (_failedAuthByIp[ip] ?? <int>[])
         .where((int t) => nowMs - t < 60000)
         .toList()
@@ -3815,7 +4011,11 @@ class HostWsServer {
   }
 
   bool _isClientInputAllowed(ClientSession session) {
-    if (config['view_only_mode'] == true) return false;
+    if (configManager.viewOnlyMode) return false;
+    final Set<String> blockedIds = configManager.inputBlockedSet;
+    if (blockedIds.contains(session.id) || blockedIds.contains(session.remoteIp)) {
+      return false;
+    }
     final Object? paired = config['paired_clients'];
     if (paired is List) {
       for (final Object? c in paired) {
@@ -3918,11 +4118,17 @@ class HostWsServer {
         ));
       case 'mouse_click':
       case 'mouse_double_click':
-        final int x =
-            actionPayload['x'] is num ? (actionPayload['x'] as num).round() : 0;
-        final int y =
-            actionPayload['y'] is num ? (actionPayload['y'] as num).round() : 0;
-        if (actionPayload.containsKey('x') && actionPayload.containsKey('y')) {
+        final bool hasCoords =
+            actionPayload.containsKey('x') && actionPayload.containsKey('y');
+        final int x = (hasCoords && actionPayload['x'] is num)
+            ? (actionPayload['x'] as num).round()
+            : MouseInput.kMouseNoCoord;
+        final int y = (hasCoords && actionPayload['y'] is num)
+            ? (actionPayload['y'] as num).round()
+            : MouseInput.kMouseNoCoord;
+        if (hasCoords &&
+            x != MouseInput.kMouseNoCoord &&
+            y != MouseInput.kMouseNoCoord) {
           nativeApi.sendMouse(
               MouseInput(action: MouseAction.moveAbs, x: x, y: y));
         }
@@ -4004,6 +4210,14 @@ class HostWsServer {
     _streamTimer = null;
     _clipboardPollTimer?.cancel();
     _clipboardPollTimer = null;
+
+    if (_configListener != null) {
+      configManager.removeListener(_configListener!);
+      _configListener = null;
+    }
+    _llmHttpClient?.close();
+    _llmHttpClient = null;
+    _trayStarted = false;
 
     if (nativeApi.isAvailable) {
       try {

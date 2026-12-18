@@ -15,9 +15,20 @@ import 'dart:typed_data';
 
 import 'package:ainet_core/protocol.dart';
 import 'package:ainet_core/updater.dart' show verifyFileSha256;
+import 'package:crypto/crypto.dart' as crypto_pkg;
 import 'package:path/path.dart' as p;
 
 import '../native/native_api.dart';
+
+class _DigestAccumulator implements Sink<crypto_pkg.Digest> {
+  crypto_pkg.Digest? value;
+
+  @override
+  void add(crypto_pkg.Digest data) => value = data;
+
+  @override
+  void close() {}
+}
 
 abstract final class FileTransferCmd {
   static const int init = 0x01;
@@ -61,16 +72,26 @@ class _ActiveTransfer {
   String lastError = '';
   final List<(int, int)> _intervals = <(int, int)>[];
 
+  // ignore: close_sinks
+  final _DigestAccumulator _digestOut = _DigestAccumulator();
+  // ignore: close_sinks
+  ByteConversionSink? _shaSink;
+  int _shaNextOffset = 0;
+  bool _shaSequential = true;
+
   void open({bool truncate = false}) {
     final File f = File(tempPath);
     if (!f.parent.existsSync()) {
       f.parent.createSync(recursive: true);
     }
-    raf = f.openSync(mode: truncate ? FileMode.writeOnly : FileMode.writeOnlyAppend);
-    if (!truncate) {
-      // Re-open in read/write mode so setPositionSync works cleanly on random offsets.
-      raf!.closeSync();
-      raf = f.openSync(mode: FileMode.append);
+    // Use FileMode.write (never O_APPEND) so random-offset setPositionSync works on POSIX & Windows.
+    raf = f.openSync(mode: FileMode.write);
+    if (truncate) {
+      _closeShaSink();
+      // ignore: close_sinks
+      _shaSink = crypto_pkg.sha256.startChunkedConversion(_digestOut);
+      _shaNextOffset = 0;
+      _shaSequential = true;
     }
   }
 
@@ -135,17 +156,52 @@ class _ActiveTransfer {
         'Chunk offset $offset jumps too far ahead of received stream ($maxOffsetWritten)',
       );
     }
-    raf ??= File(tempPath).openSync(mode: FileMode.append);
-    raf!.setPositionSync(offset);
-    raf!.writeFromSync(data);
+    final RandomAccessFile? handle = raf;
+    if (handle == null) {
+      throw StateError('Transfer file handle is closed');
+    }
+    handle.setPositionSync(offset);
+    handle.writeFromSync(data);
     lastActivityMs = DateTime.now().millisecondsSinceEpoch;
     _recordRange(offset, offset + data.length);
+    if (_shaSequential && _shaSink != null) {
+      if (offset == _shaNextOffset) {
+        _shaSink!.add(data);
+        _shaNextOffset += data.length;
+      } else {
+        _shaSequential = false;
+        _closeShaSink();
+      }
+    }
     if (offset + data.length > maxOffsetWritten) {
       maxOffsetWritten = offset + data.length;
     }
   }
 
-  void close() {
+  void _closeShaSink() {
+    final ByteConversionSink? sink = _shaSink;
+    _shaSink = null;
+    if (sink != null) {
+      try {
+        sink.close();
+      } catch (_) {}
+    }
+    _digestOut.close();
+  }
+
+  Future<bool> verifyIntegrity(File tempFile) async {
+    if (_shaSequential && _shaNextOffset == totalSize) {
+      _closeShaSink();
+      final String? actualHex = _digestOut.value?.toString().toLowerCase();
+      if (actualHex != null) {
+        return actualHex == expectedSha256;
+      }
+    }
+    _closeShaSink();
+    return verifyFileSha256(tempFile, expectedSha256);
+  }
+
+  void closeFile() {
     final RandomAccessFile? handle = raf;
     raf = null;
     if (handle != null) {
@@ -156,6 +212,11 @@ class _ActiveTransfer {
         handle.closeSync();
       } catch (_) {}
     }
+  }
+
+  void close() {
+    _closeShaSink();
+    closeFile();
   }
 
   void unlinkTemp() {
@@ -194,6 +255,8 @@ class HostFileWriter {
   static final RegExp _sha256Re = RegExp(r'^[0-9a-fA-F]{64}$');
   static final RegExp _ctrlCharsRe = RegExp(r'[\x00-\x1f\x7f]');
   static final RegExp _unsafeNameRe = RegExp(r'[<>:"/\\|?*]');
+  static final RegExp _trimEdgeSpaceDotRe = RegExp(r'^[ .]+|[ .]+$');
+  static final RegExp _trimTrailSpaceDotRe = RegExp(r'[ .]+$');
 
   static const Set<String> _dangerousExtensions = <String>{
     '.exe', '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.vbs', '.vbe',
@@ -240,7 +303,7 @@ class HostFileWriter {
     String clean = p.basename(normalized);
     clean = clean.replaceAll(_ctrlCharsRe, '');
     clean = clean.replaceAll(_unsafeNameRe, '_').trim();
-    clean = clean.replaceAll(RegExp(r'^[ .]+|[ .]+$'), '');
+    clean = clean.replaceAll(_trimEdgeSpaceDotRe, '');
 
     final List<int> rawBytes = utf8.encode(clean);
     if (rawBytes.length > 255) {
@@ -255,7 +318,7 @@ class HostFileWriter {
             stemBytes.sublist(0, stemBytes.length > budget ? budget : stemBytes.length),
             allowMalformed: true,
           )
-          .replaceAll(RegExp(r'[ .]+$'), '');
+          .replaceAll(_trimTrailSpaceDotRe, '');
       clean = '$truncStem${utf8.decode(extBytes.sublist(0, extLen), allowMalformed: true)}';
     }
 
@@ -401,7 +464,6 @@ class HostFileWriter {
 
     try {
       transfer.open(truncate: true);
-      transfer.close();
       _active[transferId] = transfer;
       return buildAckPayload(
         transferId,
@@ -445,7 +507,6 @@ class HostFileWriter {
         'Chunk accepted',
       );
     } catch (e) {
-      transfer.close();
       return buildAckPayload(
         transferId,
         FileTransferStatus.errIo,
@@ -467,9 +528,8 @@ class HostFileWriter {
     }
     _finalizing.add(transfer);
     try {
-      transfer.close();
       if (transfer.aborted) {
-        transfer.unlinkTemp();
+        transfer.abort();
         return buildAckPayload(
           transferId,
           FileTransferStatus.errChecksum,
@@ -477,6 +537,8 @@ class HostFileWriter {
           'Transfer aborted',
         );
       }
+      transfer.closeFile();
+      final bool shaOk = await transfer.verifyIntegrity(File(transfer.tempPath));
       if (_isSymlink(transfer.tempPath)) {
         return buildAckPayload(
           transferId,
@@ -497,8 +559,6 @@ class HostFileWriter {
           'Incomplete transfer: expected ${transfer.totalSize} bytes, got $actualSize on disk (${transfer.bytesWritten} received)',
         );
       }
-      final bool shaOk =
-          await verifyFileSha256(tempFile, transfer.expectedSha256);
       if (transfer.aborted) {
         transfer.unlinkTemp();
         return buildAckPayload(

@@ -200,11 +200,14 @@ abstract final class TouchFlags {
 }
 
 class MouseInput {
+  /// Sentinel indicating no pointer reposition should be injected.
+  static const int kMouseNoCoord = -2147483648;
+
   const MouseInput({
     required this.action,
     this.button = MouseButton.none,
-    this.x = 0,
-    this.y = 0,
+    this.x = kMouseNoCoord,
+    this.y = kMouseNoCoord,
     this.wheelDelta = 0,
     this.isNormalized = false,
   });

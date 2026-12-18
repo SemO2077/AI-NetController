@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v0.140.0] (Beta 0.140.00) - 2026-12-18
+
+### Backend Optimization, Stability & Security Overhaul (`packages/ainet_core/`, `native/win/`, `apps/host/daemon/`)
+- **C++20 Native Engine & Launcher Shim (`native/win/ainet_native/`, `native/win/launcher_shim/`)**:
+  - Optimized DXGI Desktop Duplication, D3D11/VideoProcessor NV12 conversion, and Media Foundation H.264/HEVC capture pipelines; hardened GPU probe fallback handling on headless Windows Server environments.
+  - Eliminated lock contention and blocking behavior in telemetry sampling (`ainet_get_system_metrics` 250ms cache guard), echo-free clipboard watcher teardown, and Job Object sandboxed execution (`ainet_exec_sandboxed`).
+- **Pure-Dart Core & Host Daemon (`packages/ainet_core/`, `apps/host/daemon/`)**:
+  - Reduced allocations in hot-path binary frame encoding/decoding, replay-window checks, and Command AST Firewall normalization.
+  - Hardened `DaemonConfigManager` (immutable `currentView`, cached hot flags, IP blacklist matching), `AiHubService` (refusing unreadable `dpapi_v1:` ciphertext fallback), `StaticFileServer` (normalized asset cache keys + `ETag` `304 Not Modified`), `SelfUpdater` (`safeExtractZip` symlink and entry-count bomb rejection), out-of-order SHA-256 verified file transfers, and HTTP `/api/ai/resolve-choice` + `/api/pc-control/execute` HITL confirmation security.
+  - Added `apps/host/daemon/test/backend_optimizations_regression_test.dart` covering core, updater, static server, file writer, and HTTP security regressions.
+
+### Bold Neon Cyber-Glass UI, Gestures & Customization Overhaul (`apps/web/`, `apps/mobile/`, `apps/host/desktop_ui/`)
+- **Refraction Rim Cyber-Glass & Live Atmospheres**:
+  - Added specular refraction rims, tunable glass material / blur strength / corner radius / card density controls, 8 bold neon accent presets (plus custom hex pickers and Obsidian / Daylight / OLED Void polarity modes), animated background atmospheres (Aurora Drift, Starfield / Neon Grid / Cyber Rain), and shareable `AINET1:` theme import/export codes across Web, Mobile, and Desktop UI.
+- **Gestures, Ergonomics & Keyboard Efficiency**:
+  - Redesigned navigation with floating pill dock (`FloatingPillNav` on Web with thresholded drag-to-reposition and haptic feedback, adaptive bottom bar + thumb-zone action capsules on Mobile, and `Ctrl+1..5` tab shortcuts on Desktop Control Center), pull/swipe/double-tap/long-press/pinch viewport gestures, and tightened horizontal scroll guards at compact viewport widths.
+
+### CI/CD, Dependabot & Release Pipeline Fixes (`.github/`)
+- Removed stale deleted `/agent` `pip` entry from `.github/dependabot.yml`.
+- Hardened `native/win/ainet_native/tests/test_ainet_native.cpp` for headless `windows-latest` runners (H.264/HEVC encoder probe fallback, non-interactive `SendInput`, VM-safe SystemMetrics timing window, and 20s sandbox timeout).
+- Updated `.github/workflows/release.yml` to verify committed Ed25519 offline-signed release manifests cleanly without overwriting local release assets, stage `AI_NetController_Launcher_<tag>_win64.exe`, and pass `--skip-defender` on ephemeral Windows CI runners.
+
+---
+
 ## [v0.130.0] (Beta 0.130.00) - 2026-12-10
 
 ### Seamless Updatability, Language Consolidation & Extreme Performance Overhaul

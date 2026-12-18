@@ -39,15 +39,22 @@ class AiHubService {
     required this.nativeApi,
     required this.memoryStore,
     AiProviderClient? providerClient,
+    this.onLog,
   }) : _providerClientOverride = providerClient;
 
   final Directory appDataDir;
   final NativeApi nativeApi;
   final HostMemoryStore memoryStore;
   final AiProviderClient? _providerClientOverride;
+  final void Function(String level, String message)? onLog;
   AiProviderClient? _providerClient;
   AiProviderClient get providerClient =>
       _providerClient ??= (_providerClientOverride ?? AiProviderClient());
+
+  void close() {
+    _providerClient?.close();
+    _providerClient = null;
+  }
 
   bool _loaded = false;
   final Map<AiProviderId, _ProviderConfig> _providers =
@@ -104,8 +111,19 @@ class AiHubService {
             final _ProviderConfig cfg =
                 _providers.putIfAbsent(pid, () => _ProviderConfig());
             if (m['apiKey'] is String && (m['apiKey'] as String).isNotEmpty) {
-              cfg.apiKey =
-                  nativeApi.dpapiUnseal(m['apiKey'] as String) ?? (m['apiKey'] as String);
+              final String rawKey = m['apiKey'] as String;
+              final String? unsealed = nativeApi.dpapiUnseal(rawKey);
+              if (unsealed != null) {
+                cfg.apiKey = unsealed;
+              } else if (!rawKey.startsWith('dpapi_v1:')) {
+                cfg.apiKey = rawKey;
+              } else {
+                cfg.apiKey = '';
+                onLog?.call(
+                  'WARN',
+                  'Failed to DPAPI-unseal stored API key for ${pid.wireKey}; leaving empty.',
+                );
+              }
             }
             if (m['endpointUrl'] is String &&
                 (m['endpointUrl'] as String).isNotEmpty) {
@@ -156,7 +174,8 @@ class AiHubService {
         flush: true,
       );
       tmp.renameSync(_stateFile.path);
-    } catch (_) {
+    } catch (e) {
+      onLog?.call('WARN', 'Failed to persist AI hub state: $e');
       try {
         if (tmp.existsSync()) tmp.deleteSync();
       } catch (_) {}

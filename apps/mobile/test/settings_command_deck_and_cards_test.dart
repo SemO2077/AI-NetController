@@ -816,12 +816,12 @@ void main() {
         expect(find.byKey(const ValueKey('theme-mode-dark')), findsOneWidget);
         await _scrollCenterAndTap(
           tester,
-          find.byKey(const ValueKey('theme-mode-dark')),
+          find.byKey(const ValueKey('theme-mode-amoled')),
           scrollable: deckScrollable,
         );
         expect(
           container.read(appPreferencesProvider).themeMode,
-          equals(AppThemeMode.dark),
+          equals(AppThemeMode.amoled),
         );
         await _scrollCenterAndTap(
           tester,
@@ -830,7 +830,7 @@ void main() {
         );
         expect(
           container.read(appPreferencesProvider).themeMode,
-          equals(AppThemeMode.daylight),
+          equals(AppThemeMode.dark),
         );
 
         // 2. Modified badge & per-section Reset on Streaming

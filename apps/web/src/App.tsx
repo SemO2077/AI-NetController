@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect } from 'react';
-import { FloatingPillNav } from './components/layout/FloatingPillNav';
+import { AmbientBackdrop } from './components/layout/AmbientBackdrop';
+import { FloatingPillNav, NavTab } from './components/layout/FloatingPillNav';
 import { FleetDashboard } from './components/fleet/FleetDashboard';
 import { GlobalErrorBoundary } from './components/layout/GlobalErrorBoundary';
 import { initFleetLifecycle, useFleetStore } from './store/fleetStore';
@@ -148,6 +149,13 @@ export default function App() {
   const fontFamily = useUIStore((s) => s.fontFamily);
   const glassIntensity = useUIStore((s) => s.glassIntensity);
   const ambientMode = useUIStore((s) => s.ambientMode);
+  const enableSwipeNav = useUIStore((s) => s.enableSwipeNav);
+  const swipeTabRef = React.useRef<{
+    startX: number;
+    startY: number;
+    startTime: number;
+    blocked: boolean;
+  } | null>(null);
   const [lanAuthRequired, setLanAuthRequired] = React.useState(false);
   const [sessionChecked, setSessionChecked] = React.useState(false);
   const [lanAuthInput, setLanAuthInput] = React.useState('');
@@ -487,6 +495,27 @@ export default function App() {
         e.preventDefault();
         void useFleetStore.getState().scanMdns();
         triggerToast(language === 'bg' ? 'Сканиране на локалната мрежа...' : 'Scanning local network...');
+      } else if (e.key.toLowerCase() === 't' && !e.altKey) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          useUIStore.getState().openSettingsTab('appearance');
+          triggerToast(
+            language === 'bg' ? 'Отворено Студио за Облик' : 'Opened Appearance Studio'
+          );
+        } else {
+          const next = useUIStore.getState().cycleThemeMode();
+          const label =
+            next === 'dark'
+              ? language === 'bg'
+                ? 'Тъмен Cyber-Glass'
+                : 'Vibrant Dark Glass'
+              : next === 'amoled'
+              ? 'Obsidian OLED'
+              : language === 'bg'
+              ? 'Светъл Daylight'
+              : 'Bright Daylight Glass';
+          triggerToast(label);
+        }
       } else if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
         e.preventDefault();
         useUIStore.getState().openModal('shortcuts');
@@ -506,93 +535,8 @@ export default function App() {
         className="h-[100dvh] w-full max-w-full ink-primary flex flex-col font-sans selection:bg-cyan-500/30 relative overflow-hidden"
         style={{ background: 'var(--canvas-gradient)' }}
       >
-        {/* 120Hz Hardware-Accelerated Energetic Shifting Aurora & Liquid Backdrop Canvas */}
-        {ambientMode !== 'minimal' && (
-          <div
-            className="fixed inset-0 pointer-events-none z-0 overflow-hidden select-none"
-            style={{ contain: 'strict' }}
-            aria-hidden="true"
-          >
-            {ambientMode === 'fluid' && (
-              <>
-                <div
-                  className="fluid-vortex-layer absolute top-1/2 left-1/2 w-[150vmax] h-[150vmax] rounded-full opacity-55"
-                  style={{
-                    background:
-                      'conic-gradient(from 0deg at 50% 50%, var(--aurora-orb-1) 0deg, transparent 85deg, var(--aurora-orb-2) 170deg, transparent 255deg, var(--aurora-orb-3) 340deg, var(--aurora-orb-1) 360deg)',
-                  }}
-                />
-                <div
-                  className="fluid-blob-1 absolute -top-[22%] -left-[18%] w-[92vw] h-[86vh] rounded-full"
-                  style={{
-                    background:
-                      'radial-gradient(ellipse closest-side at 50% 50%, var(--aurora-orb-1) 0%, var(--aurora-orb-2) 48%, transparent 100%)',
-                  }}
-                />
-                <div
-                  className="fluid-blob-2 absolute top-[8%] -right-[20%] w-[90vw] h-[88vh] rounded-full"
-                  style={{
-                    background:
-                      'radial-gradient(ellipse closest-side at 50% 50%, var(--aurora-orb-2) 0%, var(--aurora-orb-3) 48%, transparent 100%)',
-                  }}
-                />
-                <div
-                  className="fluid-blob-3 absolute -bottom-[24%] left-[4%] w-[96vw] h-[84vh] rounded-full"
-                  style={{
-                    background:
-                      'radial-gradient(ellipse closest-side at 50% 50%, var(--aurora-orb-3) 0%, var(--aurora-orb-4) 46%, transparent 100%)',
-                  }}
-                />
-              </>
-            )}
-
-            {ambientMode === 'aurora' && (
-              <>
-                <div
-                  className="aurora-ribbon-1 absolute -top-[24%] -left-[20%] w-[144%] h-[78%] rounded-full"
-                  style={{
-                    background:
-                      'radial-gradient(ellipse closest-side at 50% 50%, var(--aurora-orb-1) 0%, var(--aurora-orb-2) 50%, transparent 100%)',
-                  }}
-                />
-                <div
-                  className="aurora-ribbon-2 absolute -bottom-[26%] -right-[20%] w-[144%] h-[80%] rounded-full"
-                  style={{
-                    background:
-                      'radial-gradient(ellipse closest-side at 50% 50%, var(--aurora-orb-3) 0%, var(--aurora-orb-1) 48%, transparent 100%)',
-                  }}
-                />
-                <div
-                  className="aurora-ribbon-3 absolute top-[14%] left-[10%] w-[84vw] h-[76vh] rounded-full"
-                  style={{
-                    background:
-                      'radial-gradient(ellipse closest-side at 50% 50%, var(--aurora-orb-4) 0%, var(--aurora-orb-2) 45%, transparent 100%)',
-                  }}
-                />
-              </>
-            )}
-
-            {ambientMode === 'cyber' && (
-              <>
-                <div className="cyber-grid-pattern absolute inset-0 opacity-90" />
-                <div
-                  className="cyber-core-pulse absolute top-1/2 left-1/2 w-[96vw] h-[96vh] rounded-full"
-                  style={{
-                    background:
-                      'radial-gradient(ellipse closest-side at 50% 50%, var(--aurora-orb-1) 0%, var(--aurora-orb-2) 44%, transparent 100%)',
-                  }}
-                />
-                <div
-                  className="cyber-scan-beam absolute inset-x-0 h-44 opacity-40"
-                  style={{
-                    background:
-                      'linear-gradient(to bottom, transparent 0%, var(--theme-accent-glow) 50%, transparent 100%)',
-                  }}
-                />
-              </>
-            )}
-          </div>
-        )}
+        {/* 120Hz Hardware-Accelerated 8-Engine Liquid Backdrop */}
+        <AmbientBackdrop />
 
         {/* Floating Toast Feedback */}
         <Presence show={Boolean(qolToast)} exitMs={130}>
@@ -611,8 +555,49 @@ export default function App() {
 
         <WorkerAlertBanners language={language} />
 
-        {/* Scrollable Native App Viewport */}
-        <main className="relative z-10 w-full max-w-full flex-1 overflow-y-auto overflow-x-hidden bouncy-scroll">
+        {/* Scrollable Native App Viewport (with Horizontal Tab-Swipe Gesture) */}
+        <main
+          onTouchStart={(e) => {
+            if (!enableSwipeNav || activeModal !== 'none' || isOmnibarOpen || lanAuthRequired) {
+              swipeTabRef.current = null;
+              return;
+            }
+            if (e.touches.length !== 1) {
+              swipeTabRef.current = null;
+              return;
+            }
+            const target = e.target as HTMLElement | null;
+            const insideBlocked = Boolean(
+              target?.closest(
+                'input, textarea, select, [data-swipe-card="true"], .overflow-x-auto, [contenteditable="true"]'
+              )
+            );
+            swipeTabRef.current = {
+              startX: e.touches[0].clientX,
+              startY: e.touches[0].clientY,
+              startTime: performance.now(),
+              blocked: insideBlocked,
+            };
+          }}
+          onTouchEnd={(e) => {
+            const st = swipeTabRef.current;
+            swipeTabRef.current = null;
+            if (!st || st.blocked || !enableSwipeNav || e.changedTouches.length !== 1) return;
+            const dx = e.changedTouches[0].clientX - st.startX;
+            const dy = e.changedTouches[0].clientY - st.startY;
+            const dt = performance.now() - st.startTime;
+            if (dt > 520 || Math.abs(dx) < 72 || Math.abs(dx) < Math.abs(dy) * 1.65) return;
+            const order: NavTab[] = ['fleet', 'terminal', 'chat', 'settings'];
+            const idx = order.indexOf(activeTab);
+            if (idx < 0) return;
+            if (dx < 0 && idx < order.length - 1) {
+              setActiveTab(order[idx + 1]);
+            } else if (dx > 0 && idx > 0) {
+              setActiveTab(order[idx - 1]);
+            }
+          }}
+          className="relative z-10 w-full max-w-full flex-1 overflow-y-auto overflow-x-hidden bouncy-scroll"
+        >
           <div className="w-full max-w-full ultrawide-canvas mx-auto px-3.5 sm:px-6 lg:px-8 pt-3.5 pb-[calc(env(safe-area-inset-bottom,8px)+5.8rem)] landscape-compact-shell min-h-full flex flex-col">
             {activeTab === 'fleet' && (
               <div key="fleet" className="flex-1 flex flex-col motion-tab-in">

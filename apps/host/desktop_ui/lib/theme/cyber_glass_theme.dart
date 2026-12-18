@@ -9,16 +9,62 @@ import 'package:flutter/material.dart';
 enum AppThemeMode {
   dark(
     label: 'Vibrant Dark',
+    shortLabel: 'Dark',
     subtitle: 'Luminous twilight indigo Cyber-Glass',
+  ),
+  amoled(
+    label: 'Obsidian OLED',
+    shortLabel: 'OLED',
+    subtitle: 'True #000000 pitch-black neon glass',
   ),
   daylight(
     label: 'Bright Daylight',
+    shortLabel: 'Daylight',
     subtitle: 'Sunlit high-contrast pastel Liquid Glass',
   );
 
-  const AppThemeMode({required this.label, required this.subtitle});
+  const AppThemeMode({
+    required this.label,
+    required this.shortLabel,
+    required this.subtitle,
+  });
   final String label;
+  final String shortLabel;
   final String subtitle;
+
+  bool get isAmoled => this == AppThemeMode.amoled;
+}
+
+enum DesktopRimStyle {
+  chromatic(label: 'Chromatic'),
+  accent(label: 'Neon Accent'),
+  frosted(label: 'Frosted'),
+  minimal(label: 'Minimal');
+
+  const DesktopRimStyle({required this.label});
+  final String label;
+}
+
+enum DesktopCornerStyle {
+  pill(label: 'Liquid Pill', cardRadius: 24.0),
+  squircle(label: 'Squircle', cardRadius: 16.0),
+  sharp(label: 'Cyber Sharp', cardRadius: 10.0);
+
+  const DesktopCornerStyle({required this.label, required this.cardRadius});
+  final String label;
+  final double cardRadius;
+}
+
+enum DesktopBackdropMode {
+  caustics(label: 'Caustics'),
+  aurora(label: 'Aurora'),
+  cyber(label: 'Cyber Grid'),
+  starfield(label: 'Starfield'),
+  waves(label: 'Waves'),
+  minimal(label: 'Minimal');
+
+  const DesktopBackdropMode({required this.label});
+  final String label;
 }
 
 enum CyberAccentPreset {
@@ -69,6 +115,38 @@ enum CyberAccentPreset {
     accent: Color(0xFFFF2A6D),
     daylightPrimary: Color(0xFFD97706),
     daylightSecondary: Color(0xFFF97316),
+  ),
+  acid(
+    label: 'Acid Lime',
+    primary: Color(0xFFA3FF12),
+    secondary: Color(0xFFC084FC),
+    accent: Color(0xFF22D3EE),
+    daylightPrimary: Color(0xFF3F6212),
+    daylightSecondary: Color(0xFF6D28D9),
+  ),
+  crimson(
+    label: 'Crimson Magma',
+    primary: Color(0xFFFF4D79),
+    secondary: Color(0xFFFF9248),
+    accent: Color(0xFFFBBF24),
+    daylightPrimary: Color(0xFFBE123C),
+    daylightSecondary: Color(0xFFC2410C),
+  ),
+  chrome(
+    label: 'Mercury Chrome',
+    primary: Color(0xFFE2E8F0),
+    secondary: Color(0xFF38BDF8),
+    accent: Color(0xFFC4B5FD),
+    daylightPrimary: Color(0xFF334155),
+    daylightSecondary: Color(0xFF0369A1),
+  ),
+  ultraviolet(
+    label: 'Ultra Vapor',
+    primary: Color(0xFFFF5CA8),
+    secondary: Color(0xFF22E6FF),
+    accent: Color(0xFFA78BFA),
+    daylightPrimary: Color(0xFFA21CAF),
+    daylightSecondary: Color(0xFF0E7490),
   );
 
   const CyberAccentPreset({
@@ -95,10 +173,91 @@ enum CyberAccentPreset {
 }
 
 @immutable
+class DesktopAtmospherePreset {
+  const DesktopAtmospherePreset({
+    required this.id,
+    required this.name,
+    required this.themeMode,
+    required this.accent,
+    required this.rimStyle,
+    required this.cornerStyle,
+    required this.backdropMode,
+  });
+
+  final String id;
+  final String name;
+  final AppThemeMode themeMode;
+  final CyberAccentPreset accent;
+  final DesktopRimStyle rimStyle;
+  final DesktopCornerStyle cornerStyle;
+  final DesktopBackdropMode backdropMode;
+}
+
+const List<DesktopAtmospherePreset> kDesktopAtmospherePresets =
+    <DesktopAtmospherePreset>[
+  DesktopAtmospherePreset(
+    id: 'neon_cyber',
+    name: 'Neon Cyber-Glass',
+    themeMode: AppThemeMode.dark,
+    accent: CyberAccentPreset.cyan,
+    rimStyle: DesktopRimStyle.chromatic,
+    cornerStyle: DesktopCornerStyle.squircle,
+    backdropMode: DesktopBackdropMode.caustics,
+  ),
+  DesktopAtmospherePreset(
+    id: 'obsidian_chrome',
+    name: 'Obsidian Chrome',
+    themeMode: AppThemeMode.amoled,
+    accent: CyberAccentPreset.chrome,
+    rimStyle: DesktopRimStyle.frosted,
+    cornerStyle: DesktopCornerStyle.squircle,
+    backdropMode: DesktopBackdropMode.starfield,
+  ),
+  DesktopAtmospherePreset(
+    id: 'acid_overdrive',
+    name: 'Acid Overdrive',
+    themeMode: AppThemeMode.amoled,
+    accent: CyberAccentPreset.acid,
+    rimStyle: DesktopRimStyle.accent,
+    cornerStyle: DesktopCornerStyle.sharp,
+    backdropMode: DesktopBackdropMode.cyber,
+  ),
+  DesktopAtmospherePreset(
+    id: 'solaris_magma',
+    name: 'Solaris Magma',
+    themeMode: AppThemeMode.dark,
+    accent: CyberAccentPreset.crimson,
+    rimStyle: DesktopRimStyle.chromatic,
+    cornerStyle: DesktopCornerStyle.squircle,
+    backdropMode: DesktopBackdropMode.waves,
+  ),
+  DesktopAtmospherePreset(
+    id: 'daylight_prism',
+    name: 'Daylight Prism',
+    themeMode: AppThemeMode.daylight,
+    accent: CyberAccentPreset.violet,
+    rimStyle: DesktopRimStyle.frosted,
+    cornerStyle: DesktopCornerStyle.pill,
+    backdropMode: DesktopBackdropMode.aurora,
+  ),
+  DesktopAtmospherePreset(
+    id: 'stealth_radar',
+    name: 'Stealth Radar',
+    themeMode: AppThemeMode.amoled,
+    accent: CyberAccentPreset.emerald,
+    rimStyle: DesktopRimStyle.minimal,
+    cornerStyle: DesktopCornerStyle.sharp,
+    backdropMode: DesktopBackdropMode.minimal,
+  ),
+];
+
+@immutable
 class CyberPalette extends ThemeExtension<CyberPalette> {
   const CyberPalette({
     required this.themeMode,
     required this.preset,
+    this.rimStyle = DesktopRimStyle.chromatic,
+    this.cornerStyle = DesktopCornerStyle.squircle,
     required this.background,
     required this.surface,
     required this.surfaceElevated,
@@ -118,11 +277,15 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
   factory CyberPalette.fromPreset(
     CyberAccentPreset preset, {
     AppThemeMode themeMode = AppThemeMode.dark,
+    DesktopRimStyle rimStyle = DesktopRimStyle.chromatic,
+    DesktopCornerStyle cornerStyle = DesktopCornerStyle.squircle,
   }) {
     if (themeMode == AppThemeMode.daylight) {
       return CyberPalette(
         themeMode: AppThemeMode.daylight,
         preset: preset,
+        rimStyle: rimStyle,
+        cornerStyle: cornerStyle,
         background: const Color(0xFFEEF2FF),
         surface: const Color(0xFFF7F8FF),
         surfaceElevated: const Color(0xFFFFFFFF),
@@ -140,9 +303,34 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
       );
     }
 
+    if (themeMode == AppThemeMode.amoled) {
+      return CyberPalette(
+        themeMode: AppThemeMode.amoled,
+        preset: preset,
+        rimStyle: rimStyle,
+        cornerStyle: cornerStyle,
+        background: const Color(0xFF000000),
+        surface: const Color(0xFF06080F),
+        surfaceElevated: const Color(0xFF0E1220),
+        primary: preset.primary,
+        secondary: preset.secondary,
+        accent: preset.accent,
+        success: const Color(0xFF34D399),
+        warning: const Color(0xFFFBBF24),
+        sky: const Color(0xFF38BDF8),
+        textPrimary: const Color(0xFFFFFFFF),
+        textSecondary: const Color(0xFFBAC7E6),
+        textTertiary: const Color(0xFF7B8BB5),
+        terminalBackground: const Color(0xFF020307),
+        terminalText: const Color(0xFFEEF6FF),
+      );
+    }
+
     return CyberPalette(
       themeMode: AppThemeMode.dark,
       preset: preset,
+      rimStyle: rimStyle,
+      cornerStyle: cornerStyle,
       background: const Color(0xFF060B16),
       surface: const Color(0xFF0C152B),
       surfaceElevated: const Color(0xFF14203E),
@@ -173,6 +361,8 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
 
   final AppThemeMode themeMode;
   final CyberAccentPreset preset;
+  final DesktopRimStyle rimStyle;
+  final DesktopCornerStyle cornerStyle;
   final Color background;
   final Color surface;
   final Color surfaceElevated;
@@ -189,7 +379,40 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
   final Color terminalText;
 
   bool get isDaylight => themeMode == AppThemeMode.daylight;
+  bool get isAmoled => themeMode == AppThemeMode.amoled;
   Brightness get brightness => isDaylight ? Brightness.light : Brightness.dark;
+  double get cardRadius => cornerStyle.cardRadius;
+
+  List<Color> rimGradientColors({bool highlighted = false}) {
+    switch (rimStyle) {
+      case DesktopRimStyle.chromatic:
+        return <Color>[
+          primary.withValues(alpha: highlighted ? 0.85 : 0.42),
+          secondary.withValues(alpha: highlighted ? 0.70 : 0.30),
+          accent.withValues(alpha: highlighted ? 0.60 : 0.22),
+        ];
+      case DesktopRimStyle.accent:
+        return <Color>[
+          primary.withValues(alpha: highlighted ? 0.88 : 0.50),
+          secondary.withValues(alpha: highlighted ? 0.55 : 0.24),
+        ];
+      case DesktopRimStyle.frosted:
+        return isDaylight
+            ? <Color>[
+                Colors.white.withValues(alpha: 0.95),
+                primary.withValues(alpha: highlighted ? 0.36 : 0.16),
+              ]
+            : <Color>[
+                Colors.white.withValues(alpha: highlighted ? 0.44 : 0.24),
+                primary.withValues(alpha: highlighted ? 0.36 : 0.14),
+              ];
+      case DesktopRimStyle.minimal:
+        return <Color>[
+          glassBorderIdle,
+          glassBorderIdle,
+        ];
+    }
+  }
 
   Color get onPrimary => contrastInkFor(primary);
   Color get onAccent => contrastInkFor(accent);
@@ -254,6 +477,8 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
   CyberPalette copyWith({
     AppThemeMode? themeMode,
     CyberAccentPreset? preset,
+    DesktopRimStyle? rimStyle,
+    DesktopCornerStyle? cornerStyle,
     Color? background,
     Color? surface,
     Color? surfaceElevated,
@@ -272,6 +497,8 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
     return CyberPalette(
       themeMode: themeMode ?? this.themeMode,
       preset: preset ?? this.preset,
+      rimStyle: rimStyle ?? this.rimStyle,
+      cornerStyle: cornerStyle ?? this.cornerStyle,
       background: background ?? this.background,
       surface: surface ?? this.surface,
       surfaceElevated: surfaceElevated ?? this.surfaceElevated,
@@ -295,6 +522,8 @@ class CyberPalette extends ThemeExtension<CyberPalette> {
     return CyberPalette(
       themeMode: t < 0.5 ? themeMode : other.themeMode,
       preset: t < 0.5 ? preset : other.preset,
+      rimStyle: t < 0.5 ? rimStyle : other.rimStyle,
+      cornerStyle: t < 0.5 ? cornerStyle : other.cornerStyle,
       background: Color.lerp(background, other.background, t)!,
       surface: Color.lerp(surface, other.surface, t)!,
       surfaceElevated: Color.lerp(surfaceElevated, other.surfaceElevated, t)!,
