@@ -32,6 +32,15 @@ class _AmbientBackdropCanvasState extends State<AmbientBackdropCanvas>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   bool _running = false;
+  final Paint _basePaint = Paint();
+  final Paint _orbPaint = Paint();
+  final Paint _ribbonPaint = Paint();
+  final Paint _gridPaint = Paint()..strokeWidth = 1.0;
+  final Paint _horizonPaint = Paint();
+  final Paint _starPaint = Paint();
+  final Paint _wavePaint = Paint()..style = PaintingStyle.stroke;
+  final Path _ribbonPath = Path();
+  final Path _wavePath = Path();
 
   bool _isWidgetTestBinding() {
     final bindingName = WidgetsBinding.instance.runtimeType.toString();
@@ -104,6 +113,15 @@ class _AmbientBackdropCanvasState extends State<AmbientBackdropCanvas>
               mode: widget.mode,
               opacityMult: widget.intensity.opacityMultiplier,
               phase: _controller.value,
+              basePaint: _basePaint,
+              orbPaint: _orbPaint,
+              ribbonPaint: _ribbonPaint,
+              gridPaint: _gridPaint,
+              horizonPaint: _horizonPaint,
+              starPaint: _starPaint,
+              wavePaint: _wavePaint,
+              ribbonPath: _ribbonPath,
+              wavePath: _wavePath,
             ),
             child: const SizedBox.expand(),
           );
@@ -118,12 +136,30 @@ class _AmbientBackdropPainter extends CustomPainter {
   final AmbientBackdropMode mode;
   final double opacityMult;
   final double phase;
+  final Paint basePaint;
+  final Paint orbPaint;
+  final Paint ribbonPaint;
+  final Paint gridPaint;
+  final Paint horizonPaint;
+  final Paint starPaint;
+  final Paint wavePaint;
+  final Path ribbonPath;
+  final Path wavePath;
 
   const _AmbientBackdropPainter({
     required this.palette,
     required this.mode,
     required this.opacityMult,
     required this.phase,
+    required this.basePaint,
+    required this.orbPaint,
+    required this.ribbonPaint,
+    required this.gridPaint,
+    required this.horizonPaint,
+    required this.starPaint,
+    required this.wavePaint,
+    required this.ribbonPath,
+    required this.wavePath,
   });
 
   double _a(double base) {
@@ -137,25 +173,22 @@ class _AmbientBackdropPainter extends CustomPainter {
     final rect = Offset.zero & size;
 
     // Base canvas gradient
-    canvas.drawRect(
-      rect,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: palette.isAmoled
-              ? [const Color(0xFF000000), const Color(0xFF03040A)]
-              : palette.isDaylight
-                  ? [
-                      palette.background,
-                      Color.lerp(palette.background, Colors.white, 0.45)!,
-                    ]
-                  : [
-                      palette.background,
-                      Color.lerp(palette.background, palette.surface, 0.65)!,
-                    ],
-        ).createShader(rect),
-    );
+    basePaint.shader = LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: palette.isAmoled
+          ? [const Color(0xFF000000), const Color(0xFF03040A)]
+          : palette.isDaylight
+              ? [
+                  palette.background,
+                  Color.lerp(palette.background, Colors.white, 0.45)!,
+                ]
+              : [
+                  palette.background,
+                  Color.lerp(palette.background, palette.surface, 0.65)!,
+                ],
+    ).createShader(rect);
+    canvas.drawRect(rect, basePaint);
 
     if (mode == AmbientBackdropMode.minimal) return;
 
@@ -195,18 +228,18 @@ class _AmbientBackdropPainter extends CustomPainter {
         );
         break;
       case AmbientBackdropMode.aurora:
-        final ribbonPaint = Paint()
-          ..shader = LinearGradient(
-            begin: Alignment(-1.0 + 0.3 * math.sin(t), -0.8),
-            end: Alignment(1.0, 0.6 + 0.3 * math.cos(t)),
-            colors: [
-              palette.primary.withValues(alpha: _a(0.34)),
-              palette.secondary.withValues(alpha: _a(0.26)),
-              palette.sky.withValues(alpha: _a(0.24)),
-              Colors.transparent,
-            ],
-          ).createShader(rect);
-        final path = Path()
+        ribbonPaint.shader = LinearGradient(
+          begin: Alignment(-1.0 + 0.3 * math.sin(t), -0.8),
+          end: Alignment(1.0, 0.6 + 0.3 * math.cos(t)),
+          colors: [
+            palette.primary.withValues(alpha: _a(0.34)),
+            palette.secondary.withValues(alpha: _a(0.26)),
+            palette.sky.withValues(alpha: _a(0.24)),
+            Colors.transparent,
+          ],
+        ).createShader(rect);
+        ribbonPath
+          ..reset()
           ..moveTo(0, size.height * (0.35 + 0.08 * math.sin(t)))
           ..quadraticBezierTo(
             size.width * 0.35,
@@ -228,7 +261,7 @@ class _AmbientBackdropPainter extends CustomPainter {
             size.height * 0.78,
           )
           ..close();
-        canvas.drawPath(path, ribbonPaint);
+        canvas.drawPath(ribbonPath, ribbonPaint);
         break;
       case AmbientBackdropMode.fluid:
         _paintOrbs(
@@ -290,37 +323,31 @@ class _AmbientBackdropPainter extends CustomPainter {
   ) {
     for (final (center, radius, color) in orbs) {
       final rRect = Rect.fromCircle(center: center, radius: radius);
-      canvas.drawCircle(
-        center,
-        radius,
-        Paint()
-          ..shader = RadialGradient(
-            colors: [color, color.withValues(alpha: 0.0)],
-          ).createShader(rRect),
-      );
+      orbPaint.shader = RadialGradient(
+        colors: [color, color.withValues(alpha: 0.0)],
+      ).createShader(rRect);
+      canvas.drawCircle(center, radius, orbPaint);
     }
   }
 
   void _paintCyberGrid(Canvas canvas, Size size, double t) {
     final horizonY = size.height * 0.42;
-    final gridPaint = Paint()
+    gridPaint
       ..color = palette.primary.withValues(alpha: _a(0.26))
       ..strokeWidth = 1.0;
 
     // Horizon glow
-    canvas.drawRect(
-      Rect.fromLTWH(0, horizonY - 40, size.width, 80),
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            Colors.transparent,
-            palette.primary.withValues(alpha: _a(0.24)),
-            Colors.transparent,
-          ],
-        ).createShader(Rect.fromLTWH(0, horizonY - 40, size.width, 80)),
-    );
+    final hRect = Rect.fromLTWH(0, horizonY - 40, size.width, 80);
+    horizonPaint.shader = LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: [
+        Colors.transparent,
+        palette.primary.withValues(alpha: _a(0.24)),
+        Colors.transparent,
+      ],
+    ).createShader(hRect);
+    canvas.drawRect(hRect, horizonPaint);
 
     // Perspective vertical lines
     final cx = size.width * 0.5;
@@ -354,33 +381,27 @@ class _AmbientBackdropPainter extends CustomPainter {
           ? palette.primary
           : (i % 7 == 0 ? palette.secondary : palette.textPrimary);
       final alpha = _a((0.18 + dist * 0.72).clamp(0.0, 1.0));
-      canvas.drawCircle(
-        pos,
-        0.9 + dist * 1.8,
-        Paint()..color = color.withValues(alpha: alpha),
-      );
+      starPaint.color = color.withValues(alpha: alpha);
+      canvas.drawCircle(pos, 0.9 + dist * 1.8, starPaint);
     }
   }
 
   void _paintWaves(Canvas canvas, Size size, double t) {
     final colors = [palette.primary, palette.secondary, palette.accent];
     for (int w = 0; w < 3; w++) {
-      final path = Path();
+      wavePath.reset();
       final baseY = size.height * (0.28 + w * 0.22);
-      path.moveTo(0, baseY);
+      wavePath.moveTo(0, baseY);
       for (double x = 0; x <= size.width; x += 18) {
         final y = baseY +
             math.sin((x / size.width) * math.pi * 3.0 + t + w * 1.4) *
                 (26.0 + w * 8.0);
-        path.lineTo(x, y);
+        wavePath.lineTo(x, y);
       }
-      canvas.drawPath(
-        path,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.0 + w * 0.6
-          ..color = colors[w].withValues(alpha: _a(0.32)),
-      );
+      wavePaint
+        ..strokeWidth = 2.0 + w * 0.6
+        ..color = colors[w].withValues(alpha: _a(0.32));
+      canvas.drawPath(wavePath, wavePaint);
     }
   }
 

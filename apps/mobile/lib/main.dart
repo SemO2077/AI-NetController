@@ -1058,6 +1058,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           scrollSensitivity: prefs.scrollSensitivity,
           naturalScroll: prefs.naturalScroll,
           pinchZoomEnabled: prefs.pinchZoomEnabled,
+          handedness: prefs.handedness,
           onQualityPresetChanged: (preset) {
             if (!mounted) return;
             ref
@@ -2403,6 +2404,16 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       ),
     );
     final activeThemeMode = appearancePrefs.themeMode;
+    final bool isExpandedStreaming = _currentTabIndex == 0 &&
+        ScreenBreakpoint.getTier(context) == ScreenTier.expanded &&
+        (() {
+          final selId = ref.watch(selectedHostIdProvider);
+          return ref.watch(
+            fleetProvider.select(
+              (hosts) => hosts.any((h) => h.id == selId && h.isOnline),
+            ),
+          );
+        })();
 
     return AdaptiveScaffold(
       title: 'AI NetController',
@@ -2418,6 +2429,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       backdropSpeed: appearancePrefs.backdropSpeed,
       backdropIntensity: appearancePrefs.backdropIntensity,
       reducedMotion: appearancePrefs.reducedMotion,
+      pauseAmbientBackdrop: isExpandedStreaming,
       enableSwipeNav: appearancePrefs.enableSwipeNav,
       onPillLongPress: () => QuickStyleStudioSheet.show(
         context,
@@ -3959,6 +3971,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
       scrollSensitivity,
       naturalScroll,
       pinchZoomEnabled,
+      handedness,
     ) = ref.watch(
       appPreferencesProvider.select(
         (p) => (
@@ -3975,6 +3988,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
           p.scrollSensitivity,
           p.naturalScroll,
           p.pinchZoomEnabled,
+          p.handedness,
         ),
       ),
     );
@@ -4019,6 +4033,7 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                       scrollSensitivity: scrollSensitivity,
                       naturalScroll: naturalScroll,
                       pinchZoomEnabled: pinchZoomEnabled,
+                      handedness: handedness,
                       onQualityPresetChanged: (preset) => ref
                           .read(appPreferencesProvider.notifier)
                           .setStreamQualityPreset(preset),

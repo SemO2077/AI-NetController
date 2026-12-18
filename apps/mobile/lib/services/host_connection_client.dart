@@ -72,6 +72,9 @@ class HostConnectionClient {
   int _aeadDecryptErrors = 0;
   int _retainCount = 0;
   int _liveStreamCount = 0;
+  final List<Object> _liveStreamOwners = <Object>[];
+  final ValueNotifier<Object?> activeLiveStreamOwnerNotifier =
+      ValueNotifier<Object?>(null);
   Map<String, dynamic> _hostStreamCaps = const <String, dynamic>{};
   String? _hostAppVersion;
   int? _hostProtocolVersion;
@@ -150,6 +153,7 @@ class HostConnectionClient {
     }
   }
 
+  bool get isDisposed => _disposed;
   bool get isConnecting => _isConnecting;
   bool get isConnected => _isConnected;
   bool get isAuthenticated => _isAuthenticated;
@@ -190,11 +194,44 @@ class HostConnectionClient {
     }
   }
 
+  /// Registers [owner] as the top-most active live stream consumer on this
+  /// pooled client (e.g. fullscreen route pushed over an inline split-view pane).
+  void claimLiveStreamOwner(Object owner) {
+    if (_disposed) return;
+    _liveStreamOwners.remove(owner);
+    _liveStreamOwners.add(owner);
+    if (activeLiveStreamOwnerNotifier.value != owner) {
+      activeLiveStreamOwnerNotifier.value = owner;
+    }
+  }
+
+  /// Releases [owner] and restores control to the previous live stream consumer,
+  /// if one remains mounted.
+  void releaseLiveStreamOwner(Object owner) {
+    _liveStreamOwners.remove(owner);
+    if (_disposed) return;
+    final Object? nextOwner =
+        _liveStreamOwners.isNotEmpty ? _liveStreamOwners.last : null;
+    if (activeLiveStreamOwnerNotifier.value != nextOwner) {
+      activeLiveStreamOwnerNotifier.value = nextOwner;
+    }
+  }
+
+  /// True when [owner] is currently allowed to consume/ACK frames and bind
+  /// the fused native decoder ID on this pooled client.
+  bool isActiveLiveStreamOwner(Object owner) =>
+      _liveStreamOwners.isEmpty || identical(_liveStreamOwners.last, owner);
+
   /// Binds an active native `MediaCodec` decoder ID to the fused decrypt
   /// pipeline so H.264/HEVC frames decode straight to GPU Surface in one hop.
   void setFusedDecoderId(int? decoderId) {
     _activeFusedDecoderId = decoderId;
     _frameDecryptIsolate?.setFusedDecoderId(decoderId);
+  }
+
+  /// Hint the decrypt isolate queue to preserve inter-frame packet ordering.
+  void setInterFrameQueueMode(bool enabled) {
+    _frameDecryptIsolate?.setInterFrameMode(enabled);
   }
 
   HostConnectionSnapshot get snapshot => HostConnectionSnapshot(
@@ -641,7 +678,9 @@ class HostConnectionClient {
           _spinUpFrameDecryptIsolate();
           _startTimers();
           _sendPingNow();
-          requestKeyframe();
+          if (!hasActiveLiveStream) {
+            requestKeyframe();
+          }
           requestDisplayEnum();
           _emitState();
           if (connectCompleter != null && !connectCompleter.isCompleted) {
@@ -904,6 +943,13 @@ class HostConnectionClient {
             return;
           }
           sendFrameAckV2(droppedSeq, queueDepth: 1, droppedDelta: 1);
+          final bool interFrame = _activeFusedDecoderId != null ||
+              (_lastVideoFrame?.codec == FrameCodec.h264AnnexB) ||
+              (_lastVideoFrame?.codec == FrameCodec.hevcAnnexB) ||
+              (_lastVideoFrame?.isDirtyRects ?? false);
+          if (interFrame) {
+            requestKeyframe();
+          }
         },
         onDecryptError: (int seq, String reason) {
           if (_disposed ||
@@ -948,7 +994,7 @@ class HostConnectionClient {
   void _deliverVideoFrameObject(DecryptedVideoFrame frame) {
     _lastFrameSeq = frame.seq;
     _lastVideoFrame = frame;
-    _recordFrameThroughputBytes(frame.plaintext.length);
+    _recordFrameThroughputBytes(frame.telemetryByteCount);
     final Uint8List? stillBytes = frame.fullStillImageBytes;
     if (stillBytes != null) {
       _lastFrame = stillBytes;
@@ -1246,6 +1292,10 @@ class HostConnectionClient {
       if (maxWidth != null) 'max_width': maxWidth.clamp(160, 7680),
       if (maxHeight != null) 'max_height': maxHeight.clamp(90, 4320),
     };
+    final bool isInterFrame = (codecs ?? const <String>[]).any(
+      (c) => c == 'h264' || c == 'hevc',
+    );
+    _frameDecryptIsolate?.setInterFrameMode(isInterFrame || dirtyRects);
     return sendEncrypted(
       BinaryOpcode.viewportResize,
       Uint8List.fromList(utf8.encode(jsonEncode(payload))),
@@ -2041,11 +2091,13 @@ class HostConnectionClient {
     if (_disposed) return;
     _disposed = true;
     _liveStreamCount = 0;
+    _liveStreamOwners.clear();
     disconnect();
     _inFlightHitlIds.clear();
     _frameDecryptIsolate?.dispose();
     _frameDecryptIsolate = null;
     frameKbPerSecNotifier.dispose();
+    activeLiveStreamOwnerNotifier.dispose();
     _resetReassembler(recreate: false);
     unawaited(_frameCtrl.close());
     unawaited(_videoFrameCtrl.close());

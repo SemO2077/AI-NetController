@@ -96,6 +96,8 @@ class LiquidGlassSurface extends StatelessWidget {
 }
 
 class _LiquidRimPainter extends CustomPainter {
+  static final Paint _paint = Paint()..style = PaintingStyle.stroke;
+
   final double radius;
   final List<Color> colors;
   final double strokeWidth;
@@ -114,22 +116,19 @@ class _LiquidRimPainter extends CustomPainter {
       rect.deflate(strokeWidth * 0.5),
       Radius.circular(radius),
     );
-    final shader = colors.length >= 2
-        ? LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: colors,
-          ).createShader(rect)
-        : null;
-    final paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth;
-    if (shader != null) {
-      paint.shader = shader;
+    _paint.strokeWidth = strokeWidth;
+    if (colors.length >= 2) {
+      _paint.shader = LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: colors,
+      ).createShader(rect);
     } else {
-      paint.color = colors.first;
+      _paint
+        ..shader = null
+        ..color = colors.first;
     }
-    canvas.drawRRect(rrect, paint);
+    canvas.drawRRect(rrect, _paint);
   }
 
   @override

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../services/app_preferences.dart';
+import '../theme/fluid_theme.dart';
 import 'viewport_stream_widget.dart';
 
 /// User-selectable orientation lock for fullscreen remote PC streaming.
@@ -56,6 +57,7 @@ class FullscreenStreamPage extends StatefulWidget {
   final double scrollSensitivity;
   final bool naturalScroll;
   final bool pinchZoomEnabled;
+  final UiHandedness handedness;
   final void Function(Map<String, dynamic> telemetry)? onTelemetry;
   final ValueChanged<String>? onQualityPresetChanged;
   final ValueChanged<int>? onTargetFpsChanged;
@@ -82,6 +84,7 @@ class FullscreenStreamPage extends StatefulWidget {
     this.scrollSensitivity = 1.6,
     this.naturalScroll = false,
     this.pinchZoomEnabled = true,
+    this.handedness = UiHandedness.right,
     this.onTelemetry,
     this.onQualityPresetChanged,
     this.onTargetFpsChanged,
@@ -189,6 +192,7 @@ class _FullscreenStreamPageState extends State<FullscreenStreamPage>
         scrollSensitivity: widget.scrollSensitivity,
         naturalScroll: widget.naturalScroll,
         pinchZoomEnabled: widget.pinchZoomEnabled,
+        handedness: widget.handedness,
         collapsibleHud: true,
         onExitFullscreen: () => Navigator.of(context).maybePop(),
         onCycleOrientation: _cycleOrientation,

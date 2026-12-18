@@ -33,6 +33,7 @@ Future<WebSocket> openHardenedWebSocket(
   Uri uri, {
   String? expectedCertFingerprint,
   void Function(String sha256Hex)? onObservedCertSha256,
+  bool allowTofu = false,
   Duration timeout = const Duration(seconds: 6),
 }) async {
   final HttpClient httpClient = HttpClient()..connectionTimeout = timeout;
@@ -81,6 +82,11 @@ Future<WebSocket> openHardenedWebSocket(
       onObservedCertSha256?.call(actualFp);
       if (expectedFp.length == 64) {
         return _constantTimeHexEq(actualFp, expectedFp);
+      }
+      // First-time explicit PIN pairing (TOFU): accept self-signed cert while
+      // recording its SHA-256 fingerprint so the caller pins it immediately.
+      if (allowTofu && expectedFp.isEmpty) {
+        return true;
       }
       return false;
     };
@@ -178,6 +184,7 @@ Future<PairingResult?> pairWithHostPinOffIsolate({
       uri,
       expectedCertFingerprint: expectedCertFingerprint,
       onObservedCertSha256: (fp) => observedFp = fp,
+      allowTofu: true,
       timeout: timeout,
     );
 

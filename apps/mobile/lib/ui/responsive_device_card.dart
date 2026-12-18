@@ -28,6 +28,10 @@ class CyberNodeBadgePainter extends CustomPainter {
   final Paint _corePaint = Paint()
     ..style = PaintingStyle.fill
     ..isAntiAlias = true;
+  Shader? _cachedCoreShader;
+  Rect _cachedCoreRect = Rect.zero;
+  bool _cachedCoreOnline = false;
+  Color _cachedCoreColor = Colors.transparent;
 
   CyberNodeBadgePainter({
     required this.isOnline,
@@ -69,20 +73,29 @@ class CyberNodeBadgePainter extends CustomPainter {
 
     final coreRadius = radius * 0.46;
     final coreRect = Rect.fromCircle(center: center, radius: coreRadius);
-    _corePaint.shader = RadialGradient(
-      center: const Alignment(-0.3, -0.3),
-      radius: 0.95,
-      colors: isOnline
-          ? [
-              Colors.white.withValues(alpha: 0.90),
-              activeColor,
-              Color.lerp(activeColor, Colors.black, 0.35)!,
-            ]
-          : [
-              Colors.grey.shade400,
-              Colors.grey.shade700,
-            ],
-    ).createShader(coreRect);
+    if (_cachedCoreShader == null ||
+        _cachedCoreRect != coreRect ||
+        _cachedCoreOnline != isOnline ||
+        _cachedCoreColor != activeColor) {
+      _cachedCoreRect = coreRect;
+      _cachedCoreOnline = isOnline;
+      _cachedCoreColor = activeColor;
+      _cachedCoreShader = RadialGradient(
+        center: const Alignment(-0.3, -0.3),
+        radius: 0.95,
+        colors: isOnline
+            ? [
+                Colors.white.withValues(alpha: 0.90),
+                activeColor,
+                Color.lerp(activeColor, Colors.black, 0.35)!,
+              ]
+            : [
+                Colors.grey.shade400,
+                Colors.grey.shade700,
+              ],
+      ).createShader(coreRect);
+    }
+    _corePaint.shader = _cachedCoreShader;
 
     canvas.drawCircle(center, coreRadius, _corePaint);
   }

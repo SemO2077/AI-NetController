@@ -145,6 +145,7 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
   ui.Image? _compositorBaseImage;
   int _compositorWidth = 0;
   int _compositorHeight = 0;
+  bool _hasSeenDirtyRects = false;
   Size? _lastFrameSize;
   DateTime? _lastKeyframeResyncAt;
   int _droppedSinceLastAck = 0;
@@ -173,6 +174,7 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
         oldWidget.videoFrameStream != widget.videoFrameStream) {
       _pendingQueue.clear();
       _lastFrameSize = null;
+      _hasSeenDirtyRects = false;
       unawaited(_legacyStreamSub?.cancel());
       unawaited(_videoStreamSub?.cancel());
       _legacyStreamSub = null;
@@ -303,10 +305,18 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
     FrameEnvelopeHeader env,
     List<DirtyRectTile> tiles,
   ) async {
-    final ui.Image? base = _compositorBaseImage;
-    if (base == null ||
-        _compositorWidth != env.width ||
-        _compositorHeight != env.height) {
+    _hasSeenDirtyRects = true;
+    final ui.Image? active = _activeImageNotifier.value;
+    final ui.Image? base = (_compositorBaseImage != null &&
+            _compositorWidth == env.width &&
+            _compositorHeight == env.height)
+        ? _compositorBaseImage
+        : (active != null &&
+                active.width == env.width &&
+                active.height == env.height
+            ? active
+            : null);
+    if (base == null) {
       _requestKeyframeResync();
       return null;
     }
@@ -471,11 +481,19 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
               debugPrint('[ZeroGC-Pipeline] onFrameDecoded error: $e');
             }
 
-            // Update persistent GPU compositor base before handing image to vsync latch
-            _compositorBaseImage?.dispose();
-            _compositorBaseImage = decodedImage.clone();
-            _compositorWidth = decodedImage.width;
-            _compositorHeight = decodedImage.height;
+            // Lazily clone persistent GPU compositor base only once dirty-rect
+            // frames have actually been observed (zero extra GPU clone on full stills).
+            if (_hasSeenDirtyRects) {
+              _compositorBaseImage?.dispose();
+              _compositorBaseImage = decodedImage.clone();
+              _compositorWidth = decodedImage.width;
+              _compositorHeight = decodedImage.height;
+            } else {
+              _compositorBaseImage?.dispose();
+              _compositorBaseImage = null;
+              _compositorWidth = decodedImage.width;
+              _compositorHeight = decodedImage.height;
+            }
 
             _scheduleVsyncPresentation(decodedImage);
             decodedImage = null; // Ownership transferred to vsync latch
@@ -627,8 +645,14 @@ class HardwareH264Decoder {
 
   static int _nextDecoderId = 1;
 
+  @visibleForTesting
+  static bool? debugAssumeAndroid;
+
+  static bool get _isAndroid => debugAssumeAndroid ?? Platform.isAndroid;
+
   final int _decoderId = _nextDecoderId++;
   int? _textureId;
+  bool _fusedDecoderActive = false;
   int _width = 0;
   int _height = 0;
   String _mime = 'video/avc';
@@ -636,16 +660,25 @@ class HardwareH264Decoder {
 
   int get decoderId => _decoderId;
   int? get textureId => _textureId;
+  bool get isFusedActive => _fusedDecoderActive;
   int get width => _width;
   int get height => _height;
   String get mime => _mime;
+
+  /// Marks that the native fused decrypt+decode pipeline may have allocated a
+  /// `MediaCodec` + `HandlerThread` + `SurfaceProducer` under [decoderId], so
+  /// [setFrameRate] and [release] always invoke Kotlin cleanup.
+  void markFusedActive({bool active = true}) {
+    if (_disposed) return;
+    _fusedDecoderActive = active;
+  }
 
   /// Probes once whether Android hardware/platform H.264 decoding is available.
   static Future<bool> isSupported() {
     if (_supportedCache != null) {
       return Future<bool>.value(_supportedCache!);
     }
-    if (!Platform.isAndroid) {
+    if (!_isAndroid) {
       _supportedCache = false;
       return Future<bool>.value(false);
     }
@@ -657,7 +690,7 @@ class HardwareH264Decoder {
     if (_hevcSupportedCache != null) {
       return Future<bool>.value(_hevcSupportedCache!);
     }
-    if (!Platform.isAndroid) {
+    if (!_isAndroid) {
       _hevcSupportedCache = false;
       return Future<bool>.value(false);
     }
@@ -688,7 +721,7 @@ class HardwareH264Decoder {
     double fps = 60.0,
     String mime = 'video/avc',
   }) async {
-    if (_disposed || !Platform.isAndroid || width <= 0 || height <= 0) {
+    if (_disposed || !_isAndroid || width <= 0 || height <= 0) {
       return null;
     }
     if (_textureId != null &&
@@ -732,7 +765,7 @@ class HardwareH264Decoder {
     int? height,
     String mime = 'video/avc',
   }) async {
-    if (_disposed || !Platform.isAndroid || bytes.isEmpty) {
+    if (_disposed || !_isAndroid || bytes.isEmpty) {
       return const H264FeedResult(ok: false, rendered: false);
     }
     try {
@@ -764,7 +797,9 @@ class HardwareH264Decoder {
   }
 
   Future<void> setFrameRate(double fps) async {
-    if (_disposed || _textureId == null || !Platform.isAndroid) return;
+    if (_disposed || (_textureId == null && !_fusedDecoderActive) || !_isAndroid) {
+      return;
+    }
     try {
       await _channel.invokeMethod<bool>(
         'setFrameRate',
@@ -774,11 +809,12 @@ class HardwareH264Decoder {
   }
 
   Future<void> release() async {
-    final bool hadTexture = _textureId != null;
+    final bool hadActiveNative = _textureId != null || _fusedDecoderActive;
     _textureId = null;
+    _fusedDecoderActive = false;
     _width = 0;
     _height = 0;
-    if (!hadTexture || !Platform.isAndroid) return;
+    if (!hadActiveNative || !_isAndroid) return;
     try {
       await _channel.invokeMethod<bool>(
         'releaseDecoder',

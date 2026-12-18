@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../theme/fluid_theme.dart';
 import '../widgets/liquid_glass_surface.dart';
+import 'stream_settings_popover.dart';
 
 /// Compact bottom Liquid Glass Thumb Pill with expandable Controls Sheet
 /// for controlling the active remote desktop stream without HUD clutter.
@@ -33,6 +34,10 @@ class ViewportControllerDock extends StatelessWidget {
   final VoidCallback onShowClipboard;
   final VoidCallback onShowAudio;
   final VoidCallback onOpenDiagnostics;
+  final bool isZoomed;
+  final double zoomScale;
+  final VoidCallback? onResetZoom;
+  final UiHandedness handedness;
 
   const ViewportControllerDock({
     super.key,
@@ -63,6 +68,10 @@ class ViewportControllerDock extends StatelessWidget {
     required this.onShowClipboard,
     required this.onShowAudio,
     required this.onOpenDiagnostics,
+    this.isZoomed = false,
+    this.zoomScale = 1.0,
+    this.onResetZoom,
+    this.handedness = UiHandedness.right,
   });
 
   String get _activeModeLabel {
@@ -101,6 +110,7 @@ class ViewportControllerDock extends StatelessWidget {
             child: LiquidGlassSurface(
               key: const ValueKey('viewport-controls-popover-sheet'),
               borderRadius: 26,
+              enableBlur: false,
               isSelected: true,
               padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
               child: SingleChildScrollView(
@@ -207,6 +217,55 @@ class ViewportControllerDock extends StatelessWidget {
                     ),
                     const SizedBox(height: 12),
                     Text(
+                      'STREAM & DISPLAYS',
+                      style: TextStyle(
+                        color: palette.textSecondary,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.7,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        _buildDockButton(
+                          sheetCtx,
+                          'Q:$qualityShortLabel',
+                          onCycleQualityPreset,
+                          icon: Icons.hd_rounded,
+                        ),
+                        _buildDockButton(
+                          sheetCtx,
+                          'FPS:$targetFps',
+                          onCycleTargetFps,
+                          icon: Icons.speed_rounded,
+                        ),
+                        _buildDockButton(
+                          sheetCtx,
+                          monitorsCount > 1 ? 'MON $activeMonitorIdx/$monitorsCount' : 'MON',
+                          () {
+                            Navigator.of(sheetCtx).pop();
+                            onShowMonitorSwitcher();
+                          },
+                          icon: Icons.desktop_windows_rounded,
+                          isAccent: monitorsCount > 1,
+                        ),
+                        _buildDockButton(
+                          sheetCtx,
+                          switch (videoFit) {
+                            BoxFit.cover => 'COVER',
+                            BoxFit.none => '1:1',
+                            _ => 'CONTAIN',
+                          },
+                          onToggleFitMode,
+                          icon: Icons.fit_screen_rounded,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
                       'OPTICS & TOOLS',
                       style: TextStyle(
                         color: palette.textSecondary,
@@ -237,6 +296,15 @@ class ViewportControllerDock extends StatelessWidget {
                             onShowAudio();
                           },
                           icon: Icons.volume_up_rounded,
+                        ),
+                        _buildDockButton(
+                          sheetCtx,
+                          'GESTURES',
+                          () {
+                            Navigator.of(sheetCtx).pop();
+                            StreamSettingsPopover.showGestureGuide(context);
+                          },
+                          icon: Icons.gesture_rounded,
                         ),
                         _buildDockButton(
                           sheetCtx,
@@ -301,39 +369,72 @@ class ViewportControllerDock extends StatelessWidget {
               isWarning: isDragMode,
             ),
             const SizedBox(width: 4),
-            _buildDockButton(
-              context,
-              'L-CLICK',
-              onLeftClick,
-              isAccent: isTrackpadMode,
-            ),
+            if (isTrackpadMode) ...[
+              _buildDockButton(
+                context,
+                'L-CLICK',
+                onLeftClick,
+                isAccent: true,
+              ),
+              const SizedBox(width: 4),
+              _buildDockButton(
+                context,
+                'R-CLICK',
+                onRightClick,
+                key: const ValueKey('viewport-rclick-btn'),
+              ),
+            ] else ...[
+              _buildDockButton(
+                context,
+                monitorsCount > 1 ? 'MON $activeMonitorIdx' : 'MON',
+                onShowMonitorSwitcher,
+                key: const ValueKey('viewport-dock-mon-btn'),
+                icon: Icons.desktop_windows_rounded,
+                isAccent: monitorsCount > 1,
+              ),
+              const SizedBox(width: 4),
+              _buildDockButton(
+                context,
+                'WIN',
+                onWinKey,
+                key: const ValueKey('viewport-dock-win-btn'),
+              ),
+              const SizedBox(width: 4),
+              _buildDockButton(
+                context,
+                'ALT+TAB',
+                onAltTab,
+                key: const ValueKey('viewport-dock-alttab-btn'),
+              ),
+              const SizedBox(width: 4),
+              _buildDockButton(
+                context,
+                'CLIP',
+                onShowClipboard,
+                key: const ValueKey('viewport-dock-clip-btn'),
+                icon: Icons.content_paste_rounded,
+              ),
+            ],
             const SizedBox(width: 4),
             _buildDockButton(
               context,
-              'R-CLICK',
-              onRightClick,
-              key: const ValueKey('viewport-rclick-btn'),
-            ),
-            const SizedBox(width: 4),
-            _buildDockButton(
-              context,
-              'KEY',
+              'KB',
               onToggleKeyboardBar,
               key: const ValueKey('viewport-key-btn'),
               icon: Icons.keyboard_rounded,
               isAccent: showKeyboardBar,
             ),
-            const SizedBox(width: 4),
-            _buildDockButton(
-              context,
-              videoFit == BoxFit.contain ? 'FIT' : 'FILL',
-              onToggleFitMode,
-              key: const ValueKey('viewport-fit-btn'),
-              icon: videoFit == BoxFit.contain
-                  ? Icons.fit_screen_rounded
-                  : Icons.crop_free_rounded,
-              isAccent: videoFit == BoxFit.cover,
-            ),
+            if (isZoomed && onResetZoom != null) ...[
+              const SizedBox(width: 4),
+              _buildDockButton(
+                context,
+                '${zoomScale.toStringAsFixed(1)}x',
+                onResetZoom!,
+                key: const ValueKey('viewport-dock-zoom-reset-btn'),
+                icon: Icons.zoom_out_map_rounded,
+                isAccent: true,
+              ),
+            ],
             _buildDockDivider(palette),
             _buildDockButton(
               context,
