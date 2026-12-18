@@ -22,6 +22,7 @@ const String kMutualHostChalPrefix = 'CST_HOST_CHAL_M:';
 const int kCryptoKeySize = 32;
 const int kCryptoNonceSize = 12;
 const int kCryptoTagSize = 16;
+const int kAeadOverhead = kCryptoNonceSize + kCryptoTagSize;
 const int kCryptoSaltSize = 16;
 
 enum CryptoRole { host, client }
@@ -330,9 +331,17 @@ class CryptoVaultSession {
     if (_closed || !_isEstablished || _kSend == null) {
       throw StateError('CryptoVaultSession is not established or closed');
     }
+    if (plaintext.length + kAeadOverhead > kMaxPayloadSize) {
+      throw RangeError.range(
+        plaintext.length,
+        0,
+        kMaxPayloadSize - kAeadOverhead,
+        'plaintext.length',
+        'Plaintext + AEAD overhead ($kAeadOverhead B) exceeds kMaxPayloadSize ($kMaxPayloadSize B)',
+      );
+    }
     final int seq = _nextTxSeq(forcedSeq);
-    final Uint8List out =
-        Uint8List(kCryptoNonceSize + plaintext.length + kCryptoTagSize);
+    final Uint8List out = Uint8List(plaintext.length + kAeadOverhead);
     _writeNonce(out, 0, epoch, seq);
     final Uint8List nonceView = Uint8List.sublistView(out, 0, kCryptoNonceSize);
     _aead.encryptInto(_kSend!, nonceView, plaintext, out, kCryptoNonceSize, aad: aad);
@@ -366,9 +375,18 @@ class CryptoVaultSession {
     if (_closed || !_isEstablished || _kSend == null) {
       throw StateError('CryptoVaultSession is not established or closed');
     }
+    if (plaintext.length + kAeadOverhead > kMaxPayloadSize) {
+      throw RangeError.range(
+        plaintext.length,
+        0,
+        kMaxPayloadSize - kAeadOverhead,
+        'plaintext.length',
+        'Plaintext + AEAD overhead ($kAeadOverhead B) exceeds kMaxPayloadSize ($kMaxPayloadSize B)',
+      );
+    }
     final int seq = _nextTxSeq(forcedVaultSeq);
     final int outHdrSeq = headerSeq > 0 ? headerSeq : seq;
-    final int wireLen = kCryptoNonceSize + plaintext.length + kCryptoTagSize;
+    final int wireLen = plaintext.length + kAeadOverhead;
     final Uint8List out = Uint8List(kHeaderSize + wireLen);
     _writeWireHeaderAndNonce(
       out,
@@ -407,10 +425,19 @@ class CryptoVaultSession {
     if (_closed || !_isEstablished || _kSend == null) {
       throw StateError('CryptoVaultSession is not established or closed');
     }
+    final int totalPtLen = prefix.length + payload.length;
+    if (totalPtLen + kAeadOverhead > kMaxPayloadSize) {
+      throw RangeError.range(
+        totalPtLen,
+        0,
+        kMaxPayloadSize - kAeadOverhead,
+        'totalPtLen',
+        'Combined plaintext + AEAD overhead ($kAeadOverhead B) exceeds kMaxPayloadSize ($kMaxPayloadSize B)',
+      );
+    }
     final int seq = _nextTxSeq(forcedVaultSeq);
     final int outHdrSeq = headerSeq > 0 ? headerSeq : seq;
-    final int totalPtLen = prefix.length + payload.length;
-    final int wireLen = kCryptoNonceSize + totalPtLen + kCryptoTagSize;
+    final int wireLen = totalPtLen + kAeadOverhead;
     final Uint8List out = Uint8List(kHeaderSize + wireLen);
     _writeWireHeaderAndNonce(
       out,
@@ -499,10 +526,21 @@ class CryptoVaultSession {
   }
 
   /// Decrypts a full 12-byte-prefixed binary wire frame requiring AEAD flag `0x02`.
-  ({Uint8List plaintext, int opcode, int flags, int seq})? decryptWirePacket(
+  ///
+  /// Exposes both the outer 12-byte header sequence ([headerSeq]) and the
+  /// authenticated AEAD nonce sequence ([nonceSeq], also aliased as [seq]) so
+  /// `OP_FRAME_ACK` / echo paths never drift from nonce sequence counters.
+  ({
+    Uint8List plaintext,
+    int opcode,
+    int flags,
+    int seq,
+    int headerSeq,
+    int nonceSeq,
+  })? decryptWirePacket(
     Uint8List rawWireFrame,
   ) {
-    if (rawWireFrame.length < kHeaderSize + kCryptoNonceSize + kCryptoTagSize) {
+    if (rawWireFrame.length < kHeaderSize + kAeadOverhead) {
       return null;
     }
     if (rawWireFrame[0] != kMagicByte0 || rawWireFrame[1] != kMagicByte1) {
@@ -511,9 +549,12 @@ class CryptoVaultSession {
     final int flags = rawWireFrame[3];
     if ((flags & ProtocolFlags.encrypted) == 0) return null;
 
-    final int wireLen =
-        ByteData.sublistView(rawWireFrame).getUint32(8, Endian.big);
-    if (rawWireFrame.length != kHeaderSize + wireLen) return null;
+    final ByteData hdr = ByteData.sublistView(rawWireFrame);
+    final int headerSeq = hdr.getUint32(4, Endian.big);
+    final int wireLen = hdr.getUint32(8, Endian.big);
+    if (wireLen > kMaxPayloadSize || rawWireFrame.length != kHeaderSize + wireLen) {
+      return null;
+    }
 
     final Uint8List aad = Uint8List.sublistView(rawWireFrame, 0, kHeaderSize);
     final Uint8List payload = Uint8List.sublistView(rawWireFrame, kHeaderSize);
@@ -525,6 +566,8 @@ class CryptoVaultSession {
       opcode: rawWireFrame[2],
       flags: flags,
       seq: dec.seq,
+      headerSeq: headerSeq,
+      nonceSeq: dec.seq,
     );
   }
 

@@ -1,5 +1,6 @@
 #include "ainet_native.h"
 #include "com_raii.hpp"
+#include "pipeline_helpers.hpp"
 
 #include <initguid.h>
 #include <knownfolders.h>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -63,10 +65,8 @@ void virtualDesktopCoords(int32_t x, int32_t y, int32_t isNormalized, LONG& outN
   if (vw <= 0) vw = std::max(1, ::GetSystemMetrics(SM_CXSCREEN));
   if (vh <= 0) vh = std::max(1, ::GetSystemMetrics(SM_CYSCREEN));
 
-  const int64_t nx = (static_cast<int64_t>(x - vx) * 65536LL + vw - 1) / std::max(1, vw);
-  const int64_t ny = (static_cast<int64_t>(y - vy) * 65536LL + vh - 1) / std::max(1, vh);
-  outNx = static_cast<LONG>(std::clamp<int64_t>(nx, 0, 65535));
-  outNy = static_cast<LONG>(std::clamp<int64_t>(ny, 0, 65535));
+  ainet::detail::computeVirtualDesktopCoords(
+      x, y, vx, vy, vw, vh, isNormalized, outNx, outNy);
 }
 
 void mouseButtonFlags(int32_t button, DWORD& downFlag, DWORD& upFlag, DWORD& mouseData) {
@@ -173,6 +173,12 @@ int32_t readClipboardTextInternal(char* outUtf8, int32_t capacity, int32_t* outL
   return AINET_OK;
 }
 
+struct WorkerStartupSync {
+  HandleGuard ready_ev;
+  std::atomic<bool> ok{false};
+  std::atomic<bool> aborted{false};
+};
+
 struct ClipboardWatcherState {
   std::mutex mu;
   std::thread worker;
@@ -180,6 +186,7 @@ struct ClipboardWatcherState {
   AinetClipboardCallback callback = nullptr;
   void* user_data = nullptr;
   bool running = false;
+  uint64_t generation = 0;
   std::vector<char> scratch;
 } g_clipWatch;
 
@@ -234,6 +241,7 @@ struct TrayState {
   HICON hicon = nullptr;
   bool owns_icon = false;
   bool running = false;
+  uint64_t generation = 0;
   std::wstring tooltip = L"AI NetController";
   std::wstring icon_path;
   int32_t is_paused = 0;
@@ -755,25 +763,32 @@ AINET_API int32_t AINET_CALL ainet_clipboard_watch_start(
   if (!callback) return AINET_ERR_INVALID_ARG;
   ainet_clipboard_watch_stop();
 
+  auto sync = std::make_shared<WorkerStartupSync>();
+  sync->ready_ev.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (!sync->ready_ev) {
+    return AINET_ERR_OS_FAILED;
+  }
+
+  uint64_t myGen = 0;
   {
     std::lock_guard<std::mutex> lk(g_clipWatch.mu);
+    myGen = ++g_clipWatch.generation;
     g_clipWatch.callback = callback;
     g_clipWatch.user_data = user_data;
     g_clipWatch.running = true;
   }
 
-  HANDLE readyEv = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  if (!readyEv) {
-    std::lock_guard<std::mutex> lk(g_clipWatch.mu);
-    g_clipWatch.callback = nullptr;
-    g_clipWatch.user_data = nullptr;
-    g_clipWatch.running = false;
-    return AINET_ERR_OS_FAILED;
-  }
-  HandleGuard readyGuard(readyEv);
-  std::atomic<bool> ok{false};
+  std::thread worker([sync, myGen]() {
+    if (sync->aborted.load(std::memory_order_acquire)) {
+      ::SetEvent(sync->ready_ev.Get());
+      std::lock_guard<std::mutex> lk2(g_clipWatch.mu);
+      if (g_clipWatch.generation == myGen) {
+        g_clipWatch.hwnd = nullptr;
+        g_clipWatch.running = false;
+      }
+      return;
+    }
 
-  std::thread worker([readyEv, &ok]() {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = clipWatchWndProc;
@@ -784,25 +799,38 @@ AINET_API int32_t AINET_CALL ainet_clipboard_watch_start(
     HWND hwnd = ::CreateWindowExW(
         0, wc.lpszClassName, L"", 0, 0, 0, 0, 0,
         HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
-    if (hwnd && ::AddClipboardFormatListener(hwnd)) {
+    if (hwnd && !sync->aborted.load(std::memory_order_acquire) &&
+        ::AddClipboardFormatListener(hwnd)) {
+      bool stillCurrent = false;
       {
         std::lock_guard<std::mutex> lk2(g_clipWatch.mu);
-        g_clipWatch.hwnd = hwnd;
+        if (g_clipWatch.generation == myGen && !sync->aborted.load(std::memory_order_acquire)) {
+          g_clipWatch.hwnd = hwnd;
+          stillCurrent = true;
+        }
       }
-      ok.store(true, std::memory_order_release);
-      ::SetEvent(readyEv);
-      MSG msg{};
-      while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        ::TranslateMessage(&msg);
-        ::DispatchMessageW(&msg);
+      if (stillCurrent) {
+        sync->ok.store(true, std::memory_order_release);
+        ::SetEvent(sync->ready_ev.Get());
+        MSG msg{};
+        while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+          ::TranslateMessage(&msg);
+          ::DispatchMessageW(&msg);
+        }
+      } else {
+        ::RemoveClipboardFormatListener(hwnd);
+        ::DestroyWindow(hwnd);
+        ::SetEvent(sync->ready_ev.Get());
       }
     } else {
       if (hwnd) ::DestroyWindow(hwnd);
-      ::SetEvent(readyEv);
+      ::SetEvent(sync->ready_ev.Get());
     }
     std::lock_guard<std::mutex> lk2(g_clipWatch.mu);
-    g_clipWatch.hwnd = nullptr;
-    g_clipWatch.running = false;
+    if (g_clipWatch.generation == myGen) {
+      g_clipWatch.hwnd = nullptr;
+      g_clipWatch.running = false;
+    }
   });
 
   {
@@ -810,9 +838,33 @@ AINET_API int32_t AINET_CALL ainet_clipboard_watch_start(
     g_clipWatch.worker = std::move(worker);
   }
 
-  ::WaitForSingleObject(readyEv, 3000);
-  if (!ok.load(std::memory_order_acquire)) {
-    ainet_clipboard_watch_stop();
+  const DWORD waitRes = ::WaitForSingleObject(sync->ready_ev.Get(), 3000);
+  if (waitRes != WAIT_OBJECT_0 || !sync->ok.load(std::memory_order_acquire)) {
+    sync->aborted.store(true, std::memory_order_release);
+    HWND hwnd = nullptr;
+    std::thread prior;
+    {
+      std::lock_guard<std::mutex> lk(g_clipWatch.mu);
+      if (g_clipWatch.generation == myGen) {
+        ++g_clipWatch.generation;
+        hwnd = g_clipWatch.hwnd;
+        g_clipWatch.hwnd = nullptr;
+        g_clipWatch.callback = nullptr;
+        g_clipWatch.user_data = nullptr;
+        g_clipWatch.running = false;
+        prior = std::move(g_clipWatch.worker);
+      }
+    }
+    if (hwnd) {
+      ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    if (prior.joinable()) {
+      if (waitRes == WAIT_TIMEOUT) {
+        prior.detach();
+      } else {
+        prior.join();
+      }
+    }
     return AINET_ERR_INIT_FAILED;
   }
   return AINET_OK;
@@ -823,9 +875,12 @@ AINET_API void AINET_CALL ainet_clipboard_watch_stop(void) {
   std::thread prior;
   {
     std::lock_guard<std::mutex> lk(g_clipWatch.mu);
+    ++g_clipWatch.generation;
     hwnd = g_clipWatch.hwnd;
+    g_clipWatch.hwnd = nullptr;
     g_clipWatch.callback = nullptr;
     g_clipWatch.user_data = nullptr;
+    g_clipWatch.running = false;
     prior = std::move(g_clipWatch.worker);
   }
   if (hwnd) {
@@ -1208,8 +1263,16 @@ AINET_API int32_t AINET_CALL ainet_tray_start(const AinetTrayConfig* config) {
   if (!config) return AINET_ERR_INVALID_ARG;
   ainet_tray_stop();
 
+  auto sync = std::make_shared<WorkerStartupSync>();
+  sync->ready_ev.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (!sync->ready_ev) {
+    return AINET_ERR_OS_FAILED;
+  }
+
+  uint64_t myGen = 0;
   {
     std::lock_guard<std::mutex> lk(g_tray.mu);
+    myGen = ++g_tray.generation;
     g_tray.tooltip = config->tooltip_utf8 ? utf8ToWide(config->tooltip_utf8) : L"AI NetController";
     g_tray.icon_path = config->icon_path_utf8 ? utf8ToWide(config->icon_path_utf8) : std::wstring{};
     g_tray.is_paused = config->is_paused;
@@ -1219,11 +1282,17 @@ AINET_API int32_t AINET_CALL ainet_tray_start(const AinetTrayConfig* config) {
     g_tray.running = true;
   }
 
-  HANDLE readyEv = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  HandleGuard readyGuard(readyEv);
-  std::atomic<bool> ok{false};
+  std::thread worker([sync, myGen]() {
+    if (sync->aborted.load(std::memory_order_acquire)) {
+      ::SetEvent(sync->ready_ev.Get());
+      std::lock_guard<std::mutex> lk(g_tray.mu);
+      if (g_tray.generation == myGen) {
+        g_tray.hwnd = nullptr;
+        g_tray.running = false;
+      }
+      return;
+    }
 
-  g_tray.worker = std::thread([readyEv, &ok]() {
     ThreadComScope com(COINIT_APARTMENTTHREADED);
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1235,44 +1304,85 @@ AINET_API int32_t AINET_CALL ainet_tray_start(const AinetTrayConfig* config) {
     HWND hwnd = ::CreateWindowExW(
         0, wc.lpszClassName, L"AI NetController Tray", 0, 0, 0, 0, 0,
         nullptr, nullptr, wc.hInstance, nullptr);
-    if (hwnd) {
+    if (hwnd && !sync->aborted.load(std::memory_order_acquire)) {
+      bool stillCurrent = false;
       {
         std::lock_guard<std::mutex> lk(g_tray.mu);
-        g_tray.hwnd = hwnd;
-        HICON loaded = nullptr;
-        if (!g_tray.icon_path.empty()) {
-          loaded = static_cast<HICON>(::LoadImageW(
-              nullptr, g_tray.icon_path.c_str(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE));
+        if (g_tray.generation == myGen && !sync->aborted.load(std::memory_order_acquire)) {
+          g_tray.hwnd = hwnd;
+          HICON loaded = nullptr;
+          if (!g_tray.icon_path.empty()) {
+            loaded = static_cast<HICON>(::LoadImageW(
+                nullptr, g_tray.icon_path.c_str(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE));
+          }
+          g_tray.hicon = loaded ? loaded : createCyberOrbIcon();
+          g_tray.owns_icon = (g_tray.hicon != nullptr);
+          stillCurrent = true;
         }
-        g_tray.hicon = loaded ? loaded : createCyberOrbIcon();
-        g_tray.owns_icon = (g_tray.hicon != nullptr);
       }
-      applyTrayNotifyUpdate(hwnd, true);
-      ok.store(true, std::memory_order_release);
-      ::SetEvent(readyEv);
+      if (stillCurrent) {
+        applyTrayNotifyUpdate(hwnd, true);
+        sync->ok.store(true, std::memory_order_release);
+        ::SetEvent(sync->ready_ev.Get());
 
-      MSG msg{};
-      while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        ::TranslateMessage(&msg);
-        ::DispatchMessageW(&msg);
+        MSG msg{};
+        while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+          ::TranslateMessage(&msg);
+          ::DispatchMessageW(&msg);
+        }
+      } else {
+        ::DestroyWindow(hwnd);
+        ::SetEvent(sync->ready_ev.Get());
       }
     } else {
-      ::SetEvent(readyEv);
+      if (hwnd) ::DestroyWindow(hwnd);
+      ::SetEvent(sync->ready_ev.Get());
     }
 
     std::lock_guard<std::mutex> lk(g_tray.mu);
-    if (g_tray.owns_icon && g_tray.hicon) {
-      ::DestroyIcon(g_tray.hicon);
+    if (g_tray.generation == myGen) {
+      if (g_tray.owns_icon && g_tray.hicon) {
+        ::DestroyIcon(g_tray.hicon);
+      }
+      g_tray.hicon = nullptr;
+      g_tray.owns_icon = false;
+      g_tray.hwnd = nullptr;
+      g_tray.running = false;
     }
-    g_tray.hicon = nullptr;
-    g_tray.owns_icon = false;
-    g_tray.hwnd = nullptr;
-    g_tray.running = false;
   });
 
-  ::WaitForSingleObject(readyEv, 3000);
-  if (!ok.load(std::memory_order_acquire)) {
-    ainet_tray_stop();
+  {
+    std::lock_guard<std::mutex> lk(g_tray.mu);
+    g_tray.worker = std::move(worker);
+  }
+
+  const DWORD waitRes = ::WaitForSingleObject(sync->ready_ev.Get(), 3000);
+  if (waitRes != WAIT_OBJECT_0 || !sync->ok.load(std::memory_order_acquire)) {
+    sync->aborted.store(true, std::memory_order_release);
+    HWND hwnd = nullptr;
+    std::thread prior;
+    {
+      std::lock_guard<std::mutex> lk(g_tray.mu);
+      if (g_tray.generation == myGen) {
+        ++g_tray.generation;
+        hwnd = g_tray.hwnd;
+        g_tray.hwnd = nullptr;
+        g_tray.callback = nullptr;
+        g_tray.user_data = nullptr;
+        g_tray.running = false;
+        prior = std::move(g_tray.worker);
+      }
+    }
+    if (hwnd) {
+      ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    if (prior.joinable()) {
+      if (waitRes == WAIT_TIMEOUT) {
+        prior.detach();
+      } else {
+        prior.join();
+      }
+    }
     return AINET_ERR_INIT_FAILED;
   }
   return AINET_OK;
@@ -1302,9 +1412,12 @@ AINET_API void AINET_CALL ainet_tray_stop(void) {
   std::thread prior;
   {
     std::lock_guard<std::mutex> lk(g_tray.mu);
+    ++g_tray.generation;
     hwnd = g_tray.hwnd;
+    g_tray.hwnd = nullptr;
     g_tray.callback = nullptr;
     g_tray.user_data = nullptr;
+    g_tray.running = false;
     prior = std::move(g_tray.worker);
   }
   if (hwnd) {

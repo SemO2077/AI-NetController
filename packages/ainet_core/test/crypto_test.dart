@@ -242,10 +242,18 @@ void main() {
         extraFlags: 0x04,
         headerSeq: 77,
       );
-      final ({Uint8List plaintext, int opcode, int flags, int seq})? decParts =
-          client.decryptWirePacket(wireParts);
+      final ({
+        Uint8List plaintext,
+        int opcode,
+        int flags,
+        int seq,
+        int headerSeq,
+        int nonceSeq,
+      })? decParts = client.decryptWirePacket(wireParts);
       expect(decParts, isNotNull);
       expect(decParts!.opcode, equals(0x01));
+      expect(decParts.headerSeq, equals(77));
+      expect(decParts.nonceSeq, equals(decParts.seq));
       expect(decParts.plaintext, equals(<int>[...prefix18, ...body200]));
 
       host.close();

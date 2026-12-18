@@ -83,6 +83,7 @@ add_executable(ainet_native_tests
 
 target_include_directories(ainet_native_tests PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
 target_compile_definitions(ainet_native_tests PRIVATE
