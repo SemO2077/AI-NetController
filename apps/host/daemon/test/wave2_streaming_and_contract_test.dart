@@ -211,7 +211,7 @@ class _FakeReleaseCatalog extends ReleaseCatalogService {
     lastForceRemote = forceRemote;
     return <String, dynamic>{
       'success': true,
-      'latestTag': 'v0.141.0',
+      'latestTag': 'v0.999.0',
       'source': 'github',
       'fromCache': false,
       'releaseNotes': 'Streaming pipeline overhaul',
@@ -220,10 +220,10 @@ class _FakeReleaseCatalog extends ReleaseCatalogService {
         'ed25519Reason': 'Ed25519 OK',
       },
       'manifest': <String, dynamic>{
-        'tag': 'v0.141.0',
+        'tag': 'v0.999.0',
         'artifacts': <Map<String, dynamic>>[
           <String, dynamic>{
-            'name': 'AI_NetController_HostAgent_v0.141.0_win64_portable.zip',
+            'name': 'AI_NetController_HostAgent_v0.999.0_win64_portable.zip',
             'sha256': 'deadbeef' * 8,
           },
         ],
@@ -630,7 +630,7 @@ void main() {
         expect(upd['releaseNotes'], equals('Streaming pipeline overhaul'));
         expect(upd['ed25519Status'], equals('verified'));
         expect(upd['agentVersion'], startsWith('v'));
-        expect(upd['latestVersion'], equals('v0.141.0'));
+        expect(upd['latestVersion'], equals('v0.999.0'));
         expect(upd['updateAvailable'], isTrue);
 
         // 4. Windows launcher batch mentions ainet_native.dll & ainet_host_ui.exe

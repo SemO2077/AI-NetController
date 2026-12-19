@@ -13,7 +13,7 @@ import 'package:path/path.dart' as p;
 
 import '../native/native_api.dart';
 
-const String kDefaultAppVersion = '0.140.0';
+const String kDefaultAppVersion = '0.145.0';
 const String kAppVersionLabel = 'Unified Native Daemon';
 const String kDpapiPrefix = 'dpapi_v1:';
 

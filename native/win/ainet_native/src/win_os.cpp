@@ -1479,7 +1479,7 @@ AINET_API int32_t AINET_CALL ainet_register_install(const AinetInstallRegOptions
   const std::wstring verW =
       (options->app_version_utf8 && options->app_version_utf8[0] != '\0')
           ? utf8ToWide(options->app_version_utf8)
-          : L"0.140.0";
+          : L"0.145.0";
   const std::wstring icoW =
       (options->icon_path_utf8 && options->icon_path_utf8[0] != '\0')
           ? fs::absolute(utf8ToWide(options->icon_path_utf8)).wstring()

@@ -15,7 +15,7 @@ packages:
       path: "../ainet_core"
       relative: true
     source: path
-    version: "0.140.0"
+    version: "0.145.0"
   analyzer:
     dependency: transitive
     description:

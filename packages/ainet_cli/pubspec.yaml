@@ -1,6 +1,6 @@
 name: ainet_cli
 description: Typed Dart release/build/benchmark/test CLI (`ainet`) for AI NetController.
-version: 0.140.0
+version: 0.145.0
 publish_to: none
 
 environment:

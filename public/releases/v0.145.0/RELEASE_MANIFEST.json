@@ -1,0 +1,95 @@
+{
+  "androidCertSha256": "ad78c800075e87969285eee2505d5de5dd2c1c1bba05ede0cd20f36de98d0708",
+  "androidVersionCode": 145000,
+  "artifacts": [
+    {
+      "abi": "x86_64",
+      "downloadUrl": "/releases/v0.145.0/AI_NetController_HostAgent_v0.145.0_win64.exe",
+      "filename": "AI_NetController_HostAgent_v0.145.0_win64.exe",
+      "kind": "exe",
+      "mirrors": {
+        "github": "https://github.com/SemO2077/AI-NetController/releases/download/v0.145.0/AI_NetController_HostAgent_v0.145.0_win64.exe",
+        "gitlab": "https://gitlab.com/api/v4/projects/88645417/packages/generic/ainetcontroller/v0.145.0/AI_NetController_HostAgent_v0.145.0_win64.exe",
+        "local": "/releases/v0.145.0/AI_NetController_HostAgent_v0.145.0_win64.exe"
+      },
+      "platform": "Windows 10/11 x64 (Standalone Host Agent .EXE)",
+      "sha256": "c4420f215bedce43c5e6c43668f85f523dc771f257008332c3cc57bad3c48f8d",
+      "sizeBytes": 9669896,
+      "sizeFormatted": "9.22 MB"
+    },
+    {
+      "abi": "x86_64",
+      "downloadUrl": "/releases/v0.145.0/AI_NetController_Launcher_v0.145.0_win64.exe",
+      "filename": "AI_NetController_Launcher_v0.145.0_win64.exe",
+      "kind": "exe",
+      "mirrors": {
+        "github": "https://github.com/SemO2077/AI-NetController/releases/download/v0.145.0/AI_NetController_Launcher_v0.145.0_win64.exe",
+        "gitlab": "https://gitlab.com/api/v4/projects/88645417/packages/generic/ainetcontroller/v0.145.0/AI_NetController_Launcher_v0.145.0_win64.exe",
+        "local": "/releases/v0.145.0/AI_NetController_Launcher_v0.145.0_win64.exe"
+      },
+      "platform": "Windows 10/11 x64 (A/B Self-Updater Launcher Shim .EXE)",
+      "sha256": "23d04ef23322dc830c5d723a06dd0bf1d8c20c2183abae75b7f92ced9c177a34",
+      "sizeBytes": 292616,
+      "sizeFormatted": "285.8 KB"
+    },
+    {
+      "abi": "x86_64",
+      "downloadUrl": "/releases/v0.145.0/AI_NetController_HostAgent_v0.145.0_win64_portable.zip",
+      "filename": "AI_NetController_HostAgent_v0.145.0_win64_portable.zip",
+      "kind": "zip",
+      "mirrors": {
+        "github": "https://github.com/SemO2077/AI-NetController/releases/download/v0.145.0/AI_NetController_HostAgent_v0.145.0_win64_portable.zip",
+        "gitlab": "https://gitlab.com/api/v4/projects/88645417/packages/generic/ainetcontroller/v0.145.0/AI_NetController_HostAgent_v0.145.0_win64_portable.zip",
+        "local": "/releases/v0.145.0/AI_NetController_HostAgent_v0.145.0_win64_portable.zip"
+      },
+      "platform": "Windows x64 Portable Bundle (Host Daemon + Native GPU/Win32 DLL + A/B Launcher + Web SPA)",
+      "sha256": "6cdc611ce9ff483a0fef7d926075b96e2a2788a05c34b65bbec7b43d6f477533",
+      "sizeBytes": 17911963,
+      "sizeFormatted": "17.08 MB"
+    },
+    {
+      "abi": "arm64-v8a",
+      "downloadUrl": "/releases/v0.145.0/AI_NetController_v0.145.0_arm64-v8a.apk",
+      "filename": "AI_NetController_v0.145.0_arm64-v8a.apk",
+      "kind": "apk",
+      "mirrors": {
+        "github": "https://github.com/SemO2077/AI-NetController/releases/download/v0.145.0/AI_NetController_v0.145.0_arm64-v8a.apk",
+        "gitlab": "https://gitlab.com/api/v4/projects/88645417/packages/generic/ainetcontroller/v0.145.0/AI_NetController_v0.145.0_arm64-v8a.apk",
+        "local": "/releases/v0.145.0/AI_NetController_v0.145.0_arm64-v8a.apk"
+      },
+      "platform": "Android 7-16 arm64-v8a (Mobile Companion .APK)",
+      "sha256": "050eae506a4d79fa8f98812a4dfd0ccc054444d6a674fc2184dd983f3a6b01a0",
+      "sizeBytes": 21612839,
+      "sizeFormatted": "20.61 MB"
+    },
+    {
+      "abi": "universal",
+      "downloadUrl": "/releases/v0.145.0/AI_NetController_v0.145.0.apk",
+      "filename": "AI_NetController_v0.145.0.apk",
+      "kind": "apk",
+      "mirrors": {
+        "github": "https://github.com/SemO2077/AI-NetController/releases/download/v0.145.0/AI_NetController_v0.145.0.apk",
+        "gitlab": "https://gitlab.com/api/v4/projects/88645417/packages/generic/ainetcontroller/v0.145.0/AI_NetController_v0.145.0.apk",
+        "local": "/releases/v0.145.0/AI_NetController_v0.145.0.apk"
+      },
+      "platform": "Android Universal (Mobile Companion .APK)",
+      "sha256": "c0ffa14976dd099a5caf11d940d8647eecc5477edb49d403f4caab87b6428eac",
+      "sizeBytes": 60941490,
+      "sizeFormatted": "58.12 MB"
+    }
+  ],
+  "channel": "beta",
+  "minCompatibleAgent": "0.120.0",
+  "minCompatibleClient": "0.120.0",
+  "mirrors": {
+    "github": "https://github.com/SemO2077/AI-NetController/releases/download/v0.145.0",
+    "gitlab": "https://gitlab.com/api/v4/projects/88645417/packages/generic/ainetcontroller/v0.145.0",
+    "local": "/releases/v0.145.0"
+  },
+  "protocolVersion": 3,
+  "publishedAt": "2026-12-19T12:51:13.777918Z",
+  "releaseName": "AI NetController v0.145.0 (Beta 0.145.00)",
+  "schemaVersion": 2,
+  "tag": "v0.145.0",
+  "version": "0.145.0"
+}

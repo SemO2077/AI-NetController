@@ -63,7 +63,7 @@ class ReleaseCatalogService {
   ReleaseCatalogService({
     required this.selfUpdater,
     this.repoRootDir,
-    this.appVersion = '0.140.0',
+    this.appVersion = '0.145.0',
     this.channel = 'beta',
     this.githubReleasesApiUrl = kDefaultGithubReleasesApiUrl,
     this.gitlabReleasesApiUrl = kDefaultGitlabReleasesApiUrl,

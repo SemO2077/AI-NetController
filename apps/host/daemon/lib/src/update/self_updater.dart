@@ -23,7 +23,7 @@ const int kExitCodeApplyUpdate = 42;
 class SelfUpdater {
   SelfUpdater({
     required this.installDir,
-    this.appVersion = '0.140.0',
+    this.appVersion = '0.145.0',
     this.publicKeyB64 = kDefaultReleaseManifestEd25519PubkeyB64,
     Directory? releasesSearchDir,
     UpdateTransport? transport,

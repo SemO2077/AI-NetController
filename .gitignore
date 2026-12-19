@@ -71,3 +71,4 @@ public/releases/*/*.exe
 public/releases/*/*.zip
 public/releases/*/*.apk
 public/releases/*/*.msix
+public/releases/*/*.dll

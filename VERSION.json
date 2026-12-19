@@ -1,7 +1,7 @@
 {
-  "semver": "0.140.0",
-  "label": "0.140.00-beta",
-  "androidVersionCode": 140000,
+  "semver": "0.145.0",
+  "label": "0.145.00-beta",
+  "androidVersionCode": 145000,
   "protocolVersion": 3,
   "minCompatibleClient": "0.120.0",
   "minCompatibleAgent": "0.120.0",

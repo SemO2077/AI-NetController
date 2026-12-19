@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v0.145.0] (Beta 0.145.00) - 2026-12-19
+
+### Streaming Hotfix, Performance Overhaul & Neon Cyber-Glass Refresh (`native/win/`, `packages/ainet_core/`, `apps/host/`, `apps/mobile/`, `apps/web/`)
+- **Native Windows Capture & Encode (`native/win/ainet_native/`, `native/win/launcher_shim/`)**:
+  - Fixed WIC 32bppBGRA → 24bppBGR JPEG vertical striping bug with reusable packed 24bpp conversion + `IWICFormatConverter` fallback (reducing dirty JPEG size by 4.1× with natural colors) and added WIC decode non-striping regression checks.
+  - Decoupled DXGI vs MFT initialization, added rollback on `reconfigure()`, resolved async MFT deadlocks (`kMaxAsyncInFlight = 4`, stream-change/buffer-too-small handling, watchdog), preserved static-desktop `last_desktop_tex` keyframes/full JPEGs, and hardened Annex-B parameter-set gating, HDR conversion, cursor clipping, multi-tile dirty rects, and portable sibling launch fallback.
+- **Core Protocol, Host Daemon & Packaging (`packages/ainet_core/`, `apps/host/daemon/`, `packages/ainet_cli/`)**:
+  - Merged partial `OP_VIEWPORT_RESIZE` capabilities safely with `codecPreference`/`cursorEnabled` and enforced `kMaxPayloadSize` AEAD bounds.
+  - Moved capture lifecycle onto a dedicated MTA worker isolate, replaced blind encoder availability flags with lazy probing and automatic `HEVC → H.264 → Dirty-JPEG` step-down, fixed backpressure credit-window keyframe storms, and defaulted `streamEnabled = false` until a viewer subscribes.
+  - Fixed `captureSnapshotJpeg()` to coalesce concurrent calls and reuse the active `_captureSession`/cached full JPEG (eliminating `DuplicateOutput failed hr=0x80070057`), enforced a `320×180` even minimum floor for H.264/HEVC in `StreamAbrManager`, added sliding-window `recordFrameAck()` `renderFps` telemetry, staged `ainet_native.dll` + `ainet_host_ui.exe` in portable ZIP bundles, and expanded `sync-version` to 11 targets.
+- **Mobile Companion & Android Kotlin (`apps/mobile/`)**:
+  - Fixed fullscreen `0×0` `Stack` collapse in `ViewportStreamWidget` (`width/height: double.infinity`, `StackFit.expand`, outer `Positioned` around `_buildMidStreamBanner()`).
+  - Enforced fullscreen-over-inline live stream ownership with `TickerMode` hidden-pane guards, added `onGenerateRoute`/`onUnknownRoute` for `ainet://pair?...` deep links, eliminated false `"Re-syncing stalled stream..."` banners on cached-frame hydration, exempted first frames/keyframes from the jitter gate, dropped `'webp'` negotiation, and wired `onFirstFrameRendered` platform push.
+  - Updated `VideoCryptoBridge.kt` with cold-start 75 ms CSD/IDR waits, keyframe-aware FIFO queueing (depth 4), emulator `SurfaceTextureEntry` vs real-device `SurfaceProducer` compatibility, `mc.setOutputSurface()` resize rebind, and live `mediaBytes` Mbps reporting; refreshed Top HUD, non-blurred `StreamSettingsPopover`, pinnable Mini-Stats pill, handedness-aware dock, and gesture toasts.
+- **Web Console & Host Desktop Control Center (`apps/web/`, `apps/host/desktop_ui/`)**:
+  - Decomposed `ScreenViewerModal` into modular `stream/` components with Browser Fullscreen + Theater mode, zero `backdrop-blur-*` over live video, WebCodecs Frame #2 retention & manual retry, `OffscreenCanvas` reattach fixes, normalized `nx`/`ny` drag/wheel/right-click input, and direct keyboard capture.
+  - Added **Stream & Displays (`Ctrl+2`)** tab on Host Desktop Control Center with live encoder health, monitor selector, FPS/codec policy controls, cursor/privacy curtain toggles, Force Keyframe, real daemon schema wiring (`aead`, `remoteCheckError`, folded `pendingApprovals`), and Cyber-Glass performance optimizations.
+
+---
+
 ## [v0.140.0] (Beta 0.140.00) - 2026-12-18
 
 ### Backend Optimization, Stability & Security Overhaul (`packages/ainet_core/`, `native/win/`, `apps/host/daemon/`)

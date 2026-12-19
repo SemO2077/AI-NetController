@@ -1,6 +1,6 @@
-﻿name: ainet_host
+name: ainet_host
 description: AI NetController host daemon + control server in one Dart AOT executable (ainet_host.exe).
-version: 0.140.0
+version: 0.145.0
 publish_to: none
 
 environment:
