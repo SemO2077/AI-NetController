@@ -3,6 +3,8 @@
 
 #include <windows.h>
 #include <wincrypt.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include <chrono>
 #include <cstdint>
@@ -636,6 +638,60 @@ void testGpuPipeline(const NativeApi& api) {
         CHECK_EQ(jinfo.is_full_frame, 1);
         CHECK_EQ(jpegBuf[0], static_cast<uint8_t>(0xFF));
         CHECK_EQ(jpegBuf[1], static_cast<uint8_t>(0xD8));
+        // Regression check: decode JPEG back via WIC and confirm dimensions match AND
+        // colors are not shifted into 3-byte-vs-4-byte vertical alpha/yellow stripes.
+        {
+          HRESULT comHr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+          Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+          CHECK(SUCCEEDED(::CoCreateInstance(
+              CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+              IID_PPV_ARGS(wic.ReleaseAndGetAddressOf()))));
+          Microsoft::WRL::ComPtr<IWICStream> stream;
+          if (wic && SUCCEEDED(wic->CreateStream(stream.ReleaseAndGetAddressOf()))) {
+            CHECK(SUCCEEDED(stream->InitializeFromMemory(jpegBuf.data(), jinfo.jpeg_bytes_written)));
+            Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
+            if (SUCCEEDED(wic->CreateDecoderFromStream(
+                    stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad,
+                    dec.ReleaseAndGetAddressOf()))) {
+              Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> fr;
+              if (SUCCEEDED(dec->GetFrame(0, fr.ReleaseAndGetAddressOf()))) {
+                UINT dw = 0, dh = 0;
+                CHECK(SUCCEEDED(fr->GetSize(&dw, &dh)));
+                CHECK_EQ(dw, jinfo.frame_width);
+                CHECK_EQ(dh, jinfo.frame_height);
+                Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
+                if (dw > 8 && dh > 8 &&
+                    SUCCEEDED(wic->CreateFormatConverter(conv.ReleaseAndGetAddressOf())) &&
+                    SUCCEEDED(conv->Initialize(
+                        fr.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                        nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                  const UINT sampleW = std::min<UINT>(dw, 256);
+                  const UINT rowBytes = sampleW * 4;
+                  std::vector<uint8_t> row(rowBytes);
+                  const WICRect rc{0, static_cast<INT>(dh / 2), static_cast<INT>(sampleW), 1};
+                  if (SUCCEEDED(conv->CopyPixels(&rc, rowBytes, rowBytes, row.data()))) {
+                    // Measure strong horizontal pixel-to-pixel alternating yellow/black delta.
+                    int highContrastSteps = 0;
+                    for (UINT x = 1; x < sampleW; ++x) {
+                      const int dB = std::abs(static_cast<int>(row[x * 4 + 0]) - static_cast<int>(row[(x - 1) * 4 + 0]));
+                      const int dG = std::abs(static_cast<int>(row[x * 4 + 1]) - static_cast<int>(row[(x - 1) * 4 + 1]));
+                      const int dR = std::abs(static_cast<int>(row[x * 4 + 2]) - static_cast<int>(row[(x - 1) * 4 + 2]));
+                      if (dB + dG + dR > 260) {
+                        ++highContrastSteps;
+                      }
+                    }
+                    std::printf("  Dirty JPEG WIC decode OK: %ux%u (highContrastSteps=%d/%u)\n",
+                                dw, dh, highContrastSteps, sampleW);
+                    CHECK(highContrastSteps < static_cast<int>(sampleW / 3));
+                  }
+                }
+              }
+            }
+          }
+          if (SUCCEEDED(comHr)) {
+            ::CoUninitialize();
+          }
+        }
         std::printf("  Dirty JPEG BUFFER_TOO_SMALL cached retry OK: %u bytes (%ux%u, full=%d)\n",
                     jinfo.jpeg_bytes_written, jinfo.frame_width,
                     jinfo.frame_height, jinfo.is_full_frame);

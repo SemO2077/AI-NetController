@@ -96,6 +96,8 @@ target_compile_definitions(ainet_native_tests PRIVATE
 target_link_libraries(ainet_native_tests PRIVATE
   crypt32
   user32
+  ole32
+  windowscodecs
 )
 
 if(MSVC)

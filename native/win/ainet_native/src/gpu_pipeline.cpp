@@ -187,8 +187,14 @@ HRESULT encodeBgraToJpeg(
     uint8_t* outBuf,
     uint32_t outCap,
     uint32_t* outWritten,
-    std::vector<uint8_t>* outOverflowCache = nullptr) {
+    std::vector<uint8_t>* outOverflowCache = nullptr,
+    std::vector<uint8_t>* scratchBgrBuf = nullptr) {
   if (!wicFactory || !bgra || width == 0 || height == 0 || !outBuf || !outWritten) {
+    return E_INVALIDARG;
+  }
+  const uint64_t minRowBytes = static_cast<uint64_t>(width) * 4ULL;
+  const uint64_t totalSrcBytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(height);
+  if (stride < minRowBytes || totalSrcBytes > UINT32_MAX) {
     return E_INVALIDARG;
   }
   *outWritten = 0;
@@ -230,7 +236,44 @@ HRESULT encodeBgraToJpeg(
   hr = frame->SetPixelFormat(&pf);
   if (FAILED(hr)) return hr;
 
-  hr = frame->WritePixels(height, stride, stride * height, const_cast<BYTE*>(bgra));
+  if (IsEqualGUID(pf, GUID_WICPixelFormat32bppBGRA)) {
+    hr = frame->WritePixels(height, stride, static_cast<UINT>(totalSrcBytes), const_cast<BYTE*>(bgra));
+  } else if (IsEqualGUID(pf, GUID_WICPixelFormat24bppBGR)) {
+    // Windows WIC JPEG encoder negotiates 24bppBGR in-place while returning S_OK;
+    // passing 32bppBGRA directly shifts every pixel by +1 byte (alpha -> yellow stripes).
+    const uint64_t bgrStride64 = ((static_cast<uint64_t>(width) * 3ULL) + 3ULL) & ~3ULL;
+    const uint64_t bgrTotal64 = bgrStride64 * static_cast<uint64_t>(height);
+    if (bgrTotal64 > UINT32_MAX) {
+      return E_INVALIDARG;
+    }
+    const uint32_t bgrStride = static_cast<uint32_t>(bgrStride64);
+    std::vector<uint8_t> localBgr;
+    std::vector<uint8_t>& bgrBuf = scratchBgrBuf ? *scratchBgrBuf : localBgr;
+    bgrBuf.resize(static_cast<size_t>(bgrTotal64));
+    for (uint32_t y = 0; y < height; ++y) {
+      const uint8_t* srcRow = bgra + static_cast<size_t>(y) * stride;
+      uint8_t* dstRow = bgrBuf.data() + static_cast<size_t>(y) * bgrStride;
+      for (uint32_t x = 0; x < width; ++x) {
+        dstRow[x * 3 + 0] = srcRow[x * 4 + 0];
+        dstRow[x * 3 + 1] = srcRow[x * 4 + 1];
+        dstRow[x * 3 + 2] = srcRow[x * 4 + 2];
+      }
+    }
+    hr = frame->WritePixels(height, bgrStride, static_cast<UINT>(bgrTotal64), bgrBuf.data());
+  } else {
+    ComPtr<IWICBitmap> srcBmp;
+    hr = wicFactory->CreateBitmapFromMemory(
+        width, height, GUID_WICPixelFormat32bppBGRA, stride,
+        static_cast<UINT>(totalSrcBytes), const_cast<BYTE*>(bgra), srcBmp.ReleaseAndGetAddressOf());
+    if (FAILED(hr) || !srcBmp) return FAILED(hr) ? hr : E_FAIL;
+    ComPtr<IWICFormatConverter> conv;
+    hr = wicFactory->CreateFormatConverter(conv.ReleaseAndGetAddressOf());
+    if (FAILED(hr) || !conv) return FAILED(hr) ? hr : E_FAIL;
+    hr = conv->Initialize(
+        srcBmp.Get(), pf, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) return hr;
+    hr = frame->WriteSource(conv.Get(), nullptr);
+  }
   if (FAILED(hr)) return hr;
 
   hr = frame->Commit();
@@ -369,6 +412,7 @@ struct AinetCaptureSession {
   DXGI_FORMAT bgra_staging_fmt = DXGI_FORMAT_UNKNOWN;
   ComPtr<ID3D11Texture2D> nv12_staging;
   std::vector<uint8_t> temp_bgra_buf;
+  std::vector<uint8_t> temp_bgr24_buf;
   ComPtr<IWICImagingFactory> wic_factory;
 
   // Media Foundation Encoder
@@ -2915,7 +2959,8 @@ AINET_API int32_t AINET_CALL ainet_capture_dirty_jpeg(
       out_jpeg_buf,
       out_jpeg_capacity,
       &jpegLen,
-      &session->last_jpeg_scratch);
+      &session->last_jpeg_scratch,
+      &session->temp_bgr24_buf);
   session->d3d_context->Unmap(session->bgra_staging.Get(), 0);
 
   if (acquiredFresh) {
