@@ -526,9 +526,9 @@ class StreamAbrManager {
     }
     useDirtyRects = useEnvelope && useDirtyRects;
 
-    final int effW = ((reqW * effScale).round() & ~1)
+    final int effWInitial = ((reqW * effScale).round() & ~1)
         .clamp(kMinViewportWidth, kMaxViewportWidth);
-    final int effH = ((reqH * effScale).round() & ~1)
+    final int effHInitial = ((reqH * effScale).round() & ~1)
         .clamp(kMinViewportHeight, kMaxViewportHeight);
     final int rawEffFps = reqFps < maxCtrlFps ? reqFps : maxCtrlFps;
     final int effFps = rawEffFps < defaultFps ? rawEffFps : defaultFps;
@@ -589,6 +589,15 @@ class StreamAbrManager {
         }
       }
     }
+
+    final bool isVideoCodec = codecId == FrameCodec.h264AnnexB ||
+        codecId == FrameCodec.hevcAnnexB;
+    final int effW = isVideoCodec
+        ? (effWInitial < 320 ? 320 : effWInitial) & ~1
+        : effWInitial;
+    final int effH = isVideoCodec
+        ? (effHInitial < 180 ? 180 : effHInitial) & ~1
+        : effHInitial;
 
     final int pixels = effW * effH;
     final int dynamicFloor = (pixels * 0.6).round().clamp(500000, 2500000);

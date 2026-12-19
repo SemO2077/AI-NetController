@@ -611,14 +611,23 @@ class ZeroGcVideoRendererState extends State<ZeroGcVideoRenderer> {
 class H264FeedResult {
   final bool ok;
   final bool rendered;
+  final bool needInput;
+  final bool needKeyframe;
 
-  const H264FeedResult({required this.ok, required this.rendered});
+  const H264FeedResult({
+    required this.ok,
+    required this.rendered,
+    this.needInput = false,
+    this.needKeyframe = false,
+  });
 
   factory H264FeedResult.fromPlatformResponse(dynamic resp) {
     if (resp is Map) {
       return H264FeedResult(
         ok: resp['ok'] == true,
         rendered: resp['rendered'] == true,
+        needInput: resp['needInput'] == true,
+        needKeyframe: resp['needKeyframe'] == true,
       );
     }
     if (resp is bool) {
@@ -642,21 +651,67 @@ class HardwareH264Decoder {
   static Future<bool>? _probeFuture;
   static bool? _hevcSupportedCache;
   static Future<bool>? _hevcProbeFuture;
+  static bool _methodCallHandlerInstalled = false;
+  static final Map<int, HardwareH264Decoder> _activeInstances =
+      <int, HardwareH264Decoder>{};
 
   static int _nextDecoderId = 1;
 
   @visibleForTesting
   static bool? debugAssumeAndroid;
 
+  @visibleForTesting
+  static void resetCachesForTesting() {
+    _supportedCache = null;
+    _probeFuture = null;
+    _hevcSupportedCache = null;
+    _hevcProbeFuture = null;
+  }
+
   static bool get _isAndroid => debugAssumeAndroid ?? Platform.isAndroid;
 
-  final int _decoderId = _nextDecoderId++;
+  static void _ensureMethodCallHandler() {
+    if (_methodCallHandlerInstalled || !_isAndroid) return;
+    _methodCallHandlerInstalled = true;
+    _channel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'onFirstFrameRendered' && call.arguments is Map) {
+        final Map args = call.arguments as Map;
+        final int? decoderId = (args['decoderId'] as num?)?.toInt();
+        final int? textureId = (args['textureId'] as num?)?.toInt();
+        final int width = (args['width'] as num?)?.toInt() ?? 0;
+        final int height = (args['height'] as num?)?.toInt() ?? 0;
+        if (decoderId != null && textureId != null) {
+          final HardwareH264Decoder? inst = _activeInstances[decoderId];
+          if (inst != null && !inst._disposed) {
+            inst._textureId = textureId;
+            if (width > 0 && height > 0) {
+              inst._width = width;
+              inst._height = height;
+            }
+            inst.onFirstFrameRendered?.call(textureId, width, height);
+          }
+        }
+      }
+      return null;
+    });
+  }
+
+  /// Optional callback invoked when Android `MediaCodec` renders Frame #1
+  /// asynchronously after `feedAnnexB` returned `rendered = false`.
+  void Function(int textureId, int width, int height)? onFirstFrameRendered;
+
+  int _decoderId = _nextDecoderId++;
   int? _textureId;
   bool _fusedDecoderActive = false;
   int _width = 0;
   int _height = 0;
   String _mime = 'video/avc';
   bool _disposed = false;
+
+  HardwareH264Decoder() {
+    _ensureMethodCallHandler();
+    _activeInstances[_decoderId] = this;
+  }
 
   int get decoderId => _decoderId;
   int? get textureId => _textureId;
@@ -670,6 +725,8 @@ class HardwareH264Decoder {
   /// [setFrameRate] and [release] always invoke Kotlin cleanup.
   void markFusedActive({bool active = true}) {
     if (_disposed) return;
+    _ensureMethodCallHandler();
+    _activeInstances[_decoderId] = this;
     _fusedDecoderActive = active;
   }
 
@@ -810,6 +867,14 @@ class HardwareH264Decoder {
 
   Future<void> release() async {
     final bool hadActiveNative = _textureId != null || _fusedDecoderActive;
+    final int oldDecoderId = _decoderId;
+    _activeInstances.remove(oldDecoderId);
+    if (!_disposed) {
+      // Rotate decoderId BEFORE invoking native releaseDecoder so a queued
+      // release on decoderTaskQueue can never destroy a new fused session.
+      _decoderId = _nextDecoderId++;
+      _activeInstances[_decoderId] = this;
+    }
     _textureId = null;
     _fusedDecoderActive = false;
     _width = 0;
@@ -818,7 +883,7 @@ class HardwareH264Decoder {
     try {
       await _channel.invokeMethod<bool>(
         'releaseDecoder',
-        <String, Object>{'decoderId': _decoderId},
+        <String, Object>{'decoderId': oldDecoderId},
       );
     } catch (_) {}
   }
@@ -826,6 +891,7 @@ class HardwareH264Decoder {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _activeInstances.remove(_decoderId);
     unawaited(release());
   }
 }

@@ -226,12 +226,15 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
   int _lowRttStreak = 0;
   int? _lastRttChecked;
   DateTime _lastVideoFrameAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastHostTelemetryAt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _hostStreamPaused = false;
   DateTime _lastStallResyncAt = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastStallReconnectAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _isRefreshingMonitors = false;
   bool _miniStatsPinned = false;
   bool _keyboardPeekEnabled = true;
   bool _lastWasActiveOwner = true;
+  bool _isRouteVisible = true;
   final ValueNotifier<String?> _toastNotifier = ValueNotifier<String?>(null);
   Timer? _toastTimer;
   double _lastDpr = 0.0;
@@ -376,6 +379,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     ThermalGovernor.instance.ensureStarted();
     ThermalGovernor.instance.addListener(_onThermalConfigChanged);
     _zoomTransformNotifier.addListener(_onZoomTransformChanged);
+    _hwDecoder.onFirstFrameRendered = _onNativeFirstFrameRendered;
     unawaited(_probeHardwareH264());
     _connect(notify: false);
 
@@ -434,6 +438,29 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     client.setInterFrameQueueMode(enableFused || _preferredCodec != 'jpeg');
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bool visible = TickerMode.valuesOf(context).enabled;
+    if (visible == _isRouteVisible) return;
+    _isRouteVisible = visible;
+    final client = _client;
+    if (widget.isInline && client != null && !client.isDisposed) {
+      if (!visible) {
+        client.releaseLiveStreamOwner(this);
+      } else {
+        client.claimLiveStreamOwner(this, isFullscreen: false);
+        if (client.isActiveLiveStreamOwner(this)) {
+          _syncFusedDecoderBinding();
+          _negotiateViewportIfReady();
+          if (client.isVaultEstablished) {
+            client.requestKeyframe();
+          }
+        }
+      }
+    }
+  }
+
   void _onLiveStreamOwnerChanged() {
     if (!mounted) return;
     final client = _client;
@@ -441,11 +468,19 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     final bool isNowOwner = client.isActiveLiveStreamOwner(this);
     if (isNowOwner && !_lastWasActiveOwner) {
       // Fullscreen popped: cleanly re-bind inline decoder & re-sync stream.
+      _lastVideoFrameAt = DateTime.now();
+      if (_isStalledNotifier.value) {
+        _isStalledNotifier.value = false;
+      }
       _syncFusedDecoderBinding();
       _negotiateViewportIfReady();
       if (client.isVaultEstablished) {
         client.requestKeyframe();
       }
+    } else if (!isNowOwner && _lastWasActiveOwner) {
+      _activeTextureIdNotifier.value = null;
+      _h264Queue.clear();
+      unawaited(_hwDecoder.release());
     }
     _lastWasActiveOwner = isNowOwner;
   }
@@ -485,11 +520,60 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     );
   }
 
+  void _onNativeFirstFrameRendered(int textureId, int width, int height) {
+    if (!mounted) return;
+    _frameRecoveryTimer?.cancel();
+    _initialFrameFallbackTimer?.cancel();
+    _initialFrameTickTimer?.cancel();
+    _awaitingFirstFrameSince = null;
+    _lastVideoFrameAt = DateTime.now();
+    if (_isStalledNotifier.value) {
+      _isStalledNotifier.value = false;
+    }
+    _h264RenderedAtLeastOnce = true;
+    _h264FramesFedWithoutRender = 0;
+    _h264FirstFedAtUs = 0;
+    _hwH264FailureCount = 0;
+    _hwH264NextRetryAt = null;
+    if (_activeTextureIdNotifier.value != textureId) {
+      _activeTextureIdNotifier.value = textureId;
+    }
+    final Size? nextSize =
+        (width > 0 && height > 0) ? Size(width.toDouble(), height.toDouble()) : null;
+    final bool sizeChanged = nextSize != null && _decodedFrameSize != nextSize;
+    if (sizeChanged || !_isConnected || _isConnecting || !_hasReceivedFrame) {
+      setState(() {
+        if (nextSize != null) _decodedFrameSize = nextSize;
+        _hasReceivedFrame = true;
+        _isConnected = true;
+        _isConnecting = false;
+      });
+      _armHudAutoHide();
+    }
+  }
+
   void _checkMidStreamStall() {
     final client = _client;
     if (client == null || !_isAuthenticated || !_hasReceivedFrame) return;
     if (!client.isVaultEstablished) return;
+    if (!client.isActiveLiveStreamOwner(this)) return;
+    if (_lastVideoFrameAt.millisecondsSinceEpoch == 0) return;
+    if (_hostStreamPaused) {
+      if (_isStalledNotifier.value) {
+        _isStalledNotifier.value = false;
+      }
+      return;
+    }
     final DateTime now = DateTime.now();
+    // If host telemetry heartbeats are arriving recently, the WS link is live
+    // and the desktop is simply static — avoid false stall banners/reconnect loops.
+    final int telemetryAgeMs = now.difference(_lastHostTelemetryAt).inMilliseconds;
+    if (_lastHostTelemetryAt.millisecondsSinceEpoch > 0 && telemetryAgeMs < 4500) {
+      if (_isStalledNotifier.value) {
+        _isStalledNotifier.value = false;
+      }
+      return;
+    }
     final int stallMs = now.difference(_lastVideoFrameAt).inMilliseconds;
     if (stallMs < 2500) {
       if (_isStalledNotifier.value) {
@@ -673,6 +757,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
 
   void _negotiateViewportIfReady() {
     if (!mounted || !_isAuthenticated) return;
+    if (_client != null && !_client!.isActiveLiveStreamOwner(this)) return;
     final int rawW =
         _lastRawPhysicalWidth > 0 ? _lastRawPhysicalWidth : _lastPhysicalWidth;
     final int rawH =
@@ -853,18 +938,26 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     );
     client.retain();
     client.acquireLiveStream();
-    client.claimLiveStreamOwner(this);
-    _lastWasActiveOwner = true;
+    if (!widget.isInline || _isRouteVisible) {
+      client.claimLiveStreamOwner(this, isFullscreen: !widget.isInline);
+    }
+    _lastWasActiveOwner = client.isActiveLiveStreamOwner(this);
     client.activeLiveStreamOwnerNotifier.addListener(_onLiveStreamOwnerChanged);
     _client = client;
     _retainedClient = client;
-    _syncFusedDecoderBinding();
+    if (client.isActiveLiveStreamOwner(this)) {
+      _syncFusedDecoderBinding();
+    }
 
     // Hydrate immediately from pooled connection state so fullscreen / re-mounted viewports never stall
     final HostConnectionSnapshot initialSnap = client.snapshot;
     final Uint8List? cachedFrame = client.lastFrame;
     final bool hasCachedFrame = cachedFrame != null && cachedFrame.isNotEmpty;
     final List<Map<String, dynamic>> cachedMonitors = client.lastMonitors;
+    if (hasCachedFrame || initialSnap.isVaultEstablished) {
+      _lastVideoFrameAt = DateTime.now();
+      _isStalledNotifier.value = false;
+    }
     _latencyNotifier.value = initialSnap.latencyMs;
     applyState(() {
       _connectionSnapshot = initialSnap;
@@ -887,9 +980,11 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     });
 
     if (initialSnap.isVaultEstablished) {
-      _negotiateViewportIfReady();
-      client.requestDisplayEnum();
-      client.requestKeyframe();
+      if (client.isActiveLiveStreamOwner(this)) {
+        _negotiateViewportIfReady();
+        client.requestDisplayEnum();
+        client.requestKeyframe();
+      }
       if (!hasCachedFrame) {
         _armFrameRecoveryTimer();
       } else {
@@ -932,10 +1027,16 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
         _h264Disabled = false;
         _hwH264FailureCount = 0;
         _hwH264NextRetryAt = null;
-        _syncFusedDecoderBinding();
-        _negotiateViewportIfReady();
-        client.requestDisplayEnum();
-        client.requestKeyframe();
+        _lastVideoFrameAt = DateTime.now();
+        if (_isStalledNotifier.value) {
+          _isStalledNotifier.value = false;
+        }
+        if (client.isActiveLiveStreamOwner(this)) {
+          _syncFusedDecoderBinding();
+          _negotiateViewportIfReady();
+          client.requestDisplayEnum();
+          client.requestKeyframe();
+        }
         _armFrameRecoveryTimer();
       } else if (snap.isVaultEstablished &&
           _qualityPreset == 'auto' &&
@@ -954,6 +1055,9 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
 
     _telemetrySub = client.telemetryStream.listen((decoded) {
       if (!mounted) return;
+      _lastHostTelemetryAt = DateTime.now();
+      _hostStreamPaused =
+          decoded['is_paused'] == true || decoded['stream_paused'] == true;
       final bool nextViewOnly = decoded['view_only_mode'] == true;
       if (nextViewOnly != _hostViewOnly) {
         setState(() => _hostViewOnly = nextViewOnly);
@@ -1034,6 +1138,8 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       final int effectiveFps = _effectiveTargetFps(cfg);
       final int nowUs = _fpsGateClock.elapsedMicroseconds;
       if (effectiveFps < 120 &&
+          _hasReceivedFrame &&
+          !frame.isKeyframe &&
           frame.codec != FrameCodec.h264AnnexB &&
           frame.codec != FrameCodec.hevcAnnexB &&
           !frame.isDirtyRects) {
@@ -1270,8 +1376,27 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
         decodeSw.stop();
         if (!mounted) return;
         if (!feedRes.ok) {
+          if (feedRes.needInput) {
+            if (feedRes.needKeyframe && _client != null) {
+              _requestKeyframeThrottled(_client!);
+            }
+            continue;
+          }
+          if (feedRes.needKeyframe) {
+            _h264HasKeyframe = false;
+            if (_client != null) {
+              _requestKeyframeThrottled(_client!);
+            }
+            continue;
+          }
           _fallbackFromHardwareH264();
           return;
+        }
+        if (feedRes.needKeyframe && !feedRes.rendered) {
+          if (_client != null) {
+            _requestKeyframeThrottled(_client!);
+          }
+          continue;
         }
 
         if (feedRes.rendered) {
@@ -1400,26 +1525,23 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
 
   List<String> _buildNegotiatedCodecList() {
     if (_preferredCodec == 'jpeg' || _hwH264Failed) {
-      return const <String>['jpeg', 'webp'];
+      return const <String>['jpeg'];
     }
     if (_preferredCodec == 'hevc') {
       return <String>[
         if (_hwHevcSupported && !_hevcDisabled) 'hevc',
-        'webp',
         'jpeg',
       ];
     }
     if (_preferredCodec == 'h264') {
       return <String>[
         if (_hwH264Supported && !_h264Disabled) 'h264',
-        'webp',
         'jpeg',
       ];
     }
     return <String>[
       if (_hwHevcSupported && !_hevcDisabled) 'hevc',
       if (_hwH264Supported && !_h264Disabled) 'h264',
-      'webp',
       'jpeg',
     ];
   }
@@ -1458,13 +1580,23 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     int? maxHeight,
   }) {
     final client = _client;
-    if (client == null || !client.isVaultEstablished) return;
+    if (client == null ||
+        !client.isVaultEstablished ||
+        !client.isActiveLiveStreamOwner(this)) {
+      return;
+    }
     final int fps = _effectiveTargetFps(ThermalGovernor.instance.currentConfig);
     final List<String> codecs = _buildNegotiatedCodecList();
-    final String chroma = (_qualityPreset == 'crisp' || _qualityPreset == 'ultra')
+    final bool videoActive =
+        codecs.contains('hevc') || codecs.contains('h264');
+    // Host ABR treats (quality_mode='sharp' && chroma='444') as JPEG-only.
+    // Only send sharp+444 when JPEG is active so crisp/ultra stay on HW video!
+    final String chroma = (!videoActive &&
+            (_qualityPreset == 'crisp' || _qualityPreset == 'ultra'))
         ? '444'
         : (_qualityPreset == 'low' ? '420' : 'auto');
-    final String qualityMode = (_qualityPreset == 'crisp' || _qualityPreset == 'ultra')
+    final String qualityMode = (!videoActive &&
+            (_qualityPreset == 'crisp' || _qualityPreset == 'ultra'))
         ? 'sharp'
         : (_qualityPreset == 'low' ? 'smooth' : 'balanced');
     if (client.sendViewportConfig(
@@ -1477,6 +1609,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
       maxWidth: maxWidth ?? _lastCapMaxWidth,
       maxHeight: maxHeight ?? _lastCapMaxHeight,
       codecs: codecs,
+      codecPreference: _preferredCodec,
       chroma: chroma,
       qualityMode: qualityMode,
       frameEnvelope: true,
@@ -1554,6 +1687,7 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
             targetFps != _lastSentFps;
     if (dimensionsChanged &&
         _client != null &&
+        _client!.isActiveLiveStreamOwner(this) &&
         _isConnected &&
         _isAuthenticated &&
         !_resizeScheduled) {
@@ -2603,8 +2737,11 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
           child: ClipRRect(
             borderRadius: BorderRadius.circular(widget.isInline ? 16 : 0),
             child: Container(
+              width: double.infinity,
+              height: double.infinity,
               color: Colors.black,
               child: Stack(
+                fit: StackFit.expand,
                 children: [
                   // 1. Hardware-accelerated video canvas with ValueNotifier Matrix4 zoom/pan & 0ms pointer engine
                   Positioned.fill(
@@ -3496,35 +3633,35 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
     BuildContext context, {
     required double topOffset,
   }) {
-    return ValueListenableBuilder<bool>(
-      valueListenable: _isStalledNotifier,
-      builder: (context, isStalled, _) {
-        final HostConnectionPhase phase = _connectionSnapshot.phase;
-        final bool isReconnecting =
-            phase == HostConnectionPhase.reconnecting ||
-            phase == HostConnectionPhase.connecting ||
-            phase == HostConnectionPhase.authenticating ||
-            phase == HostConnectionPhase.securingVault;
-        final bool hasError = _errorMessage != null && !isReconnecting;
-        if (!isReconnecting && !hasError && !isStalled) {
-          return const SizedBox.shrink();
-        }
-        final palette = context.palette;
-        final Color accent = hasError ? palette.accent : palette.warning;
-        final String text = hasError
-            ? _errorMessage!
-            : (isReconnecting
-                ? ConnectionDiagnosticsSheet.phaseLabel(
-                    phase,
-                    reconnectAttempt: _connectionSnapshot.reconnectAttempt,
-                  )
-                : 'Re-syncing stalled stream...');
+    return Positioned(
+      top: topOffset,
+      left: 16,
+      right: 16,
+      child: ValueListenableBuilder<bool>(
+        valueListenable: _isStalledNotifier,
+        builder: (context, isStalled, _) {
+          final HostConnectionPhase phase = _connectionSnapshot.phase;
+          final bool isReconnecting =
+              phase == HostConnectionPhase.reconnecting ||
+              phase == HostConnectionPhase.connecting ||
+              phase == HostConnectionPhase.authenticating ||
+              phase == HostConnectionPhase.securingVault;
+          final bool hasError = _errorMessage != null && !isReconnecting;
+          if (!isReconnecting && !hasError && !isStalled) {
+            return const SizedBox.shrink();
+          }
+          final palette = context.palette;
+          final Color accent = hasError ? palette.accent : palette.warning;
+          final String text = hasError
+              ? _errorMessage!
+              : (isReconnecting
+                  ? ConnectionDiagnosticsSheet.phaseLabel(
+                      phase,
+                      reconnectAttempt: _connectionSnapshot.reconnectAttempt,
+                    )
+                  : 'Re-syncing stalled stream...');
 
-        return Positioned(
-          top: topOffset,
-          left: 16,
-          right: 16,
-          child: Center(
+          return Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 420),
               child: Container(
@@ -3592,9 +3729,9 @@ class _ViewportStreamWidgetState extends State<ViewportStreamWidget>
                 ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 

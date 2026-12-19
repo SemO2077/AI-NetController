@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ai_netcontroller/main.dart' show AINetControllerApp;
 import 'package:ai_netcontroller/protocol/binary_protocol.dart';
 import 'package:ai_netcontroller/security/crypto_engine.dart' as ce;
 import 'package:ai_netcontroller/services/frame_decrypt_isolate.dart';
@@ -15,6 +16,7 @@ import 'package:ai_netcontroller/ui/widgets/liquid_glass_surface.dart';
 import 'package:crypto/crypto.dart' as crypto_pkg;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Uint8List _buildEncryptedPacket({
@@ -282,6 +284,7 @@ void main() {
       );
 
       final decoder = HardwareH264Decoder();
+      final int initialId = decoder.decoderId;
       expect(decoder.textureId, isNull);
       decoder.markFusedActive();
       expect(decoder.isFusedActive, isTrue);
@@ -291,9 +294,10 @@ void main() {
       expect(decoder.isFusedActive, isFalse);
 
       expect(calls.map((c) => c.method).toList(), equals(['setFrameRate', 'releaseDecoder']));
-      expect((calls[0].arguments as Map)['decoderId'], equals(decoder.decoderId));
+      expect((calls[0].arguments as Map)['decoderId'], equals(initialId));
       expect((calls[0].arguments as Map)['fps'], equals(90.0));
-      expect((calls[1].arguments as Map)['decoderId'], equals(decoder.decoderId));
+      expect((calls[1].arguments as Map)['decoderId'], equals(initialId));
+      expect(decoder.decoderId, greaterThan(initialId));
 
       // Second release is a no-op
       calls.clear();
@@ -525,6 +529,363 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('stream-monitor-card-2')));
       expect(switchedMonitor, equals(2));
+    });
+
+    test('HardwareH264Decoder.release rotates decoderId BEFORE calling native releaseDecoder', () async {
+      final calls = <MethodCall>[];
+      const channel = MethodChannel('com.cst.autonomouslan/video_decoder');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (MethodCall call) async {
+        calls.add(call);
+        if (call.method == 'releaseDecoder') return true;
+        if (call.method == 'createDecoder') return 77;
+        return null;
+      });
+      final prevAndroid = HardwareH264Decoder.debugAssumeAndroid;
+      HardwareH264Decoder.debugAssumeAndroid = true;
+      addTearDown(() {
+        HardwareH264Decoder.debugAssumeAndroid = prevAndroid;
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+
+      final decoder = HardwareH264Decoder();
+      final int firstId = decoder.decoderId;
+      decoder.markFusedActive(active: true);
+      await decoder.release();
+      final int rotatedId = decoder.decoderId;
+
+      expect(rotatedId, greaterThan(firstId));
+      final relCall = calls.singleWhere((c) => c.method == 'releaseDecoder');
+      expect((relCall.arguments as Map)['decoderId'], equals(firstId));
+      decoder.dispose();
+    });
+
+    test('H264FeedResult.fromPlatformResponse parses needInput and needKeyframe flags', () {
+      final res1 = H264FeedResult.fromPlatformResponse(<String, dynamic>{
+        'ok': false,
+        'rendered': false,
+        'needInput': true,
+        'needKeyframe': true,
+      });
+      expect(res1.ok, isFalse);
+      expect(res1.rendered, isFalse);
+      expect(res1.needInput, isTrue);
+      expect(res1.needKeyframe, isTrue);
+
+      final res2 = H264FeedResult.fromPlatformResponse(true);
+      expect(res2.ok, isTrue);
+      expect(res2.rendered, isTrue);
+      expect(res2.needInput, isFalse);
+      expect(res2.needKeyframe, isFalse);
+    });
+
+    testWidgets('Crisp preset keeps chroma=auto/balanced when HW video is enabled and sends codec_preference', (tester) async {
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      final resizePayloads = <Map<String, dynamic>>[];
+      late _MockVideoHost host;
+      late StreamSubscription<_RxMsg> rxSub;
+      await tester.runAsync(() async {
+        host = await _MockVideoHost.start();
+        rxSub = host.received.listen((msg) {
+          if (msg.opcode == BinaryOpcode.viewportResize) {
+            try {
+              final decoded = jsonDecode(utf8.decode(msg.payload));
+              if (decoded is Map<String, dynamic>) {
+                resizePayloads.add(decoded);
+              }
+            } catch (_) {}
+          }
+        });
+      });
+
+      const decChannel = MethodChannel('com.cst.autonomouslan/video_decoder');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(decChannel, (call) async {
+        if (call.method == 'isSupported') return true;
+        if (call.method == 'isHevcSupported') return true;
+        if (call.method == 'releaseDecoder' || call.method == 'setFrameRate') return true;
+        return null;
+      });
+      final prevAndroid = HardwareH264Decoder.debugAssumeAndroid;
+      HardwareH264Decoder.resetCachesForTesting();
+      HardwareH264Decoder.debugAssumeAndroid = true;
+
+      addTearDown(() async {
+        await rxSub.cancel();
+        HardwareH264Decoder.debugAssumeAndroid = prevAndroid;
+        HardwareH264Decoder.resetCachesForTesting();
+        messenger.setMockMethodCallHandler(decChannel, null);
+        HostConnectionPool.instance.disposeAll();
+        await host.close();
+        HttpOverrides.global = prevOverrides;
+      });
+
+      await tester.runAsync(() async {
+        final c = HostConnectionPool.instance.acquire(
+          hostIp: '127.0.0.1',
+          port: host.port,
+          sharedSecret: host.psk,
+          useTls: false,
+        );
+        await c.ensureConnected(timeout: const Duration(seconds: 5));
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: CyberTheme.themeData,
+          home: Scaffold(
+            body: SizedBox(
+              width: 800,
+              height: 450,
+              child: ViewportStreamWidget(
+                hostName: 'PC',
+                hostIp: '127.0.0.1',
+                wsPort: host.port,
+                sharedSecret: host.psk,
+                qualityPreset: 'crisp',
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.pump();
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      });
+      await tester.pump();
+
+      final hwResizes = resizePayloads.where((m) {
+        final codecs = (m['codecs'] as List?)?.cast<String>() ?? const [];
+        return codecs.contains('h264') || codecs.contains('hevc');
+      }).toList();
+      expect(hwResizes, isNotEmpty);
+      final lastHw = hwResizes.last;
+      expect(lastHw['codec_preference'], equals('auto'));
+      expect(lastHw['chroma'], equals('auto'));
+      expect(lastHw['quality_mode'], equals('balanced'));
+      expect((lastHw['codecs'] as List).contains('webp'), isFalse);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    });
+
+    testWidgets('onFirstFrameRendered platform push mounts Texture and clears loading overlay', (tester) async {
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      late _MockVideoHost host;
+      await tester.runAsync(() async {
+        host = await _MockVideoHost.start();
+      });
+
+      const decChannel = MethodChannel('com.cst.autonomouslan/video_decoder');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(decChannel, (call) async {
+        if (call.method == 'isSupported') return true;
+        if (call.method == 'isHevcSupported') return false;
+        if (call.method == 'createDecoder') return 42;
+        if (call.method == 'setFrameRate' || call.method == 'releaseDecoder') return true;
+        return null;
+      });
+      final prevAndroid = HardwareH264Decoder.debugAssumeAndroid;
+      HardwareH264Decoder.resetCachesForTesting();
+      HardwareH264Decoder.debugAssumeAndroid = true;
+
+      addTearDown(() async {
+        HardwareH264Decoder.debugAssumeAndroid = prevAndroid;
+        HardwareH264Decoder.resetCachesForTesting();
+        messenger.setMockMethodCallHandler(decChannel, null);
+        HostConnectionPool.instance.disposeAll();
+        await host.close();
+        HttpOverrides.global = prevOverrides;
+      });
+
+      await tester.runAsync(() async {
+        final c = HostConnectionPool.instance.acquire(
+          hostIp: '127.0.0.1',
+          port: host.port,
+          sharedSecret: host.psk,
+          useTls: false,
+        );
+        await c.ensureConnected(timeout: const Duration(seconds: 5));
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: CyberTheme.themeData,
+          home: Scaffold(
+            body: SizedBox(
+              width: 800,
+              height: 450,
+              child: ViewportStreamWidget(
+                hostName: 'PC',
+                hostIp: '127.0.0.1',
+                wsPort: host.port,
+                sharedSecret: host.psk,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.pump();
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      });
+      await tester.pump();
+
+      final client = HostConnectionPool.instance.acquire(
+        hostIp: '127.0.0.1',
+        port: host.port,
+        sharedSecret: host.psk,
+        useTls: false,
+      );
+      final int? decoderId = client.activeFusedDecoderId;
+      expect(decoderId, isNotNull);
+
+      final pushBytes = const StandardMethodCodec().encodeMethodCall(
+        MethodCall('onFirstFrameRendered', <String, Object>{
+          'decoderId': decoderId!,
+          'textureId': 42,
+          'width': 1280,
+          'height': 720,
+        }),
+      );
+      await messenger.handlePlatformMessage(
+        'com.cst.autonomouslan/video_decoder',
+        pushBytes,
+        (_) {},
+      );
+      await tester.pump();
+
+      expect(find.byType(Texture), findsOneWidget);
+      final tex = tester.widget<Texture>(find.byType(Texture));
+      expect(tex.textureId, equals(42));
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    });
+
+    test('fullscreen owner is never preempted by inline claimLiveStreamOwner', () {
+      final client = HostConnectionClient(
+        hostIp: '127.0.0.1',
+        port: 8775,
+        sharedSecret: 'secret',
+      );
+      addTearDown(client.dispose);
+
+      final fsOwner = Object();
+      final inlineOwner = Object();
+      client.claimLiveStreamOwner(fsOwner, isFullscreen: true);
+      expect(client.isActiveLiveStreamOwner(fsOwner), isTrue);
+      expect(client.isActiveLiveStreamOwner(inlineOwner), isFalse);
+
+      // Background inline widget attempts to claim ownership while fullscreen is active.
+      client.claimLiveStreamOwner(inlineOwner, isFullscreen: false);
+      expect(client.isActiveLiveStreamOwner(fsOwner), isTrue);
+      expect(client.isActiveLiveStreamOwner(inlineOwner), isFalse);
+
+      // Releasing fullscreen restores inline owner.
+      client.releaseLiveStreamOwner(fsOwner);
+      expect(client.isActiveLiveStreamOwner(inlineOwner), isTrue);
+    });
+
+    testWidgets('cached frame hydration does not flash stall banner after 2s ticks', (tester) async {
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      late _MockVideoHost host;
+      await tester.runAsync(() async {
+        host = await _MockVideoHost.start();
+      });
+
+      addTearDown(() async {
+        HostConnectionPool.instance.disposeAll();
+        await host.close();
+        HttpOverrides.global = prevOverrides;
+      });
+
+      await tester.runAsync(() async {
+        final c = HostConnectionPool.instance.acquire(
+          hostIp: '127.0.0.1',
+          port: host.port,
+          sharedSecret: host.psk,
+          useTls: false,
+        );
+        await c.ensureConnected(timeout: const Duration(seconds: 5));
+        // Seed a minimal valid cached JPEG frame directly onto the host.
+        final Uint8List tinyJpeg = Uint8List.fromList(<int>[
+          0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00,
+          0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9,
+        ]);
+        host.sendEncryptedFrame(tinyJpeg, flags: ProtocolFlags.encrypted);
+        final deadline = DateTime.now().add(const Duration(seconds: 2));
+        while (c.lastFrame == null && DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: CyberTheme.themeData,
+          home: Scaffold(
+            body: SizedBox(
+              width: 800,
+              height: 450,
+              child: ViewportStreamWidget(
+                hostName: 'PC',
+                hostIp: '127.0.0.1',
+                wsPort: host.port,
+                sharedSecret: host.psk,
+                isInline: false,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.textContaining('Re-syncing stalled stream'), findsNothing);
+      final Size clipSize = tester.getSize(
+        find
+            .descendant(
+              of: find.byType(ViewportStreamWidget),
+              matching: find.byType(ClipRRect),
+            )
+            .first,
+      );
+      expect(clipSize.width, greaterThan(400));
+      expect(clipSize.height, greaterThan(200));
+      expect(
+        find.byKey(const ValueKey('viewport-open-diagnostics-btn')),
+        findsOneWidget,
+      );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    });
+
+    testWidgets('AINetControllerApp handles Android deep-link route without route error', (tester) async {
+      final caughtErrors = <FlutterErrorDetails>[];
+      final prevOnError = FlutterError.onError;
+      FlutterError.onError = caughtErrors.add;
+      addTearDown(() => FlutterError.onError = prevOnError);
+
+      await tester.pumpWidget(const ProviderScope(child: AINetControllerApp()));
+      await tester.pump();
+
+      final navState = tester.state<NavigatorState>(find.byType(Navigator).first);
+      navState.pushNamed('/?host=10.0.2.2&port=8775&pin=240262&name=TEST');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(
+        caughtErrors.where((e) => e.exceptionAsString().contains('Could not find a generator for route')),
+        isEmpty,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
     });
   });
 }

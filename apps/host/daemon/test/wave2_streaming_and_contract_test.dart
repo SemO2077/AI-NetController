@@ -815,5 +815,143 @@ void main() {
         await api!.disposeAsync();
       }
     });
+
+    test('StreamAbrManager keeps HW video dimensions at or above 320x180 under scale-down', () {
+      final StreamAbrManager abr = StreamAbrManager();
+      abr.applyViewportCaps(
+        'm1',
+        normalizeClientCaps(<String, dynamic>{
+          'cap_v': 2,
+          'frame_envelope': true,
+          'dirty_rects': true,
+          'codecs': <String>['hevc', 'h264', 'jpeg'],
+          'stream_enabled': true,
+          'width': 338,
+          'height': 190,
+          'fps': 60,
+        }),
+      );
+      // Force congestion scale-down steps on the controller.
+      final ClientCongestionController ctrl = abr.getController('m1');
+      for (int i = 0; i < 40; i++) {
+        ctrl.onFrameDropped(reason: 'timeout', nowSec: i * 0.5);
+      }
+      final EffectiveStreamTarget t = abr.computeEffectiveTarget(
+        const <String>['m1'],
+        h264Available: true,
+        hevcAvailable: true,
+      );
+      expect(t.codecId, anyOf(FrameCodec.hevcAnnexB, FrameCodec.h264AnnexB));
+      expect(t.width, greaterThanOrEqualTo(320));
+      expect(t.height, greaterThanOrEqualTo(180));
+      expect(t.width.isEven, isTrue);
+      expect(t.height.isEven, isTrue);
+    });
+
+    test('ClientSession.recordFrameAck calculates positive renderFps over window', () async {
+      final _ThrowingFakeWebSocket ws = _ThrowingFakeWebSocket();
+      final ClientSession s = ClientSession(
+        id: 'fps1',
+        remoteIp: '127.0.0.1',
+        remotePort: 50005,
+        socket: ws,
+        authNonce: Uint8List(16),
+        authNonceIssuedAtMs: 0,
+      );
+      try {
+        expect(s.lastRenderFps, equals(0.0));
+        s.recordFrameAck();
+        s.recordFrameAck();
+        await Future<void>.delayed(const Duration(milliseconds: 1050));
+        s.recordFrameAck();
+        expect(s.lastRenderFps, greaterThan(0.0));
+      } finally {
+        await s.close();
+        await ws.close();
+      }
+    });
+
+    test('captureSnapshotJpeg reuses active capture session without calling createCapture twice', () async {
+      final Directory tmp = Directory.systemTemp.createTempSync('ainet_snap_reuse_');
+      final _CodecFallbackNativeApi fakeNative = _CodecFallbackNativeApi(
+        failHevc: true,
+        failH264: true,
+        probeAlwaysOk: false,
+      );
+      final HostDaemon daemon = HostDaemon(
+        options: HostDaemonOptions(
+          wsHost: '127.0.0.1',
+          wsPort: 0,
+          httpHost: '127.0.0.1',
+          httpPort: 0,
+          appDataDir: Directory(p.join(tmp.path, 'data')),
+          installDir: Directory(p.join(tmp.path, 'install')),
+          enableDiscovery: false,
+          enableMdns: false,
+          enableTray: false,
+          enableTelemetryLoop: false,
+          enableStreamLoop: true,
+          enableWolScheduler: false,
+          enableRemoteReleaseFetch: false,
+        ),
+        nativeApiOverride: fakeNative,
+      );
+      await daemon.start();
+      await daemon.configManager.patch(<String, dynamic>{'require_aead': false});
+      WebSocket? ws;
+      try {
+        final String token = daemon.configManager.current['pairing_token'].toString();
+        ws = await WebSocket.connect('ws://127.0.0.1:${daemon.wsServer.boundPort}');
+        final Completer<bool> authed = Completer<bool>();
+        final StreamSubscription<dynamic> sub = ws.listen((dynamic raw) {
+          if (raw is! List<int>) return;
+          final ProtocolPacket? pkt = parsePacket(Uint8List.fromList(raw));
+          if (pkt == null || pkt.opcode != BinaryOpcode.auth) return;
+          final String msg = utf8.decode(pkt.payload, allowMalformed: true);
+          if (msg == 'OK_AUTHENTICATED') {
+            if (!authed.isCompleted) authed.complete(true);
+          } else if (pkt.payload.length == 16) {
+            final List<int> mac = crypto_pkg.Hmac(
+              crypto_pkg.sha256,
+              utf8.encode(token),
+            ).convert(pkt.payload).bytes;
+            ws!.add(packPacket(BinaryOpcode.auth, mac, seq: 1));
+          }
+        });
+        expect(await authed.future.timeout(const Duration(seconds: 3)), isTrue);
+
+        // Enable live stream so _captureSession becomes active.
+        ws.add(packPacket(
+          BinaryOpcode.viewportResize,
+          utf8.encode(jsonEncode(<String, dynamic>{
+            'stream_enabled': true,
+            'cap_v': 2,
+            'frame_envelope': true,
+            'dirty_rects': true,
+            'codecs': <String>['jpeg'],
+            'width': 640,
+            'height': 360,
+            'fps': 30,
+          })),
+          seq: 2,
+        ));
+        final DateTime deadline = DateTime.now().add(const Duration(seconds: 2));
+        while (fakeNative.createdCodecs.isEmpty && DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+        }
+        final int countBefore = fakeNative.createdCodecs.length;
+        expect(countBefore, greaterThanOrEqualTo(1));
+
+        final Uint8List? snap = await daemon.wsServer.captureSnapshotJpeg(quality: 60);
+        expect(snap, isNotNull);
+        expect(snap!.isNotEmpty, isTrue);
+        expect(fakeNative.createdCodecs.length, equals(countBefore));
+        await sub.cancel();
+      } finally {
+        await ws?.close();
+        await daemon.stop();
+        tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }

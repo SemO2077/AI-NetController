@@ -73,7 +73,28 @@ class ClientSession {
   double lastRttMs = 0.0;
   double lastDecodeMs = 0.0;
   double lastRenderFps = 0.0;
+  int _ackWindowCount = 0;
+  int _ackWindowStartMs = 0;
   String activeCodec = 'jpeg';
+
+  void recordFrameAck({int droppedDelta = 0}) {
+    if (droppedDelta > 0) return;
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_ackWindowStartMs == 0) {
+      _ackWindowStartMs = nowMs;
+      _ackWindowCount = 1;
+      return;
+    }
+    _ackWindowCount++;
+    final int elapsedMs = nowMs - _ackWindowStartMs;
+    if (elapsedMs >= 1000) {
+      lastRenderFps = double.parse(
+        (_ackWindowCount * 1000.0 / elapsedMs).toStringAsFixed(1),
+      );
+      _ackWindowCount = 0;
+      _ackWindowStartMs = nowMs;
+    }
+  }
 
   final Set<String> heldMouseButtons = <String>{};
   Map<String, dynamic> helloCaps = <String, dynamic>{};

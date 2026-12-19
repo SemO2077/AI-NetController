@@ -123,6 +123,9 @@ class HostWsServer {
   Timer? _clipboardPollTimer;
   int _lastObservedClipSeq = -1;
   CaptureSession? _captureSession;
+  Uint8List? _lastFullJpegCache;
+  int _lastFullJpegAtMs = 0;
+  Future<Uint8List?>? _snapshotInFlight;
   bool _streamTickInFlight = false;
   final Stopwatch _streamClock = Stopwatch()..start();
   int _nextFrameDeadlineUs = 0;
@@ -301,9 +304,18 @@ class HostWsServer {
     addLog('INFO', 'Forced IDR keyframe resync.');
   }
 
-  void restartCapture() {
-    _captureSession?.destroy();
+  Future<void> _destroyCaptureSessionAsync() async {
+    final CaptureSession? old = _captureSession;
     _captureSession = null;
+    if (old != null) {
+      await old.destroyAsync();
+    }
+  }
+
+  void restartCapture() {
+    unawaited(_destroyCaptureSessionAsync());
+    _lastFullJpegCache = null;
+    _lastFullJpegAtMs = 0;
     _captureErrorBackoffMs = 0;
     _nextCaptureRetryMs = 0;
     _encodersProbed = false;
@@ -2520,6 +2532,9 @@ class HostWsServer {
 
       if (data.containsKey('stream_enabled')) {
         session.streamPaused = data['stream_enabled'] == false;
+        if (session.streamPaused) {
+          session.lastRenderFps = 0.0;
+        }
       }
 
       final NormalizedClientCaps baseCaps =
@@ -2576,8 +2591,9 @@ class HostWsServer {
       _activeMonitorIndex = clamped;
       _refreshMonitorCache();
     }
-    _captureSession?.destroy();
-    _captureSession = null;
+    unawaited(_destroyCaptureSessionAsync());
+    _lastFullJpegCache = null;
+    _lastFullJpegAtMs = 0;
     for (final ClientSession s in _sessions.values) {
       if (!s.authenticated) continue;
       s.needsKeyframe = true;
@@ -2669,6 +2685,7 @@ class HostWsServer {
     abrManager.getProfile(session.id).ackCapable = true;
     final ClientCongestionController ctrl = abrManager.getController(session.id);
     ctrl.onFrameAck(ack);
+    session.recordFrameAck(droppedDelta: ack.isV2 ? ack.droppedDelta : 0);
     session.lastRttMs = double.parse(ctrl.ewmaAckRttMs.toStringAsFixed(1));
     session.lastDecodeMs = double.parse(ctrl.ewmaDecodeMs.toStringAsFixed(1));
     if (ack.isV2 && ack.droppedDelta > 0) {
@@ -3736,7 +3753,7 @@ class HostWsServer {
       final bool wantCursor = abrManager.cursorEnabled;
 
       if (_captureSession == null || _captureSession!.isDestroyed) {
-        _captureSession = _createCaptureSessionSafe(target);
+        _captureSession = await _createCaptureSessionSafe(target);
       } else if (_activeCapCodec != wantCodec ||
           _activeCapWidth != target.width ||
           _activeCapHeight != target.height ||
@@ -3764,10 +3781,10 @@ class HostWsServer {
             s.needsKeyframe = true;
           }
         } on NativeException catch (e) {
-          _handleCaptureFailure(target.codecId, e);
+          await _handleCaptureFailure(target.codecId, e);
           return;
         } catch (e) {
-          _handleCaptureFailure(
+          await _handleCaptureFailure(
             target.codecId,
             NativeException(NativeStatus.internal, e.toString()),
           );
@@ -3880,6 +3897,10 @@ class HostWsServer {
             isKeyOrFull = true;
           }
           rawPayload = dj.jpeg;
+          if (isKeyOrFull) {
+            _lastFullJpegCache = dj.jpeg;
+            _lastFullJpegAtMs = DateTime.now().millisecondsSinceEpoch;
+          }
         }
       }
 
@@ -3938,7 +3959,7 @@ class HostWsServer {
         _framesWindowStartMs = nowMs;
       }
     } on NativeException catch (e) {
-      _handleCaptureFailure(activeTargetCodecId, e);
+      await _handleCaptureFailure(activeTargetCodecId, e);
     } catch (e) {
       addLog('WARN', 'Stream tick error: $e');
     } finally {
@@ -3972,8 +3993,22 @@ class HostWsServer {
     bd.setUint32(offset + 8, byteLength, Endian.big);
   }
 
-  void _handleCaptureFailure(int failedCodecId, NativeException e) {
+  Future<void> _handleCaptureFailure(int failedCodecId, NativeException e) async {
     final String nativeMsg = e.message.isNotEmpty ? e.message : nativeApi.lastError;
+    if (nativeMsg.contains('DuplicateOutput')) {
+      await _destroyCaptureSessionAsync();
+      _captureErrorBackoffMs = 150;
+      _nextCaptureRetryMs = DateTime.now().millisecondsSinceEpoch + 150;
+      addLog(
+        'WARN',
+        'Transient DuplicateOutput contention ($nativeMsg); retrying in 150ms without disabling encoder.',
+      );
+      for (final ClientSession s in _sessions.values) {
+        if (s.authenticated) s.needsKeyframe = true;
+      }
+      return;
+    }
+
     final bool isCodecError = e.status == NativeStatus.initFailed ||
         e.status == NativeStatus.encodeFailed ||
         e.status == NativeStatus.notSupported ||
@@ -3985,8 +4020,7 @@ class HostWsServer {
         'WARN',
         'HEVC capture/encode failed (status=${e.status}: $nativeMsg); stepping down to ${_h264Available ? "H.264" : "Dirty-JPEG"}.',
       );
-      _captureSession?.destroy();
-      _captureSession = null;
+      await _destroyCaptureSessionAsync();
       for (final ClientSession s in _sessions.values) {
         if (s.authenticated) s.needsKeyframe = true;
       }
@@ -4000,8 +4034,7 @@ class HostWsServer {
         'WARN',
         'H.264 capture/encode failed (status=${e.status}: $nativeMsg); stepping down to Dirty-JPEG.',
       );
-      _captureSession?.destroy();
-      _captureSession = null;
+      await _destroyCaptureSessionAsync();
       for (final ClientSession s in _sessions.values) {
         if (s.authenticated) s.needsKeyframe = true;
       }
@@ -4012,8 +4045,7 @@ class HostWsServer {
         e.status == NativeStatus.internal ||
         e.status == NativeStatus.osFailed ||
         isCodecError) {
-      _captureSession?.destroy();
-      _captureSession = null;
+      await _destroyCaptureSessionAsync();
       _captureErrorBackoffMs = _captureErrorBackoffMs <= 0
           ? 100
           : (_captureErrorBackoffMs * 2).clamp(100, 2000);
@@ -4029,7 +4061,9 @@ class HostWsServer {
     }
   }
 
-  CaptureSession? _createCaptureSessionSafe(EffectiveStreamTarget target) {
+  Future<CaptureSession?> _createCaptureSessionSafe(
+    EffectiveStreamTarget target,
+  ) async {
     try {
       final int codec = target.codecId == FrameCodec.hevcAnnexB
           ? VideoCodec.hevc
@@ -4054,10 +4088,10 @@ class HostWsServer {
       _lastBitrateUpdateMs = DateTime.now().millisecondsSinceEpoch;
       return cap;
     } on NativeException catch (e) {
-      _handleCaptureFailure(target.codecId, e);
+      await _handleCaptureFailure(target.codecId, e);
       return null;
     } catch (e) {
-      _handleCaptureFailure(
+      await _handleCaptureFailure(
         target.codecId,
         NativeException(NativeStatus.internal, e.toString()),
       );
@@ -4065,8 +4099,45 @@ class HostWsServer {
     }
   }
 
-  /// Captures a single full-frame JPEG snapshot decoupled from dirty-rect stream state.
-  Future<Uint8List?> captureSnapshotJpeg({int quality = 70}) async {
+  /// Captures a single full-frame JPEG snapshot decoupled from dirty-rect stream state,
+  /// reusing the active capture session when streaming so DXGI DuplicateOutput never collides.
+  Future<Uint8List?> captureSnapshotJpeg({int quality = 70}) {
+    final Future<Uint8List?>? existing = _snapshotInFlight;
+    if (existing != null) return existing;
+    final Future<Uint8List?> fut = _captureSnapshotJpegImpl(quality: quality);
+    _snapshotInFlight = fut;
+    fut.whenComplete(() {
+      if (identical(_snapshotInFlight, fut)) {
+        _snapshotInFlight = null;
+      }
+    });
+    return fut;
+  }
+
+  Future<Uint8List?> _captureSnapshotJpegImpl({int quality = 70}) async {
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    final CaptureSession? active = _captureSession;
+    if (active != null && !active.isDestroyed) {
+      final Uint8List? cached = _lastFullJpegCache;
+      if (cached != null && (nowMs - _lastFullJpegAtMs) < 2500) {
+        return cached;
+      }
+      try {
+        final DirtyJpeg? dj =
+            await active.dirtyJpeg(timeoutMs: 200, quality: quality);
+        if (dj != null && dj.jpeg.isNotEmpty) {
+          if (dj.isFullFrame) {
+            _lastFullJpegCache = dj.jpeg;
+            _lastFullJpegAtMs = DateTime.now().millisecondsSinceEpoch;
+          }
+          return dj.jpeg;
+        }
+      } catch (e) {
+        addLog('WARN', 'Snapshot capture (active session) failed: $e');
+      }
+      return cached;
+    }
+
     try {
       final CaptureSession temp = nativeApi.createCapture(CaptureConfig(
         monitorIndex: _activeMonitorIndex - 1,
@@ -4076,15 +4147,19 @@ class HostWsServer {
       try {
         final DirtyJpeg? dj =
             await temp.dirtyJpeg(timeoutMs: 250, quality: quality);
-        if (dj != null && dj.jpeg.isNotEmpty) return dj.jpeg;
+        if (dj != null && dj.jpeg.isNotEmpty) {
+          _lastFullJpegCache = dj.jpeg;
+          _lastFullJpegAtMs = DateTime.now().millisecondsSinceEpoch;
+          return dj.jpeg;
+        }
       } finally {
-        temp.destroy();
+        await temp.destroyAsync();
       }
     } catch (e) {
       addLog('WARN', 'Snapshot capture failed: $e');
     }
     if (nativeApi.isAvailable || nativeApi.backendLabel == 'headless') {
-      return null;
+      return _lastFullJpegCache;
     }
     return Uint8List.fromList(kMinimalValidJpeg);
   }

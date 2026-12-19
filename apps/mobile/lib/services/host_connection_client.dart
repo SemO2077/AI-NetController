@@ -72,7 +72,8 @@ class HostConnectionClient {
   int _aeadDecryptErrors = 0;
   int _retainCount = 0;
   int _liveStreamCount = 0;
-  final List<Object> _liveStreamOwners = <Object>[];
+  final List<({Object owner, bool isFullscreen})> _liveStreamOwners =
+      <({Object owner, bool isFullscreen})>[];
   final ValueNotifier<Object?> activeLiveStreamOwnerNotifier =
       ValueNotifier<Object?>(null);
   Map<String, dynamic> _hostStreamCaps = const <String, dynamic>{};
@@ -194,25 +195,41 @@ class HostConnectionClient {
     }
   }
 
-  /// Registers [owner] as the top-most active live stream consumer on this
-  /// pooled client (e.g. fullscreen route pushed over an inline split-view pane).
-  void claimLiveStreamOwner(Object owner) {
+  /// Registers [owner] as an active live stream consumer on this pooled client.
+  /// Fullscreen owners always take precedence over inline consumers so a
+  /// background inline widget can never preempt an active fullscreen stream.
+  void claimLiveStreamOwner(Object owner, {bool isFullscreen = false}) {
     if (_disposed) return;
-    _liveStreamOwners.remove(owner);
-    _liveStreamOwners.add(owner);
-    if (activeLiveStreamOwnerNotifier.value != owner) {
-      activeLiveStreamOwnerNotifier.value = owner;
+    _liveStreamOwners.removeWhere((e) => identical(e.owner, owner));
+    if (isFullscreen) {
+      _liveStreamOwners.add((owner: owner, isFullscreen: true));
+    } else {
+      final int firstFsIdx =
+          _liveStreamOwners.indexWhere((e) => e.isFullscreen);
+      if (firstFsIdx >= 0) {
+        _liveStreamOwners.insert(
+          firstFsIdx,
+          (owner: owner, isFullscreen: false),
+        );
+      } else {
+        _liveStreamOwners.add((owner: owner, isFullscreen: false));
+      }
+    }
+    final Object? nextOwner =
+        _liveStreamOwners.isNotEmpty ? _liveStreamOwners.last.owner : null;
+    if (!identical(activeLiveStreamOwnerNotifier.value, nextOwner)) {
+      activeLiveStreamOwnerNotifier.value = nextOwner;
     }
   }
 
   /// Releases [owner] and restores control to the previous live stream consumer,
   /// if one remains mounted.
   void releaseLiveStreamOwner(Object owner) {
-    _liveStreamOwners.remove(owner);
+    _liveStreamOwners.removeWhere((e) => identical(e.owner, owner));
     if (_disposed) return;
     final Object? nextOwner =
-        _liveStreamOwners.isNotEmpty ? _liveStreamOwners.last : null;
-    if (activeLiveStreamOwnerNotifier.value != nextOwner) {
+        _liveStreamOwners.isNotEmpty ? _liveStreamOwners.last.owner : null;
+    if (!identical(activeLiveStreamOwnerNotifier.value, nextOwner)) {
       activeLiveStreamOwnerNotifier.value = nextOwner;
     }
   }
@@ -220,10 +237,13 @@ class HostConnectionClient {
   /// True when [owner] is currently allowed to consume/ACK frames and bind
   /// the fused native decoder ID on this pooled client.
   bool isActiveLiveStreamOwner(Object owner) =>
-      _liveStreamOwners.isEmpty || identical(_liveStreamOwners.last, owner);
+      _liveStreamOwners.isEmpty ||
+      identical(_liveStreamOwners.last.owner, owner);
 
   /// Binds an active native `MediaCodec` decoder ID to the fused decrypt
   /// pipeline so H.264/HEVC frames decode straight to GPU Surface in one hop.
+  int? get activeFusedDecoderId => _activeFusedDecoderId;
+
   void setFusedDecoderId(int? decoderId) {
     _activeFusedDecoderId = decoderId;
     _frameDecryptIsolate?.setFusedDecoderId(decoderId);
@@ -1271,6 +1291,7 @@ class HostConnectionClient {
     int? maxWidth,
     int? maxHeight,
     List<String>? codecs,
+    String? codecPreference,
     String chroma = 'auto',
     String qualityMode = 'balanced',
     bool frameEnvelope = true,
@@ -1286,7 +1307,9 @@ class HostConnectionClient {
       'cap_v': 2,
       'frame_envelope': frameEnvelope,
       'dirty_rects': dirtyRects,
-      'codecs': codecs ?? const <String>['webp', 'jpeg'],
+      'codecs': codecs ?? const <String>['jpeg'],
+      if (codecPreference != null && codecPreference.isNotEmpty)
+        'codec_preference': codecPreference,
       'chroma': chroma,
       'quality_mode': qualityMode,
       if (maxWidth != null) 'max_width': maxWidth.clamp(160, 7680),

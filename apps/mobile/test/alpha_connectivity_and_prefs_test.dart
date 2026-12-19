@@ -641,7 +641,7 @@ void main() {
             'cap_v': 2,
             'frame_envelope': true,
             'dirty_rects': true,
-            'codecs': ['webp', 'jpeg'],
+            'codecs': ['jpeg'],
             'chroma': 'auto',
             'quality_mode': 'balanced',
           }),

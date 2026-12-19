@@ -117,6 +117,12 @@ class AINetControllerApp extends ConsumerWidget {
         );
       },
       home: const MainAdaptiveScreen(),
+      onGenerateRoute: (_) => MaterialPageRoute<void>(
+        builder: (_) => const MainAdaptiveScreen(),
+      ),
+      onUnknownRoute: (_) => MaterialPageRoute<void>(
+        builder: (_) => const MainAdaptiveScreen(),
+      ),
     );
   }
 }
@@ -4003,13 +4009,14 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
             : 360.0;
         final pad = isShortPane ? 10.0 : 16.0;
 
+        final bool routeActive = TickerMode.valuesOf(context).enabled;
         final previewWidget = ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxPreviewH),
           child: Align(
             alignment: Alignment.topCenter,
             child: AspectRatio(
               aspectRatio: 16 / 9,
-              child: host.isOnline
+              child: (host.isOnline && routeActive)
                   ? ViewportStreamWidget(
                       key: ValueKey('online-${host.id}'),
                       hostIp: host.ip,
@@ -4045,8 +4052,10 @@ class _MainAdaptiveScreenState extends ConsumerState<MainAdaptiveScreen> {
                           .updateTelemetryByIp(host.ip, data),
                       onToggleFullscreen: () => _openStreamScreen(host),
                     )
-                  : Container(
-                      key: ValueKey('offline-${host.id}'),
+                  : host.isOnline
+                      ? const ColoredBox(color: Colors.black)
+                      : Container(
+                          key: ValueKey('offline-${host.id}'),
                       decoration: BoxDecoration(
                         gradient: palette.cardBevelGradient(isSelected: false),
                         borderRadius: BorderRadius.circular(20),

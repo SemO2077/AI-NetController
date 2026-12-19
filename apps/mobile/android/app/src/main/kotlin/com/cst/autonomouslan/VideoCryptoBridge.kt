@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.util.Log
 import android.view.Surface
 import io.flutter.plugin.common.BasicMessageChannel
 import io.flutter.plugin.common.BinaryCodec
@@ -71,8 +72,10 @@ class VideoCryptoBridge(
 
         private const val AVC_MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val HEVC_MIME = MediaFormat.MIMETYPE_VIDEO_HEVC
+        private const val TAG = "VideoCryptoBridge"
         private const val COLD_START_BUFFER_WAIT_MS = 75L
         private const val STEADY_BUFFER_WAIT_MS = 25L
+        private const val FIRST_FRAME_RENDER_WAIT_MS = 40L
     }
 
     private class SessionCryptoState(
@@ -117,12 +120,19 @@ class VideoCryptoBridge(
         val lock = ReentrantLock()
         val lifecycleLock = ReentrantLock()
         val inputAvailable = lock.newCondition()
+        val firstFrameRendered = lock.newCondition()
         val availableInputs = ArrayDeque<Int>(16)
 
         var codecThread: HandlerThread? = null
         var codecHandler: Handler? = null
         @Volatile var surfaceProducer: TextureRegistry.SurfaceProducer? = null
+        @Volatile var surfaceTextureEntry: TextureRegistry.SurfaceTextureEntry? = null
+        @Volatile var surfaceTextureSurface: Surface? = null
         @Volatile var mediaCodec: MediaCodec? = null
+
+        fun textureId(): Long? = surfaceProducer?.id() ?: surfaceTextureEntry?.id()
+        fun activeSurface(): Surface? =
+            surfaceTextureSurface ?: try { surfaceProducer?.surface } catch (_: Throwable) { null }
         var mime: String = AVC_MIME
         var width: Int = 0
         var height: Int = 0
@@ -251,6 +261,17 @@ class VideoCryptoBridge(
                         result.success(isHardwareVideoSupported(mime))
                     }
                     "isHevcSupported" -> result.success(isHardwareVideoSupported(HEVC_MIME))
+                    "getDecoderInfo" -> {
+                        val mime = normalizeMime(call.argument<String>("mime"))
+                        val hwName = findHardwareCodecName(mime)
+                        val selected = hwName ?: findPlatformVideoDecoderName(mime)
+                        result.success(mapOf(
+                            "mime" to mime,
+                            "codecName" to selected,
+                            "isHardware" to (hwName != null),
+                            "supported" to (selected != null),
+                        ))
+                    }
                     "createDecoder" -> {
                         val width = call.argument<Int>("width") ?: 0
                         val height = call.argument<Int>("height") ?: 0
@@ -711,12 +732,55 @@ class VideoCryptoBridge(
         }
     }
 
+    private fun isAndroidEmulator(): Boolean {
+        val fp = (Build.FINGERPRINT ?: "").lowercase()
+        val model = (Build.MODEL ?: "").lowercase()
+        val product = (Build.PRODUCT ?: "").lowercase()
+        val hardware = (Build.HARDWARE ?: "").lowercase()
+        return fp.startsWith("generic") ||
+            fp.contains("emu") ||
+            fp.contains("vbox") ||
+            model.contains("emulator") ||
+            model.contains("android sdk built for") ||
+            product.contains("sdk") ||
+            product.contains("emulator") ||
+            hardware.contains("goldfish") ||
+            hardware.contains("ranchu")
+    }
+
+    private fun findPlatformVideoDecoderName(mime: String): String? {
+        val norm = normalizeMime(mime)
+        findHardwareCodecName(norm)?.let { return it }
+        if (!isAndroidEmulator() && norm != AVC_MIME) {
+            return null
+        }
+        return try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            val candidates = list.codecInfos.filter { info ->
+                !info.isEncoder && info.supportedTypes.any { it.equals(norm, ignoreCase = true) }
+            }
+            // Prefer goldfish/hw-bridge codecs on emulators before pure SW c2.android.*
+            candidates.firstOrNull { info ->
+                val n = info.name.lowercase()
+                n.contains("goldfish") || n.contains("ranchu")
+            }?.name ?: if (isAndroidEmulator()) {
+                candidates.firstOrNull()?.name
+            } else {
+                // On rare real devices without HW AVC, allow c2.android.avc.decoder for H.264.
+                candidates.firstOrNull { it.name.lowercase().contains("avc") }?.name
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun isHardwareVideoSupported(mime: String): Boolean {
         val norm = normalizeMime(mime)
         if (norm == AVC_MIME) h264SupportedCached?.let { return it }
         if (norm == HEVC_MIME) hevcSupportedCached?.let { return it }
 
-        val ok = findHardwareCodecName(norm) != null
+        val ok = findHardwareCodecName(norm) != null ||
+            (isAndroidEmulator() && findPlatformVideoDecoderName(norm) != null)
         if (norm == AVC_MIME) h264SupportedCached = ok
         if (norm == HEVC_MIME) hevcSupportedCached = ok
         return ok
@@ -774,28 +838,38 @@ class VideoCryptoBridge(
             session.desiredSurfaceFps = clamped
         }
         mainHandler.post {
-            val surface = try { session.surfaceProducer?.surface } catch (_: Throwable) { null }
+            val surface = session.activeSurface()
             applySurfaceFrameRate(surface, clamped)
         }
     }
 
-    private fun releaseProducerSafely(prod: TextureRegistry.SurfaceProducer?) {
-        if (prod == null) return
-        val released = runOnMainThreadSync(timeoutMs = 1000L) {
+    private fun releaseSurfaceResourcesSafely(
+        prod: TextureRegistry.SurfaceProducer?,
+        stEntry: TextureRegistry.SurfaceTextureEntry?,
+        stSurface: Surface?,
+    ) {
+        if (prod == null && stEntry == null && stSurface == null) return
+        val task = {
+            try { stSurface?.release() } catch (_: Throwable) {}
+            try { stEntry?.release() } catch (_: Throwable) {}
             try {
-                prod.setCallback(null)
-                prod.release()
+                prod?.setCallback(null)
+                prod?.release()
             } catch (_: Throwable) {}
         }
+        val released = runOnMainThreadSync(timeoutMs = 1000L) { task() }
         if (released == null && Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post {
-                try {
-                    prod.setCallback(null)
-                    prod.release()
-                } catch (_: Throwable) {}
-            }
+            mainHandler.post { task() }
         }
     }
+
+    private data class CreatedSurfaceTarget(
+        val producer: TextureRegistry.SurfaceProducer?,
+        val stEntry: TextureRegistry.SurfaceTextureEntry?,
+        val surface: Surface,
+        val textureId: Long,
+        val isSurfaceTexture: Boolean,
+    )
 
     private fun createOrResizeDecoder(
         decoderId: Long,
@@ -807,115 +881,141 @@ class VideoCryptoBridge(
         val normMime = normalizeMime(mime)
         val clampedFps = fps.coerceIn(5.0f, 120.0f)
         val session = decoders.computeIfAbsent(decoderId) { DecoderSession(it) }
+        val useSurfaceTexture = isAndroidEmulator()
 
         // Serialize create/resize across videoDecoderChannel and videoFusedChannel
-        // so duplicate SurfaceProducers can never race and leak.
+        // so duplicate surfaces can never race and leak.
         session.lifecycleLock.withLock {
             var existingProd: TextureRegistry.SurfaceProducer? = null
+            var existingStEntry: TextureRegistry.SurfaceTextureEntry? = null
+            var existingStSurface: Surface? = null
             var fastPathId: Long? = null
             session.lock.withLock {
                 session.desiredSurfaceFps = clampedFps
+                val existingTexId = session.textureId()
                 if (session.mediaCodec != null &&
-                    session.surfaceProducer != null &&
+                    existingTexId != null &&
                     !session.codecError &&
                     session.width == width &&
                     session.height == height &&
                     session.mime == normMime
                 ) {
-                    fastPathId = session.surfaceProducer!!.id()
+                    fastPathId = existingTexId
                 } else {
                     stopCodecOnlyLocked(session)
                     existingProd = session.surfaceProducer
+                    existingStEntry = session.surfaceTextureEntry
+                    existingStSurface = session.surfaceTextureSurface
                 }
             }
             if (fastPathId != null) {
                 mainHandler.post {
-                    val s = try { session.surfaceProducer?.surface } catch (_: Throwable) { null }
-                    applySurfaceFrameRate(s, clampedFps)
+                    applySurfaceFrameRate(session.activeSurface(), clampedFps)
                 }
                 return fastPathId
             }
 
-            val createdNewProducer = existingProd == null
-            val surfaceAndId: Triple<TextureRegistry.SurfaceProducer, Surface, Long>? = runOnMainThreadSync {
-                var prod = existingProd
-                if (prod == null) {
-                    prod = textureRegistry.createSurfaceProducer()
-                    prod.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
-                        override fun onSurfaceAvailable() {
-                            val handler = session.codecHandler
-                            val applySurface = {
+            val createdNewTarget = existingProd == null && existingStEntry == null
+            val target: CreatedSurfaceTarget? = runOnMainThreadSync {
+                if (useSurfaceTexture) {
+                    val entry = existingStEntry ?: textureRegistry.createSurfaceTexture()
+                    val st = entry.surfaceTexture()
+                    st.setDefaultBufferSize(width, height)
+                    val surf = existingStSurface ?: Surface(st)
+                    applySurfaceFrameRate(surf, clampedFps)
+                    CreatedSurfaceTarget(
+                        producer = null,
+                        stEntry = entry,
+                        surface = surf,
+                        textureId = entry.id(),
+                        isSurfaceTexture = true,
+                    )
+                } else {
+                    var prod = existingProd
+                    if (prod == null) {
+                        prod = textureRegistry.createSurfaceProducer()
+                        prod.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
+                            override fun onSurfaceAvailable() {
+                                val handler = session.codecHandler
+                                val applySurface = {
+                                    session.lock.withLock {
+                                        val surf = try { session.surfaceProducer?.surface } catch (_: Throwable) { null }
+                                        val mc = session.mediaCodec
+                                        if (surf != null && mc != null) {
+                                            try {
+                                                mc.setOutputSurface(surf)
+                                                applySurfaceFrameRate(surf, session.desiredSurfaceFps)
+                                            } catch (_: Throwable) {}
+                                        }
+                                    }
+                                }
+                                if (handler != null) {
+                                    handler.post(applySurface)
+                                } else {
+                                    applySurface()
+                                }
+                            }
+
+                            override fun onSurfaceCleanup() {
+                                val oldCodec: MediaCodec?
                                 session.lock.withLock {
-                                    val surf = try { session.surfaceProducer?.surface } catch (_: Throwable) { null }
-                                    val mc = session.mediaCodec
-                                    if (surf != null && mc != null) {
-                                        try {
-                                            mc.setOutputSurface(surf)
-                                            applySurfaceFrameRate(surf, session.desiredSurfaceFps)
-                                        } catch (_: Throwable) {}
+                                    session.codecGeneration++
+                                    session.availableInputs.clear()
+                                    session.codecError = true
+                                    session.hasRenderedFirstFrame = false
+                                    session.width = 0
+                                    session.height = 0
+                                    session.keyframeGate.reset()
+                                    oldCodec = session.mediaCodec
+                                    session.mediaCodec = null
+                                    session.inputAvailable.signalAll()
+                                }
+                                if (oldCodec != null) {
+                                    val releaseTask = Runnable {
+                                        try { oldCodec.stop() } catch (_: Throwable) {}
+                                        try { oldCodec.release() } catch (_: Throwable) {}
+                                    }
+                                    val handler = session.codecHandler
+                                    if (handler != null) {
+                                        handler.post(releaseTask)
+                                    } else {
+                                        Thread(releaseTask, "AinCodecRel-$decoderId").start()
                                     }
                                 }
                             }
-                            if (handler != null) {
-                                handler.post(applySurface)
-                            } else {
-                                applySurface()
-                            }
-                        }
-
-                        override fun onSurfaceCleanup() {
-                            // Never block Android main thread behind configure()/start().
-                            // Signal error/reset immediately under lock (released quickly because
-                            // configure/start runs outside session.lock) and tear down codec off-UI.
-                            val oldCodec: MediaCodec?
-                            session.lock.withLock {
-                                session.codecGeneration++
-                                session.availableInputs.clear()
-                                session.codecError = true
-                                session.hasRenderedFirstFrame = false
-                                session.width = 0
-                                session.height = 0
-                                session.keyframeGate.reset()
-                                oldCodec = session.mediaCodec
-                                session.mediaCodec = null
-                                session.inputAvailable.signalAll()
-                            }
-                            if (oldCodec != null) {
-                                val releaseTask = Runnable {
-                                    try { oldCodec.stop() } catch (_: Throwable) {}
-                                    try { oldCodec.release() } catch (_: Throwable) {}
-                                }
-                                val handler = session.codecHandler
-                                if (handler != null) {
-                                    handler.post(releaseTask)
-                                } else {
-                                    Thread(releaseTask, "AinCodecRel-$decoderId").start()
-                                }
-                            }
-                        }
-                    })
+                        })
+                    }
+                    prod.setSize(width, height)
+                    val surf = prod.surface
+                    applySurfaceFrameRate(surf, clampedFps)
+                    CreatedSurfaceTarget(
+                        producer = prod,
+                        stEntry = null,
+                        surface = surf,
+                        textureId = prod.id(),
+                        isSurfaceTexture = false,
+                    )
                 }
-                prod.setSize(width, height)
-                val surf = prod.surface
-                applySurfaceFrameRate(surf, clampedFps)
-                Triple(prod, surf, prod.id())
             }
-            if (surfaceAndId == null) return null
+            if (target == null) return null
 
-            val (producer, surface, texId) = surfaceAndId
+            val texId = target.textureId
+            val surface = target.surface
             val gen: Int
             val codecHandler: Handler
             session.lock.withLock {
                 stopCodecOnlyLocked(session)
                 gen = ++session.codecGeneration
                 codecHandler = session.ensureHandler()
-                session.surfaceProducer = producer
+                session.surfaceProducer = target.producer
+                session.surfaceTextureEntry = target.stEntry
+                session.surfaceTextureSurface = if (target.isSurfaceTexture) surface else null
                 session.keyframeGate.reset()
             }
 
             var codec: MediaCodec? = null
             return try {
-                val hwName = findHardwareCodecName(normMime)
+                val hwName = findHardwareCodecName(normMime) ?: findPlatformVideoDecoderName(normMime)
                 codec = if (hwName != null) {
                     try {
                         MediaCodec.createByCodecName(hwName)
@@ -925,6 +1025,7 @@ class VideoCryptoBridge(
                 } else {
                     MediaCodec.createDecoderByType(normMime)
                 }
+                val selectedName = try { codec.name } catch (_: Throwable) { hwName ?: normMime }
 
                 val lowLatencySupported = codecSupportsLowLatency(codec, normMime)
 
@@ -952,19 +1053,49 @@ class VideoCryptoBridge(
                             return
                         }
                         if (render && session.codecGeneration == gen) {
-                            session.hasRenderedFirstFrame = true
-                            if (session.frameSchedulePending.compareAndSet(false, true)) {
+                            var notifyFirstFrame = false
+                            var notifyTexId: Long? = null
+                            var notifyW = 0
+                            var notifyH = 0
+                            session.lock.withLock {
+                                if (!session.hasRenderedFirstFrame) {
+                                    session.hasRenderedFirstFrame = true
+                                    notifyFirstFrame = true
+                                    notifyTexId = session.textureId()
+                                    notifyW = session.width
+                                    notifyH = session.height
+                                    session.firstFrameRendered.signalAll()
+                                }
+                            }
+                            if (notifyFirstFrame) {
+                                Log.i(
+                                    TAG,
+                                    "First frame rendered decoderId=${session.decoderId} texId=$notifyTexId ${notifyW}x${notifyH}",
+                                )
                                 mainHandler.post {
-                                    session.frameSchedulePending.set(false)
                                     try {
                                         session.surfaceProducer?.scheduleFrame()
                                     } catch (_: Throwable) {}
+                                    if (notifyTexId != null) {
+                                        try {
+                                            videoDecoderChannel?.invokeMethod(
+                                                "onFirstFrameRendered",
+                                                mapOf(
+                                                    "decoderId" to session.decoderId,
+                                                    "textureId" to notifyTexId,
+                                                    "width" to notifyW,
+                                                    "height" to notifyH,
+                                                ),
+                                            )
+                                        } catch (_: Throwable) {}
+                                    }
                                 }
                             }
                         }
                     }
 
                     override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                        Log.w(TAG, "MediaCodec error: ${e.diagnosticInfo}")
                         session.lock.withLock {
                             if (session.codecGeneration == gen && session.mediaCodec === mc) {
                                 session.codecError = true
@@ -991,11 +1122,57 @@ class VideoCryptoBridge(
                         } else {
                             height
                         }
-                        if (w > 0 && h > 0) {
-                            mainHandler.post {
-                                try {
-                                    session.surfaceProducer?.setSize(w, h)
-                                } catch (_: Throwable) {}
+                        if (w <= 0 || h <= 0) return
+
+                        val stEntry = session.surfaceTextureEntry
+                        if (stEntry != null) {
+                            var sizeChanged = false
+                            session.lock.withLock {
+                                if (session.codecGeneration == gen && (session.width != w || session.height != h)) {
+                                    session.width = w
+                                    session.height = h
+                                    sizeChanged = true
+                                }
+                            }
+                            if (sizeChanged) {
+                                mainHandler.post {
+                                    try {
+                                        stEntry.surfaceTexture().setDefaultBufferSize(w, h)
+                                    } catch (_: Throwable) {}
+                                }
+                            }
+                            return
+                        }
+
+                        val prod = session.surfaceProducer ?: return
+                        mainHandler.post {
+                            if (session.codecGeneration != gen) return@post
+                            if (prod.width == w && prod.height == h) return@post
+                            try {
+                                prod.setSize(w, h)
+                                val newSurf = prod.surface
+                                applySurfaceFrameRate(newSurf, session.desiredSurfaceFps)
+                                val rebind = {
+                                    session.lock.withLock {
+                                        if (session.codecGeneration == gen && session.mediaCodec === mc) {
+                                            try {
+                                                mc.setOutputSurface(newSurf)
+                                                session.width = w
+                                                session.height = h
+                                            } catch (t: Throwable) {
+                                                Log.w(TAG, "Failed to rebind resized SurfaceProducer surface: ${t.message}")
+                                            }
+                                        }
+                                    }
+                                }
+                                val hnd = session.codecHandler
+                                if (hnd != null) {
+                                    hnd.post(rebind)
+                                } else {
+                                    rebind()
+                                }
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "SurfaceProducer resize failed: ${t.message}")
                             }
                         }
                     }
@@ -1032,8 +1209,13 @@ class VideoCryptoBridge(
                     session.availableInputs.clear()
                 }
                 codec.start()
+                Log.i(
+                    TAG,
+                    "Started $selectedName ($normMime) ${width}x${height} texId=$texId via ${if (target.isSurfaceTexture) "SurfaceTexture" else "SurfaceProducer"}",
+                )
                 texId
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(TAG, "Decoder init failed ($normMime ${width}x${height}): ${t.message}")
                 session.lock.withLock {
                     if (session.mediaCodec === codec) {
                         session.mediaCodec = null
@@ -1042,16 +1224,25 @@ class VideoCryptoBridge(
                     }
                 }
                 try { codec?.release() } catch (_: Throwable) {}
-                if (createdNewProducer) {
+                if (createdNewTarget) {
                     session.lock.withLock {
-                        if (session.surfaceProducer === producer) {
+                        if (target.producer != null && session.surfaceProducer === target.producer) {
                             session.surfaceProducer = null
+                        }
+                        if (target.stEntry != null && session.surfaceTextureEntry === target.stEntry) {
+                            session.surfaceTextureEntry = null
+                            session.surfaceTextureSurface = null
                         }
                     }
                     mainHandler.post {
                         try {
-                            producer.setCallback(null)
-                            producer.release()
+                            if (target.isSurfaceTexture) {
+                                target.surface.release()
+                                target.stEntry?.release()
+                            } else {
+                                target.producer?.setCallback(null)
+                                target.producer?.release()
+                            }
                         } catch (_: Throwable) {}
                     }
                 }
@@ -1142,8 +1333,7 @@ class VideoCryptoBridge(
 
         session.lock.withLock {
             val codec = session.mediaCodec ?: return FeedInternalResult(false, false, null, needKeyframe = true)
-            val prod = session.surfaceProducer ?: return FeedInternalResult(false, false, null, needKeyframe = true)
-            val texId = prod.id()
+            val texId = session.textureId() ?: return FeedInternalResult(false, false, null, needKeyframe = true)
 
             val scanBuf = session.nalScanBuffer
             val summary = VideoCryptoHelpers.scanAnnexBNals(scanBuf, bytes, offset, length, isHevc)
@@ -1279,6 +1469,23 @@ class VideoCryptoBridge(
                     if (isIdrFrame) {
                         session.keyframeGate.markIdrQueued()
                     }
+                    // On cold start / static desktop, wait briefly (<=40ms) for MediaCodec
+                    // to render Frame #1 so feedAnnexB returns rendered=true immediately.
+                    if (!session.hasRenderedFirstFrame && session.keyframeGate.hasQueuedIdr) {
+                        var remNs = TimeUnit.MILLISECONDS.toNanos(FIRST_FRAME_RENDER_WAIT_MS)
+                        while (!session.hasRenderedFirstFrame &&
+                            !session.codecError &&
+                            session.mediaCodec != null &&
+                            remNs > 0L
+                        ) {
+                            remNs = try {
+                                session.firstFrameRendered.awaitNanos(remNs)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                break
+                            }
+                        }
+                    }
                 }
 
                 return FeedInternalResult(
@@ -1299,6 +1506,7 @@ class VideoCryptoBridge(
         session.codecError = false
         session.keyframeGate.reset()
         session.inputAvailable.signalAll()
+        session.firstFrameRendered.signalAll()
         session.mediaCodec?.let { codec ->
             try { codec.stop() } catch (_: Throwable) {}
             try { codec.release() } catch (_: Throwable) {}
@@ -1310,18 +1518,27 @@ class VideoCryptoBridge(
     }
 
     private fun releaseDecoder(decoderId: Long) {
-        val session = decoders.remove(decoderId) ?: return
-        if (activeDecoderId == decoderId) {
-            activeDecoderId = decoders.keys.firstOrNull()
-        }
+        val session = decoders[decoderId] ?: return
         val prod: TextureRegistry.SurfaceProducer?
-        session.lock.withLock {
-            stopCodecOnlyLocked(session)
-            prod = session.surfaceProducer
-            session.surfaceProducer = null
+        val stEntry: TextureRegistry.SurfaceTextureEntry?
+        val stSurface: Surface?
+        session.lifecycleLock.withLock {
+            decoders.remove(decoderId, session)
+            if (activeDecoderId == decoderId) {
+                activeDecoderId = decoders.keys.firstOrNull()
+            }
+            session.lock.withLock {
+                stopCodecOnlyLocked(session)
+                prod = session.surfaceProducer
+                session.surfaceProducer = null
+                stEntry = session.surfaceTextureEntry
+                session.surfaceTextureEntry = null
+                stSurface = session.surfaceTextureSurface
+                session.surfaceTextureSurface = null
+            }
         }
         session.quitThread()
-        releaseProducerSafely(prod)
+        releaseSurfaceResourcesSafely(prod, stEntry, stSurface)
     }
 
     private fun releaseAllDecoders() {
