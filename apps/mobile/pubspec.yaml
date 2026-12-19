@@ -16,7 +16,7 @@ dependencies:
   crypto: ^3.0.6
   ainet_core:
     path: ../../packages/ainet_core
-  local_auth: ^3.0.2
+  local_auth: ^3.0.4
   quick_actions: ^1.1.0
 
 dev_dependencies:
